@@ -16,3 +16,4 @@ playwright-report/
 *.egg-info/
 .DS_Store
 .codex-run/
+.reasonix/
