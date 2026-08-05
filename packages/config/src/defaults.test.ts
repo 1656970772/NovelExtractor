@@ -359,6 +359,14 @@ describe("default config", () => {
       failureRetryIntervalMs: 300000
     });
     expect(getDefaultConfig().llmFailurePolicyDefaults).toEqual({
+      nonRetryableContextLimitFragments: expect.arrayContaining([
+        "context_length_exceeded",
+        "maximum context length",
+        "上下文长度超限"
+      ]),
+      sensitiveInputHttpStatuses: [400, 403],
+      sensitiveInputErrorCodes: expect.arrayContaining(["image_content_policy_violation"]),
+      sensitiveInputMessageFragments: expect.arrayContaining(["input new_sensitive"]),
       switchableHttpStatuses: [408, 409, 425, 429, 500, 502, 503, 504],
       switchableMessageFragments: expect.arrayContaining([
         "rate limit",

@@ -597,6 +597,23 @@ function assertLlmFailurePolicyDefaults(config: NovelExtractorConfig): void {
     defaults.nonRetryableContextLimitFragments,
     "non-retryable context limit fragments"
   );
+  assertHttpStatusArray(
+    defaults.sensitiveInputHttpStatuses,
+    "sensitive input http statuses"
+  );
+  assertNonEmptyStringArray(
+    defaults.sensitiveInputErrorCodes,
+    "sensitive input error codes"
+  );
+  assertUnique(defaults.sensitiveInputErrorCodes, "sensitive input error codes");
+  assertNonEmptyStringArray(
+    defaults.sensitiveInputMessageFragments,
+    "sensitive input message fragments"
+  );
+  assertUnique(
+    defaults.sensitiveInputMessageFragments,
+    "sensitive input message fragments"
+  );
   assertHttpStatusArray(defaults.switchableHttpStatuses, "switchable http statuses");
   assertNonEmptyStringArray(
     defaults.switchableMessageFragments,

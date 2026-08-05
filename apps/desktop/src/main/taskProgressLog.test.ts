@@ -323,6 +323,102 @@ describe("task progress log summarizer", () => {
         }
       })
     ).toBe("04:51:10 [执行失败]：人物模板的[第1章-第10章]执行失败，原因：模型返回格式无效");
+
+    expect(
+      summarizeTaskLogEntry({
+        tags: ["简要流程", "输入敏感章节跳过"],
+        timestamp: "2026-07-02T04:51:11.000Z",
+        value: {
+          章节范围: "151-160",
+          跳过章节编号: ["156"]
+        }
+      })
+    ).toBe("04:51:11 [输入敏感章节跳过]：[第151章-第160章]检测到输入敏感，跳过第156章后重试");
+
+    expect(
+      summarizeTaskLogEntry({
+        tags: ["简要流程", "输入敏感章节跳过"],
+        timestamp: "2026-07-02T04:51:12.000Z",
+        value: {
+          章节范围: "151-152",
+          跳过章节编号: ["151", "152"],
+          剩余提交章节数: 0
+        }
+      })
+    ).toBe(
+      "04:51:12 [输入敏感章节跳过]：[第151章-第152章]检测到输入敏感，第151章、第152章已全部跳过，本窗口不再请求模型"
+    );
+  });
+
+  it("summarizes sensitive-input diagnostics with chapter and provider failure details", () => {
+    expect(
+      summarizeTaskLogEntry({
+        tags: ["错误", "输入敏感窗口触发"],
+        timestamp: "2026-07-02T04:52:00.000Z",
+        value: {
+          窗口: "1/1",
+          HTTP状态: 400,
+          供应商错误码: "image_content_policy_violation",
+          供应商错误消息: "input new_sensitive (1026)"
+        }
+      })
+    ).toBe(
+      "04:52:00 输入敏感：窗口 1/1 的整体请求被拒绝（HTTP 400，code=image_content_policy_violation，input new_sensitive (1026)）"
+    );
+
+    expect(
+      summarizeTaskLogEntry({
+        tags: ["大模型请求", "输入敏感逐章探测"],
+        timestamp: "2026-07-02T04:52:01.000Z",
+        value: { 章节编号: "151", 探测进度: "1/10" }
+      })
+    ).toBe("04:52:01 逐章探测请求已准备：第151章（1/10）");
+
+    expect(
+      summarizeTaskLogEntry({
+        tags: ["上下文", "输入敏感逐章探测结果"],
+        timestamp: "2026-07-02T04:52:02.000Z",
+        value: { 章节编号: "151", 探测进度: "1/10", 结果: "通过" }
+      })
+    ).toBe("04:52:02 逐章探测结果：第151章（1/10）通过");
+
+    expect(
+      summarizeTaskLogEntry({
+        tags: ["错误", "输入敏感逐章探测失败"],
+        timestamp: "2026-07-02T04:52:03.000Z",
+        value: {
+          章节编号: "152",
+          探测进度: "2/10",
+          HTTP状态: 529,
+          供应商错误码: "server_error",
+          供应商错误消息: "system overloaded"
+        }
+      })
+    ).toBe(
+      "04:52:03 逐章探测中止：第152章（2/10）请求失败（HTTP 529，code=server_error，system overloaded）"
+    );
+
+    expect(
+      summarizeTaskLogEntry({
+        tags: ["上下文", "输入敏感过滤后重试"],
+        timestamp: "2026-07-02T04:52:04.000Z",
+        value: {
+          跳过章节编号: ["152"],
+          重试章节范围: "151,153,154"
+        }
+      })
+    ).toBe("04:52:04 过滤后重试：跳过第152章，重试第151章、第153章、第154章");
+
+    expect(
+      summarizeTaskLogEntry({
+        tags: ["上下文", "输入敏感章节定位结果"],
+        timestamp: "2026-07-02T04:52:05.000Z",
+        value: {
+          跳过章节编号: ["152"],
+          剩余提交章节数: 9
+        }
+      })
+    ).toBe("04:52:05 敏感章节定位完成：跳过第152章，剩余 9 个提交章节");
   });
 
   it("summarizes recoverable tool errors with classification without leaking full tool output", () => {

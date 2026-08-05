@@ -232,6 +232,9 @@ export interface MiniMaxTokenPlanWaitDefaults {
 
 export interface LlmFailurePolicyDefaults {
   nonRetryableContextLimitFragments: string[];
+  sensitiveInputHttpStatuses: number[];
+  sensitiveInputErrorCodes: string[];
+  sensitiveInputMessageFragments: string[];
   switchableHttpStatuses: number[];
   switchableMessageFragments: string[];
   switchableNetworkErrorFragments: string[];

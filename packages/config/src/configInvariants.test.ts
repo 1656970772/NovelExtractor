@@ -32,6 +32,9 @@ interface JobFailureRetryDefaultsTestShape {
 
 interface LlmFailurePolicyDefaultsTestShape {
   nonRetryableContextLimitFragments: string[];
+  sensitiveInputHttpStatuses: number[];
+  sensitiveInputErrorCodes: string[];
+  sensitiveInputMessageFragments: string[];
   switchableHttpStatuses: number[];
   switchableMessageFragments: string[];
   switchableNetworkErrorFragments: string[];
@@ -566,6 +569,18 @@ describe("config invariants", () => {
       /non-retryable context limit fragments/i
     );
     expectInvariantViolation(
+      withLlmFailurePolicyDefaults({ sensitiveInputHttpStatuses: [] }),
+      /sensitive input http statuses/i
+    );
+    expectInvariantViolation(
+      withLlmFailurePolicyDefaults({ sensitiveInputErrorCodes: [] }),
+      /sensitive input error codes/i
+    );
+    expectInvariantViolation(
+      withLlmFailurePolicyDefaults({ sensitiveInputMessageFragments: [] }),
+      /sensitive input message fragments/i
+    );
+    expectInvariantViolation(
       withLlmFailurePolicyDefaults({ switchableHttpStatuses: [] }),
       /switchable http statuses/i
     );
@@ -626,6 +641,9 @@ function withLlmFailurePolicyDefaults(
   (config as unknown as { llmFailurePolicyDefaults: LlmFailurePolicyDefaultsTestShape })
     .llmFailurePolicyDefaults = {
       nonRetryableContextLimitFragments: ["context_length_exceeded", "maximum context length"],
+      sensitiveInputHttpStatuses: [400, 403],
+      sensitiveInputErrorCodes: ["image_content_policy_violation"],
+      sensitiveInputMessageFragments: ["input new_sensitive"],
       switchableHttpStatuses: [408, 429, 500],
       switchableMessageFragments: ["rate limit", "quota"],
       switchableNetworkErrorFragments: ["fetch failed", "ECONNRESET"],

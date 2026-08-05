@@ -277,6 +277,9 @@ const DEFAULT_CONFIG_SOURCE = defineNovelExtractorConfig({
       "上下文窗口超限",
       "超过模型最大上下文"
     ],
+    sensitiveInputHttpStatuses: [400, 403],
+    sensitiveInputErrorCodes: ["image_content_policy_violation"],
+    sensitiveInputMessageFragments: ["input new_sensitive"],
     switchableHttpStatuses: [408, 409, 425, 429, 500, 502, 503, 504],
     switchableMessageFragments: [
       "rate limit",

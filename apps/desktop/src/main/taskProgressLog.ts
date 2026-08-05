@@ -286,6 +286,18 @@ function summarizeBriefEvent(kind: string | undefined, value: unknown): string {
   if (kind === "执行失败") {
     return `[执行失败]：${target}执行失败，原因：${compactReason(value)}`;
   }
+  if (kind === "输入敏感章节跳过") {
+    const skippedChapterIdentifiers = (arrayField(value, "跳过章节编号") ?? [])
+      .map((item) => String(item).trim())
+      .filter((item) => item.length > 0);
+    const skippedLabel = skippedChapterIdentifiers.length > 0
+      ? skippedChapterIdentifiers.map((identifier) => `第${identifier}章`).join("、")
+      : "已定位章节";
+    if (stringField(value, "剩余提交章节数") === "0") {
+      return `[输入敏感章节跳过]：${chapterRange}检测到输入敏感，${skippedLabel}已全部跳过，本窗口不再请求模型`;
+    }
+    return `[输入敏感章节跳过]：${chapterRange}检测到输入敏感，跳过${skippedLabel}后重试`;
+  }
 
   return fallbackMessage(["简要流程", kind ?? "事件"]);
 }
@@ -561,6 +573,101 @@ function summarizeAutoRetry(value: unknown): string {
   return `自动续跑：${event}`;
 }
 
+function sensitiveProbeChapterLabel(value: unknown): string {
+  return formatChapterPart(stringField(value, "章节编号") ?? "未知章节");
+}
+
+function sensitiveProbeDiagnosticSuffix(value: unknown): string {
+  const details = [
+    stringField(value, "HTTP状态") ? `HTTP ${stringField(value, "HTTP状态")}` : undefined,
+    stringField(value, "供应商错误码") ? `code=${stringField(value, "供应商错误码")}` : undefined,
+    stringField(value, "供应商错误消息") ?? stringField(value, "错误")
+  ].filter((item): item is string => Boolean(item));
+  if (details.length === 0) {
+    return "";
+  }
+
+  const compact = details.join("，").replace(/\s+/gu, " ");
+  return `（${compact.length > 160 ? `${compact.slice(0, 157)}...` : compact}）`;
+}
+
+function sensitiveSkippedChapterLabel(value: unknown): string {
+  const identifiers = (arrayField(value, "跳过章节编号") ?? [])
+    .map((item) => String(item).trim())
+    .filter((item) => item !== "");
+  return identifiers.length > 0
+    ? identifiers.map((identifier) => formatChapterPart(identifier)).join("、")
+    : "已定位章节";
+}
+
+function sensitiveRetryChapterLabel(value: unknown): string {
+  const retryRange = stringField(value, "重试章节范围") ?? "未知章节";
+  const identifiers = retryRange
+    .split(",")
+    .map((item) => item.trim())
+    .filter((item) => item !== "");
+  return identifiers.length > 0
+    ? identifiers.map((identifier) => formatChapterPart(identifier)).join("、")
+    : "未知章节";
+}
+
+function summarizeSensitiveDiagnostic(kind: string | undefined, value: unknown): string {
+  const windowText = stringField(value, "窗口") ?? "?/?";
+  const progress = stringField(value, "探测进度") ?? "?/?";
+  const chapter = sensitiveProbeChapterLabel(value);
+
+  if (kind === "输入敏感窗口触发") {
+    return `输入敏感：窗口 ${windowText} 的整体请求被拒绝${sensitiveProbeDiagnosticSuffix(value)}`;
+  }
+  if (kind === "输入敏感逐章探测") {
+    const chapterCount = stringField(value, "探测章节数") ?? "0";
+    return `开始逐章定位敏感输入：窗口 ${windowText}，共 ${chapterCount} 章`;
+  }
+  if (kind === "输入敏感逐章探测请求") {
+    return `逐章探测准备：${chapter}（${progress}）`;
+  }
+  if (kind === "输入敏感逐章探测请求已准备") {
+    return `逐章探测请求已准备：${chapter}（${progress}）`;
+  }
+  if (kind === "输入敏感逐章探测结果") {
+    const result = stringField(value, "结果") ?? "未知";
+    return `逐章探测结果：${chapter}（${progress}）${result}${sensitiveProbeDiagnosticSuffix(value)}`;
+  }
+  if (kind === "输入敏感逐章探测重试") {
+    return `逐章探测等待重试：${chapter}（${progress}），${formatBriefRetryDelay(value)}后继续`;
+  }
+  if (kind === "输入敏感逐章探测失败") {
+    return `逐章探测中止：${chapter}（${progress}）请求失败${sensitiveProbeDiagnosticSuffix(value)}`;
+  }
+  if (kind === "输入敏感逐章探测复用") {
+    return `逐章探测复用：窗口 ${windowText} 等待同一窗口的探测结果`;
+  }
+  if (kind === "输入敏感逐章探测复用失败") {
+    return `逐章探测复用失败：窗口 ${windowText}${sensitiveProbeDiagnosticSuffix(value)}`;
+  }
+  if (kind === "输入敏感章节定位") {
+    return `敏感章节定位失败：窗口 ${windowText}，${compactReason(value)}`;
+  }
+  if (kind === "输入敏感章节定位结果") {
+    const remaining = stringField(value, "剩余提交章节数") ?? "0";
+    return `敏感章节定位完成：跳过${sensitiveSkippedChapterLabel(value)}，剩余 ${remaining} 个提交章节`;
+  }
+  if (kind === "输入敏感章节跳过") {
+    return `敏感章节已过滤：窗口 ${windowText}，跳过${sensitiveSkippedChapterLabel(value)}`;
+  }
+  if (kind === "输入敏感过滤后重试") {
+    return `过滤后重试：跳过${sensitiveSkippedChapterLabel(value)}，重试${sensitiveRetryChapterLabel(value)}`;
+  }
+  if (kind === "输入敏感过滤后重试结果") {
+    return `过滤后重试成功：窗口 ${windowText}，已跳过${sensitiveSkippedChapterLabel(value)}`;
+  }
+  if (kind === "输入敏感过滤后重试失败") {
+    return `过滤后重试失败：窗口 ${windowText}${sensitiveProbeDiagnosticSuffix(value)}`;
+  }
+
+  return fallbackMessage([kind ?? "输入敏感诊断"]);
+}
+
 function fallbackMessage(tags: readonly string[]): string {
   const label = tags.length > 0 ? tags.join("/") : "日志";
   return `${label}：已记录`;
@@ -574,6 +681,16 @@ export function summarizeTaskLogEntry(entry: TaskProgressLogEntry): string {
     message = summarizeTaskInfo(entry.value);
   } else if (firstTag === "简要流程") {
     message = summarizeBriefEvent(secondTag, entry.value);
+  } else if (
+    secondTag?.startsWith("输入敏感") &&
+    (firstTag === "上下文" || firstTag === "错误" || firstTag === "大模型请求")
+  ) {
+    message = summarizeSensitiveDiagnostic(
+      firstTag === "大模型请求" && secondTag === "输入敏感逐章探测"
+        ? "输入敏感逐章探测请求已准备"
+        : secondTag,
+      entry.value
+    );
   } else if (firstTag === "上下文" && secondTag === "任务") {
     message = "加载任务上下文：书籍、模板、规则快照和报告目录已准备";
   } else if (firstTag === "上下文" && secondTag === "覆盖索引") {

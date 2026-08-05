@@ -3,6 +3,7 @@ import { OpenAiCompatibleRequestError } from "@novel-extractor/llm";
 import { describe, expect, it } from "vitest";
 import {
   classifyLlmFailure,
+  isSensitiveInputFailure,
   isNonRetryableContextLimitFailure
 } from "./llmFailureClassification";
 
@@ -12,11 +13,55 @@ const defaults: LlmFailurePolicyDefaults = {
     "maximum context length",
     "上下文长度超限"
   ],
+  sensitiveInputHttpStatuses: [400, 403],
+  sensitiveInputErrorCodes: ["image_content_policy_violation"],
+  sensitiveInputMessageFragments: ["input new_sensitive"],
   switchableHttpStatuses: [429],
   switchableMessageFragments: ["rate limit", "额度不足"],
   switchableNetworkErrorFragments: ["ETIMEDOUT"],
   maxAutoFallbackRoundsPerWindow: 2
 };
+
+describe("isSensitiveInputFailure", () => {
+  it("recognizes configured structured provider input-sensitive errors", () => {
+    const error = new OpenAiCompatibleRequestError("HTTP 400 Bad Request", "http", {
+      status: 400,
+      body: {
+        error: {
+          code: "image_content_policy_violation",
+          message: "input new_sensitive (1026)"
+        }
+      }
+    });
+
+    expect(isSensitiveInputFailure(error, defaults)).toBe(true);
+  });
+
+  it("does not classify echoed sensitive fragments outside the structured provider error", () => {
+    const error = new OpenAiCompatibleRequestError("HTTP 400 Bad Request", "http", {
+      status: 400,
+      body: {
+        echo: "小说正文提到了 input new_sensitive 和 image_content_policy_violation"
+      }
+    });
+
+    expect(isSensitiveInputFailure(error, defaults)).toBe(false);
+  });
+
+  it("does not classify the same structured code on an unconfigured HTTP status", () => {
+    const error = new OpenAiCompatibleRequestError("HTTP 500 Internal Server Error", "http", {
+      status: 500,
+      body: {
+        error: {
+          code: "image_content_policy_violation",
+          message: "input new_sensitive (1026)"
+        }
+      }
+    });
+
+    expect(isSensitiveInputFailure(error, defaults)).toBe(false);
+  });
+});
 
 describe("isNonRetryableContextLimitFailure", () => {
   it("recognizes configured context limit fragments in structured provider errors", () => {

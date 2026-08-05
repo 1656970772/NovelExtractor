@@ -35,6 +35,26 @@ function collectErrorText(value: unknown): string[] {
   return fragments;
 }
 
+function structuredProviderError(value: unknown): Record<string, unknown> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return undefined;
+  }
+
+  const record = value as Record<string, unknown>;
+  if (record.error && typeof record.error === "object" && !Array.isArray(record.error)) {
+    return record.error as Record<string, unknown>;
+  }
+
+  if (
+    typeof record.message === "string" &&
+    (typeof record.code === "string" || typeof record.type === "string")
+  ) {
+    return record;
+  }
+
+  return undefined;
+}
+
 function stringFields(record: Record<string, unknown>, fields: readonly string[]): string[] {
   return fields
     .map((field) => record[field])
@@ -67,6 +87,38 @@ export function isNonRetryableContextLimitFailure(
 
   const text = `${error.message}\n${stringifyForClassification(error.details.body)}`;
   return includesFragment(text, defaults.nonRetryableContextLimitFragments) !== undefined;
+}
+
+export function isSensitiveInputFailure(
+  error: unknown,
+  defaults: LlmFailurePolicyDefaults
+): boolean {
+  if (
+    !(error instanceof OpenAiCompatibleRequestError) ||
+    error.kind !== "http" ||
+    error.details.status === undefined ||
+    !defaults.sensitiveInputHttpStatuses.includes(error.details.status)
+  ) {
+    return false;
+  }
+
+  const providerError = structuredProviderError(error.details.body);
+  if (!providerError) {
+    return false;
+  }
+
+  const code = typeof providerError.code === "string" ? providerError.code.trim() : "";
+  if (
+    code.length > 0 &&
+    defaults.sensitiveInputErrorCodes.some(
+      (candidate) => candidate.toLowerCase() === code.toLowerCase()
+    )
+  ) {
+    return true;
+  }
+
+  const message = typeof providerError.message === "string" ? providerError.message : "";
+  return includesFragment(message, defaults.sensitiveInputMessageFragments) !== undefined;
 }
 
 export function classifyLlmFailure(
