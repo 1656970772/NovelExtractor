@@ -67,6 +67,7 @@ export type StagedCardCandidateStatus =
   | "merging_field_batch"
   | "finalizing_index"
   | "merged"
+  | "skipped_sensitive"
   | "failed";
 
 export type StagedCardMergeMode = "whole_card" | "field_batch";
@@ -103,14 +104,15 @@ export interface StagedCardProcessingFailure {
   code: string;
   message: string;
   occurredAt: string;
+  details?: Record<string, unknown>;
 }
 
 export interface StagedCardCandidateProcessingState {
   candidateId: string;
   ordinal: number;
   status: StagedCardCandidateStatus;
-  lastSuccessfulStage?: Exclude<StagedCardCandidateStatus, "failed">;
-  resumeStatus?: Exclude<StagedCardCandidateStatus, "failed">;
+  lastSuccessfulStage?: Exclude<StagedCardCandidateStatus, "failed" | "skipped_sensitive">;
+  resumeStatus?: Exclude<StagedCardCandidateStatus, "failed" | "skipped_sensitive">;
   matchedCardIds?: string[];
   mergeMode?: StagedCardMergeMode;
   fieldManifest?: StagedCardFieldManifestEntry[];
@@ -220,20 +222,22 @@ const validStatuses = new Set<StagedCardCandidateStatus>([
   "merging_field_batch",
   "finalizing_index",
   "merged",
+  "skipped_sensitive",
   "failed"
 ]);
 
 const allowedTransitions: Readonly<Record<StagedCardCandidateStatus, readonly StagedCardCandidateStatus[]>> = {
-  pending_match: ["matched_new", "matched_existing", "failed"],
-  matched_new: ["written_new", "failed"],
+  pending_match: ["matched_new", "matched_existing", "skipped_sensitive", "failed"],
+  matched_new: ["written_new", "skipped_sensitive", "failed"],
   written_new: ["failed"],
-  matched_existing: ["merge_pending", "failed"],
-  merge_pending: ["merging_whole_card", "batching_fields", "failed"],
-  merging_whole_card: ["merged", "failed"],
-  batching_fields: ["merging_field_batch", "failed"],
-  merging_field_batch: ["merging_field_batch", "finalizing_index", "failed"],
-  finalizing_index: ["merged", "failed"],
+  matched_existing: ["merge_pending", "skipped_sensitive", "failed"],
+  merge_pending: ["merging_whole_card", "batching_fields", "skipped_sensitive", "failed"],
+  merging_whole_card: ["merged", "skipped_sensitive", "failed"],
+  batching_fields: ["merging_field_batch", "skipped_sensitive", "failed"],
+  merging_field_batch: ["merging_field_batch", "finalizing_index", "skipped_sensitive", "failed"],
+  finalizing_index: ["merged", "skipped_sensitive", "failed"],
   merged: ["failed"],
+  skipped_sensitive: [],
   failed: []
 };
 
@@ -750,24 +754,31 @@ export function transitionStagedCardCandidate(
     }
   }
 
-  if (transition.status === "failed") {
+  if (transition.status === "failed" || transition.status === "skipped_sensitive") {
     if (!transition.failure?.code || !transition.failure.message) {
       throw new StagedCardArtifactError(
         "STAGED_CARD_STATE_TRANSITION_INVALID",
-        "a failed candidate requires a typed failure"
+        `${transition.status} candidate requires a typed failure`
       );
     }
-    if (candidate.status === "failed") {
-      throw new StagedCardArtifactError(
-        "STAGED_CARD_STATE_TRANSITION_INVALID",
-        "a failed candidate cannot overwrite its saved resume point"
-      );
+    if (transition.status === "failed") {
+      if (candidate.status === "failed" || candidate.status === "skipped_sensitive") {
+        throw new StagedCardArtifactError(
+          "STAGED_CARD_STATE_TRANSITION_INVALID",
+          "a failed candidate cannot overwrite its saved resume point"
+        );
+      }
+      candidate.resumeStatus = candidate.status;
+    } else {
+      candidate.resumeStatus = undefined;
     }
-    candidate.resumeStatus = candidate.status;
     candidate.failure = {
       code: transition.failure.code,
       message: transition.failure.message,
-      occurredAt: transition.failure.occurredAt ?? transition.updatedAt ?? new Date().toISOString()
+      occurredAt: transition.failure.occurredAt ?? transition.updatedAt ?? new Date().toISOString(),
+      ...(transition.failure.details === undefined
+        ? {}
+        : { details: clone(transition.failure.details) })
     };
   } else {
     candidate.lastSuccessfulStage = transition.status;

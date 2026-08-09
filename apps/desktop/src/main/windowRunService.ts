@@ -100,6 +100,11 @@ import {
   type TaskTextLogger
 } from "./taskTextLogger";
 import type { StagedContextManifest } from "./stagedCardPrompts";
+import { StagedModelRequestError } from "./stagedModelRequestError";
+import {
+  createStagedSensitiveInputError,
+  StagedSensitiveWindowRecoveryRequiredError
+} from "./stagedSensitiveRecovery";
 import {
   calculateStagedModelInputBudgetChars,
   ensureStagedCardReportIndex,
@@ -3145,6 +3150,10 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
     contextBudget: StagedContextBudget;
     flowVersion: ExtractionFlowVersion;
     job: WindowRunJobInput;
+    onTokenPlanWaitLog?(input: {
+      error: Error;
+      nextRetryDelayMs: number;
+    }): Promise<void> | void;
     windowId: string;
     windowLabel: string;
     waitForRequestRetry?(delayMs: number): Promise<void>;
@@ -3153,6 +3162,26 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
     model: StagedCardPipelineInput["model"];
   } {
     let usage = { ...EMPTY_USAGE };
+
+    const appendTokenPlanWaitLog = async (
+      nextRetryDelayMs: number,
+      request: StagedCardPipelineModelRequest
+    ): Promise<void> => {
+      const waitingCandidate = input.chatClient.currentCandidate();
+      const error = new Error("MiniMax Token Plan 额度已用尽，等待额度窗口重置");
+      await input.batchLogger.append(["错误", "批次重试"], {
+        批次ID: input.batch.batchId,
+        窗口ID: input.windowId,
+        窗口: input.windowLabel,
+        阶段: request.stage,
+        供应商: waitingCandidate.providerDisplayName,
+        模型: waitingCandidate.modelId,
+        错误: error.message,
+        下次重试延迟毫秒: nextRetryDelayMs,
+        上下文字符数: request.context.manifest.inputChars
+      });
+      await input.onTokenPlanWaitLog?.({ error, nextRetryDelayMs });
+    };
 
     return {
       getUsage() {
@@ -3164,70 +3193,135 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
           const requestCandidate = input.chatClient.currentCandidate();
           const secrets = await getReportRedactionSecrets(requestCandidate.providerConfigId);
           input.batchLogger.setSecrets(secrets);
-          const completion = await input.chatClient.chatCompletion({
-            messages: request.context.messages,
-            tools: toolDefinitions,
-            beforeCandidateAttempt: () => {
-              const currentBudget = resolveStagedContextBudget(input.chatClient.contextWindowTokens());
-              const toolSchemaChars = toolDefinitions.length === 0
-                ? 0
-                : Array.from(JSON.stringify(toolDefinitions)).length;
-              const budgetChars = calculateStagedModelInputBudgetChars({
-                defaults: DEFAULT_CONFIG.stagedCardFlowDefaults,
-                contextBudget: {
-                  contextWindowTokens: currentBudget.contextWindowTokens,
-                  estimatedCharsPerToken: currentBudget.estimatedCharsPerToken,
-                  toolSchemaChars
+          let completion: ChatCompletionResult;
+          while (true) {
+            try {
+              completion = await input.chatClient.chatCompletion({
+                messages: request.context.messages,
+                tools: toolDefinitions,
+                beforeCandidateAttempt: () => {
+                  const currentBudget = resolveStagedContextBudget(input.chatClient.contextWindowTokens());
+                  const toolSchemaChars = toolDefinitions.length === 0
+                    ? 0
+                    : Array.from(JSON.stringify(toolDefinitions)).length;
+                  const budgetChars = calculateStagedModelInputBudgetChars({
+                    defaults: DEFAULT_CONFIG.stagedCardFlowDefaults,
+                    contextBudget: {
+                      contextWindowTokens: currentBudget.contextWindowTokens,
+                      estimatedCharsPerToken: currentBudget.estimatedCharsPerToken,
+                      toolSchemaChars
+                    },
+                    estimatedOutputChars: request.context.manifest.estimatedOutputChars,
+                    toolSchemaChars
+                  });
+                  if (request.context.manifest.inputChars > budgetChars) {
+                    throw new StagedCardPipelineError(
+                      "MODEL_INTERACTION_CONTEXT_BUDGET_EXCEEDED",
+                      "staged request no longer fits the active fallback model or unified interaction limit"
+                    );
+                  }
                 },
-                estimatedOutputChars: request.context.manifest.estimatedOutputChars,
-                toolSchemaChars
+                onTokenPlanWait: async (nextRetryDelayMs) => {
+                  await appendTokenPlanWaitLog(nextRetryDelayMs, request);
+                },
+                onRequestPrepared: async (snapshot) => {
+                  const preparedCandidate = input.chatClient.currentCandidate();
+                  const preparedBudget = resolveStagedContextBudget(input.chatClient.contextWindowTokens());
+                  await input.batchLogger.append(
+                    ["大模型请求", "ProviderBody"],
+                    serializeStagedModelRequestForTaskLog({
+                      manifest: request.context.manifest,
+                      metadata: {
+                        流程版本: input.flowVersion,
+                        批次ID: input.batch.batchId,
+                        阶段: request.stage,
+                        供应商: preparedCandidate.providerDisplayName,
+                        模型: preparedCandidate.modelId,
+                        协议: snapshot.apiFormat,
+                        请求URL: snapshot.url,
+                        窗口ID: input.windowId,
+                        窗口: input.windowLabel,
+                        上下文预算来源: preparedBudget.budgetSource
+                      },
+                      messages: request.context.messages,
+                      providerBody: snapshot.body,
+                      includeDetailedBody: options.includeDetailedStagedRequestBody === true
+                    })
+                  );
+                },
+                waitForTokenPlan: (delayMs) =>
+                  waitForTokenPlanReset(input.job.id, delayMs, input.waitForRequestRetry)
               });
-              if (request.context.manifest.inputChars > budgetChars) {
-                throw new StagedCardPipelineError(
-                  "MODEL_INTERACTION_CONTEXT_BUDGET_EXCEEDED",
-                  "staged request no longer fits the active fallback model or unified interaction limit"
-                );
-              }
-            },
-            onTokenPlanWait: async (nextRetryDelayMs) => {
-              await input.batchLogger.append(["错误", "批次重试"], {
+              break;
+            } catch (error) {
+              const failedCandidate = input.chatClient.currentCandidate();
+              const failedSecrets = await getReportRedactionSecrets(failedCandidate.providerConfigId);
+              input.batchLogger.setSecrets(failedSecrets);
+              await input.batchLogger.append(["错误", "大模型请求失败"], {
                 批次ID: input.batch.batchId,
                 窗口ID: input.windowId,
                 窗口: input.windowLabel,
                 阶段: request.stage,
-                错误: "MiniMax Token Plan 额度已用尽，等待额度窗口重置",
-                下次重试延迟毫秒: nextRetryDelayMs,
-                上下文字符数: request.context.manifest.inputChars
+                供应商: failedCandidate.providerDisplayName,
+                模型: failedCandidate.modelId,
+                ...(request.context.manifest.candidateId === undefined
+                  ? {}
+                  : { 候选卡片ID: request.context.manifest.candidateId }),
+                ...(request.context.manifest.mergeMode === undefined
+                  ? {}
+                  : { 合并模式: request.context.manifest.mergeMode }),
+                ...(request.context.manifest.batchId === undefined
+                  ? {}
+                  : { 字段批次ID: request.context.manifest.batchId }),
+                上下文字符数: request.context.manifest.inputChars,
+                ...createLlmFailureDiagnosticLogValue(error)
               });
-            },
-            onRequestPrepared: async (snapshot) => {
-              const preparedCandidate = input.chatClient.currentCandidate();
-              const preparedBudget = resolveStagedContextBudget(input.chatClient.contextWindowTokens());
-              await input.batchLogger.append(
-                ["大模型请求", "ProviderBody"],
-                serializeStagedModelRequestForTaskLog({
-                  manifest: request.context.manifest,
-                  metadata: {
-                    流程版本: input.flowVersion,
-                    批次ID: input.batch.batchId,
-                    阶段: request.stage,
-                    供应商: preparedCandidate.providerDisplayName,
-                    模型: preparedCandidate.modelId,
-                    协议: snapshot.apiFormat,
-                    请求URL: snapshot.url,
-                    窗口ID: input.windowId,
-                    窗口: input.windowLabel,
-                    上下文预算来源: preparedBudget.budgetSource
-                  },
-                  messages: request.context.messages,
-                  providerBody: snapshot.body,
-                  includeDetailedBody: options.includeDetailedStagedRequestBody === true
-                })
+
+              if (isNonRetryableContextLimitFailure(error, DEFAULT_CONFIG.llmFailurePolicyDefaults)) {
+                throw new StagedModelRequestError({
+                  cause: error,
+                  failureKind: "context_limit",
+                  stage: request.stage,
+                  providerConfigId: failedCandidate.providerConfigId,
+                  providerDisplayName: failedCandidate.providerDisplayName,
+                  modelId: failedCandidate.modelId,
+                  candidateId: request.context.manifest.candidateId,
+                  mergeMode: request.context.manifest.mergeMode,
+                  batchId: request.context.manifest.batchId
+                });
+              }
+
+              if (isSensitiveInputFailure(error, DEFAULT_CONFIG.llmFailurePolicyDefaults)) {
+                throw new StagedModelRequestError({
+                  cause: error,
+                  failureKind: "sensitive_input",
+                  stage: request.stage,
+                  providerConfigId: failedCandidate.providerConfigId,
+                  providerDisplayName: failedCandidate.providerDisplayName,
+                  modelId: failedCandidate.modelId,
+                  candidateId: request.context.manifest.candidateId,
+                  mergeMode: request.context.manifest.mergeMode,
+                  batchId: request.context.manifest.batchId
+                });
+              }
+
+              if (!(error instanceof OpenAiCompatibleRequestError)) {
+                throw error;
+              }
+              const tokenPlanRetryDelayMs =
+                await input.chatClient.resolveTokenPlanRetryDelay(error);
+              if (tokenPlanRetryDelayMs === undefined) {
+                throw error;
+              }
+
+              await appendTokenPlanWaitLog(tokenPlanRetryDelayMs, request);
+              await waitForTokenPlanReset(
+                input.job.id,
+                tokenPlanRetryDelayMs,
+                input.waitForRequestRetry
               );
-            },
-            waitForTokenPlan: (delayMs) =>
-              waitForTokenPlanReset(input.job.id, delayMs, input.waitForRequestRetry)
-          });
+            }
+          }
           const usageDelta = mapUsage(completion.normalizedUsage);
           usage = addUsage(usage, usageDelta);
           await input.batchLogger.append(["大模型返回"], {
@@ -3250,6 +3344,52 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
             }
           };
         }
+      }
+    };
+  }
+
+  function createStagedSensitiveInputRuntimeHandling(input: {
+    batchLogger: TaskTextLogger;
+    chatClient: RuntimeChatClient;
+    resolveAttempt?(manifest: StagedContextManifest): number;
+  }): NonNullable<StagedCardPipelineInput["sensitiveInput"]> {
+    return {
+      isSensitiveFailure(error) {
+        return error instanceof StagedModelRequestError && error.failureKind === "sensitive_input";
+      },
+      policy: DEFAULT_CONFIG.stagedCardFlowDefaults.sensitiveInputPolicy,
+      ...(input.resolveAttempt === undefined ? {} : { resolveAttempt: input.resolveAttempt }),
+      async onDecision(decision) {
+        const decisionError = createStagedSensitiveInputError(decision);
+        const candidate = input.chatClient.currentCandidate();
+        const logValue = {
+          错误代码: decisionError.code,
+          阶段: decision.context.stage,
+          窗口ID: decision.context.windowId,
+          模板ID: decision.context.templateId,
+          ...(decision.context.candidateId === undefined
+            ? {}
+            : { 候选卡片ID: decision.context.candidateId }),
+          ...(decision.context.mergeMode === undefined
+            ? {}
+            : { 合并模式: decision.context.mergeMode }),
+          ...(decision.context.batchId === undefined
+            ? {}
+            : { 字段批次ID: decision.context.batchId }),
+          输入包含原文: decision.context.containsRawNovelText,
+          敏感输入作用域: decision.context.scope,
+          处置: decision.action === "block" ? "block_stage" : decision.action,
+          处理次数: decision.context.attempt,
+          最大处理次数: decision.context.maxAttempts,
+          供应商: candidate.providerDisplayName,
+          模型: candidate.modelId
+        };
+        const tags = decision.action === "recover_window"
+          ? (["错误", "输入敏感窗口触发"] as const)
+          : decision.action === "skip_candidate"
+            ? (["上下文", "输入敏感候选跳过"] as const)
+            : (["错误", "输入敏感阶段阻塞"] as const);
+        await input.batchLogger.append(tags, logValue);
       }
     };
   }
@@ -5192,9 +5332,19 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
     chatClient: RuntimeChatClient;
     job: WindowRunJobInput;
     manifestWindow: RuntimeWindowManifestWindow;
+    recordFailedUsage(usage: TokenUsage): Promise<void>;
+    recoverSensitiveWindow(input: {
+      batchId: string;
+      batchLogger: TaskTextLogger;
+      chatClient: RuntimeChatClient;
+      manifestWindow: RuntimeWindowManifestWindow;
+      totalWindowCount: number;
+      waitForRequestRetry(delayMs: number): Promise<void>;
+      windowText: string;
+    }): Promise<SensitiveWindowRecoveryResult>;
     shouldAbort(): unknown;
     totalWindowCount: number;
-    waitForRequestRetry?(delayMs: number): Promise<void>;
+    waitForRequestRetry(delayMs: number): Promise<void>;
     waitForRunPermission(): Promise<void>;
   }): Promise<TemplateBatchPipelineProcessResult> {
     const coveragePlan = input.batchContext.coveragePlanByWindowId.get(input.manifestWindow.windowId);
@@ -5232,13 +5382,16 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
     const reportRelativeRoot = toReportsRoot(input.artifacts);
     let usage = { ...EMPTY_USAGE };
     let coverageRecordCount = 0;
+    let sensitiveSkippedTemplateCount = 0;
+    let activeModelAdapter: ReturnType<typeof createStagedRuntimeModelAdapter> | undefined;
 
-    for (const template of coveragePlan.templatesToProcess) {
-      await input.waitForRunPermission();
-      const abort = input.shouldAbort();
-      if (abort) {
-        throw abort;
-      }
+    try {
+      for (const template of coveragePlan.templatesToProcess) {
+        await input.waitForRunPermission();
+        const abort = input.shouldAbort();
+        if (abort) {
+          throw abort;
+        }
 
       const promptProfile = buildTemplatePromptProfile({
         defaults: TEMPLATE_PROMPT_PROFILE_DEFAULTS,
@@ -5263,10 +5416,24 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         contextBudget,
         flowVersion: STAGED_CARD_FLOW_VERSION,
         job: input.job,
+        onTokenPlanWaitLog: ({ error, nextRetryDelayMs }) =>
+          options.taskLogger?.append(
+            ["简要流程", "限流"],
+            createBatchBriefLogValue({
+              batch: input.batch,
+              error,
+              manifestWindow: input.manifestWindow,
+              nextRetryDelayMs,
+              templates: input.batch.templates,
+              totalWindowCount: input.totalWindowCount
+            })
+          ),
         windowId: input.manifestWindow.windowId,
         windowLabel: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
         waitForRequestRetry: input.waitForRequestRetry
       });
+      activeModelAdapter = modelAdapter;
+      let rawWindowSensitiveAttempt = 1;
       let didRegisterReport = false;
       const reportLockKey = `${input.artifacts.book.id}\u001f${template.fileName}`;
       const pipelineInput: StagedCardPipelineInput = {
@@ -5292,6 +5459,11 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         defaults: DEFAULT_CONFIG.stagedCardFlowDefaults,
         rulesSemanticHash,
         model: modelAdapter.model,
+        sensitiveInput: createStagedSensitiveInputRuntimeHandling({
+          batchLogger: input.batchLogger,
+          chatClient: input.chatClient,
+          resolveAttempt: (manifest) => manifest.containsRawNovelText ? rawWindowSensitiveAttempt : 1
+        }),
         contextWindowTokens: contextBudget.contextWindowTokens,
         estimatedCharsPerToken: contextBudget.estimatedCharsPerToken,
         toolSchemaChars: STAGED_MERGE_TOOL_SCHEMA_CHARS,
@@ -5355,16 +5527,18 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
           didRegisterReport = true;
         }
       };
-      const result = options.runStagedCardPipeline
-        ? await options.runStagedCardPipeline(pipelineInput)
-        : await (async () => {
+      const executePipeline = async (
+        effectiveInput: StagedCardPipelineInput
+      ): Promise<StagedCardPipelineRuntimeResult> => options.runStagedCardPipeline
+        ? options.runStagedCardPipeline(effectiveInput)
+        : (async () => {
             // Candidate extraction is report-independent and can proceed in parallel
             // for different templates. Once its reusable artifact is persisted, the
             // report/index transaction runs under one shared formal-report lock.
-            await extractStagedCardArtifact(pipelineInput);
+            await extractStagedCardArtifact(effectiveInput);
             return withStagedReportWriteLock(reportLockKey, () =>
               runStagedCardPipelineDefault({
-                ...pipelineInput,
+                ...effectiveInput,
                 // The runtime lock encloses every report/index operation. Avoid
                 // recursively waiting on that same lock for individual mutations.
                 withReportLock: async (action) => action()
@@ -5372,7 +5546,111 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
             );
           })();
 
+      let result: StagedCardPipelineRuntimeResult;
+      try {
+        result = await executePipeline(pipelineInput);
+      } catch (error) {
+        if (!(error instanceof StagedSensitiveWindowRecoveryRequiredError)) {
+          throw error;
+        }
+
+        const recovery = await input.recoverSensitiveWindow({
+          batchId: input.batch.batchId,
+          batchLogger: input.batchLogger,
+          chatClient: input.chatClient,
+          manifestWindow: input.manifestWindow,
+          totalWindowCount: input.totalWindowCount,
+          waitForRequestRetry: input.waitForRequestRetry,
+          windowText: rawNovelText
+        });
+        usage = addUsage(usage, recovery.claimProbeUsage());
+        await input.batchLogger.append(["上下文", "输入敏感章节跳过"], {
+          批次ID: input.batch.batchId,
+          窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
+          原章节范围: input.manifestWindow.submittedChapterRange,
+          跳过章节编号: recovery.skippedChapterIdentifiers,
+          剩余提交章节数: recovery.remainingSubmittedChapterCount,
+          重试章节范围: recovery.manifestWindow.submittedChapterRange,
+          过滤后窗口文件: recovery.remainingSubmittedChapterCount > 0
+            ? recovery.manifestWindow.textPath
+            : "无（提交章节已全部跳过）"
+        });
+
+        if (recovery.remainingSubmittedChapterCount === 0) {
+          usage = addUsage(usage, modelAdapter.getUsage());
+          activeModelAdapter = undefined;
+          sensitiveSkippedTemplateCount += 1;
+          const recorded = await recordBatchCoverageOutcome({
+            artifacts: input.artifacts,
+            batchContext: input.batchContext,
+            batchLogger: input.batchLogger,
+            manifestWindow: input.manifestWindow,
+            templateId: template.id,
+            outcome: {
+              outputFileName: template.fileName,
+              status: "no_update"
+            }
+          });
+          coverageRecordCount += recorded ? 1 : 0;
+          continue;
+        }
+
+        rawWindowSensitiveAttempt += 1;
+        const retryCandidate = input.chatClient.currentCandidate();
+        await input.batchLogger.append(["上下文", "输入敏感过滤后重试"], {
+          批次ID: input.batch.batchId,
+          窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
+          原章节范围: input.manifestWindow.submittedChapterRange,
+          跳过章节编号: recovery.skippedChapterIdentifiers,
+          重试章节范围: recovery.manifestWindow.submittedChapterRange,
+          剩余提交章节数: recovery.remainingSubmittedChapterCount,
+          供应商: retryCandidate.providerDisplayName,
+          模型: retryCandidate.modelId
+        });
+        const recoveredInput: StagedCardPipelineInput = {
+          ...pipelineInput,
+          window: {
+            windowId: recovery.manifestWindow.windowId,
+            windowHash: recovery.manifestWindow.windowHash,
+            chapterRange: recovery.manifestWindow.submittedChapterRange,
+            chapterTitles: [...recovery.manifestWindow.submittedChapterTitles],
+            rawNovelText: recovery.windowText
+          }
+        };
+        try {
+          result = await executePipeline(recoveredInput);
+        } catch (retryError) {
+          const failedRetryCandidate = input.chatClient.currentCandidate();
+          await input.batchLogger.append(["错误", "输入敏感过滤后重试失败"], {
+            批次ID: input.batch.batchId,
+            窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
+            原章节范围: input.manifestWindow.submittedChapterRange,
+            跳过章节编号: recovery.skippedChapterIdentifiers,
+            重试章节范围: recovery.manifestWindow.submittedChapterRange,
+            供应商: failedRetryCandidate.providerDisplayName,
+            模型: failedRetryCandidate.modelId,
+            ...createLlmFailureDiagnosticLogValue(retryError)
+          });
+          throw retryError;
+        }
+        const successfulRetryCandidate = input.chatClient.currentCandidate();
+        const recoveredUsage = modelAdapter.getUsage();
+        await input.batchLogger.append(["上下文", "输入敏感过滤后重试结果"], {
+          批次ID: input.batch.batchId,
+          窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
+          跳过章节编号: recovery.skippedChapterIdentifiers,
+          重试章节范围: recovery.manifestWindow.submittedChapterRange,
+          结果: "成功",
+          供应商: successfulRetryCandidate.providerDisplayName,
+          模型: successfulRetryCandidate.modelId,
+          输入Token: recoveredUsage.inputTokens,
+          输出Token: recoveredUsage.outputTokens,
+          总Token: recoveredUsage.totalTokens
+        });
+      }
+
       usage = addUsage(usage, modelAdapter.getUsage());
+      activeModelAdapter = undefined;
       if (
         result.status !== "completed" ||
         result.reportIndexConsistent !== true ||
@@ -5393,10 +5671,10 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
       const recorded = await recordBatchCoverageOutcome({
         artifacts: input.artifacts,
         batchContext: input.batchContext,
-          batchLogger: input.batchLogger,
-          manifestWindow: input.manifestWindow,
-          templateId: template.id,
-          outcome: {
+        batchLogger: input.batchLogger,
+        manifestWindow: input.manifestWindow,
+        templateId: template.id,
+        outcome: {
           outputFileName: template.fileName,
           status: result.coverageOutcome
         }
@@ -5428,10 +5706,18 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
     );
     return {
       completedTemplateTargetCount: input.batch.templates.length,
-      skippedTemplateTargetCount: input.batch.templates.length - coveragePlan.templatesToProcess.length,
-      executedTemplateTargetCount: coveragePlan.templatesToProcess.length,
+      skippedTemplateTargetCount:
+        input.batch.templates.length - coveragePlan.templatesToProcess.length + sensitiveSkippedTemplateCount,
+      executedTemplateTargetCount: coveragePlan.templatesToProcess.length - sensitiveSkippedTemplateCount,
       usage
     };
+    } catch (error) {
+      const failedUsage = activeModelAdapter === undefined
+        ? usage
+        : addUsage(usage, activeModelAdapter.getUsage());
+      await input.recordFailedUsage(failedUsage);
+      throw error;
+    }
   }
 
   return {
@@ -5800,6 +6086,17 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
               contextBudget,
               flowVersion,
               job,
+              onTokenPlanWaitLog: ({ error, nextRetryDelayMs }) =>
+                options.taskLogger?.append(["简要流程", "限流"], {
+                  批次ID: batch.batchId,
+                  模板: createTemplateBriefLabel([template]),
+                  模板数量: 1,
+                  窗口: "旧报告索引补建",
+                  窗口文件: "无",
+                  章节范围: "旧报告索引补建",
+                  错误: error.message,
+                  下次重试延迟毫秒: nextRetryDelayMs
+                }),
               windowId: bootstrapWindowId,
               windowLabel: "旧报告索引补建",
               waitForRequestRetry: runtimeControls.waitForInWindowRetry
@@ -5832,6 +6129,10 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
                 defaults: DEFAULT_CONFIG.stagedCardFlowDefaults,
                 rulesSemanticHash,
                 model: modelAdapter.model,
+                sensitiveInput: createStagedSensitiveInputRuntimeHandling({
+                  batchLogger,
+                  chatClient
+                }),
                 contextWindowTokens: contextBudget.contextWindowTokens,
                 estimatedCharsPerToken: contextBudget.estimatedCharsPerToken,
                 toolSchemaChars: STAGED_MERGE_TOOL_SCHEMA_CHARS,
@@ -5933,6 +6234,8 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
                         chatClient: batchChatClient,
                         job,
                         manifestWindow,
+                        recordFailedUsage: runtimeControls.recordAuxiliaryUsage,
+                        recoverSensitiveWindow,
                         shouldAbort: runtimeControls.shouldAbort,
                         totalWindowCount: runtimeInput.windows.length,
                         waitForRequestRetry: runtimeControls.waitForInWindowRetry,
@@ -5982,6 +6285,26 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
                 };
               } catch (error) {
                 if (error instanceof TemplateBatchPipelineAbortError) {
+                  throw error;
+                }
+                if (
+                  error instanceof StagedModelRequestError &&
+                  error.failureKind === "context_limit"
+                ) {
+                  await options.taskLogger?.append(
+                    ["简要流程", "执行失败"],
+                    createBatchBriefLogValue({
+                      batch,
+                      error,
+                      manifestWindow,
+                      templates: batch.templates,
+                      totalWindowCount: runtimeInput.windows.length
+                    })
+                  );
+                  runtimeControls.rememberFatalStop(error);
+                  throw new TemplateBatchPipelineAbortError(error.message, "fatal_config");
+                }
+                if (error instanceof StagedModelRequestError) {
                   throw error;
                 }
                 if (error instanceof OpenAiCompatibleRequestError) {

@@ -611,6 +611,174 @@ describe("stagedCardPipeline", () => {
     expect(result.state.candidates.map((item) => item.status)).toEqual(["written_new", "merged", "merged"]);
   });
 
+  it("surfaces a sensitive raw extraction as a typed window-recovery request", async () => {
+    const projectRoot = await createProjectRoot();
+    const sensitiveError = new Error("provider sensitive-input rejection");
+    const { model, requests } = createModel(() => {
+      throw sensitiveError;
+    });
+    const input = baseInput({ projectRoot, model });
+    input.sensitiveInput = {
+      isSensitiveFailure: (error) => error === sensitiveError
+    };
+
+    await expect(runStagedCardPipeline(input)).rejects.toMatchObject({
+      code: "STAGED_SENSITIVE_WINDOW_RECOVERY_REQUIRED",
+      retryable: false,
+      context: {
+        stage: "extract",
+        windowId: "591-600",
+        templateId: "character-card",
+        containsRawNovelText: true,
+        scope: "raw_window",
+        disposition: "recover_window"
+      }
+    });
+    expect(requests.map((request) => request.stage)).toEqual(["extract"]);
+  });
+
+  it("surfaces an unscoped sensitive index request as a non-retryable block", async () => {
+    const projectRoot = await createProjectRoot();
+    await writeReport(projectRoot, "# 角色卡\n\n### 韩立\n\n- 身份：旧身份\n");
+    const sensitiveError = new Error("provider sensitive-input rejection");
+    const { model, requests } = createModel((request) => {
+      if (request.stage === "extract") {
+        return { content: JSON.stringify({ cards: [] }) };
+      }
+      if (request.stage === "index") {
+        throw sensitiveError;
+      }
+      throw new Error(`unexpected ${request.stage}`);
+    });
+    const input = baseInput({ projectRoot, model });
+    input.sensitiveInput = {
+      isSensitiveFailure: (error) => error === sensitiveError
+    };
+
+    await expect(runStagedCardPipeline(input)).rejects.toMatchObject({
+      code: "STAGED_SENSITIVE_INPUT_BLOCKED",
+      retryable: false,
+      context: {
+        stage: "index",
+        containsRawNovelText: false,
+        scope: "unscoped_artifact",
+        disposition: "block"
+      }
+    });
+    expect(requests.map((request) => request.stage)).toEqual(["extract", "index"]);
+  });
+
+  it("persists a sensitive match candidate as skipped and continues with later candidates", async () => {
+    const projectRoot = await createProjectRoot();
+    const sensitiveError = new Error("provider sensitive-input rejection");
+    const decisions: Array<{ action: string; candidateId?: string }> = [];
+    const { model, requests } = createModel((request) => {
+      if (request.stage === "extract") {
+        return {
+          content: JSON.stringify({ cards: [candidate("敏感候选"), candidate("安全候选")] })
+        };
+      }
+      if (request.stage === "match") {
+        if (request.context.manifest.candidateId === "candidate-0001") {
+          throw sensitiveError;
+        }
+        return matchToolResponse({ result: "new", matchedCardIds: [], reason: "new" });
+      }
+      throw new Error(`unexpected ${request.stage}`);
+    });
+    const input = baseInput({ projectRoot, model });
+    input.sensitiveInput = {
+      isSensitiveFailure: (error) => error === sensitiveError,
+      onDecision(decision) {
+        decisions.push({
+          action: decision.action,
+          candidateId: decision.context.candidateId
+        });
+      }
+    };
+
+    const result = await runStagedCardPipeline(input);
+
+    expect(requests.map((request) => request.stage)).toEqual(["extract", "match", "match"]);
+    expect(decisions).toEqual([{ action: "skip_candidate", candidateId: "candidate-0001" }]);
+    expect(result.state.candidates).toMatchObject([
+      {
+        candidateId: "candidate-0001",
+        status: "skipped_sensitive",
+        failure: {
+          code: "STAGED_SENSITIVE_CANDIDATE_SKIPPED",
+          details: {
+            stage: "match",
+            windowId: "591-600",
+            templateId: "character-card",
+            candidateId: "candidate-0001",
+            containsRawNovelText: false,
+            disposition: "skip_candidate"
+          }
+        }
+      },
+      {
+        candidateId: "candidate-0002",
+        status: "written_new"
+      }
+    ]);
+    expect(await readFile(path.join(projectRoot, "reports", "[报告]角色卡.md"), "utf8"))
+      .toContain("### 安全候选");
+  });
+
+  it("skips a sensitive whole-card merge without changing the existing report", async () => {
+    const projectRoot = await createProjectRoot();
+    const originalReport = "# 角色卡\n\n### 韩立\n\n- 身份：旧身份\n";
+    await writeReport(projectRoot, originalReport);
+    const sensitiveError = new Error("provider sensitive-input rejection");
+    const { model, requests } = createModel((request) => {
+      if (request.stage === "extract") {
+        return { content: JSON.stringify({ cards: [candidate("韩立", "身份", "新身份")] }) };
+      }
+      if (request.stage === "index") {
+        return responseWithSummaries(request);
+      }
+      if (request.stage === "match") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+          indexCards: Array<{ cardId: string }>;
+        };
+        return matchToolResponse({
+          result: "matched",
+          matchedCardIds: [payload.indexCards[0]?.cardId],
+          reason: "same entity"
+        });
+      }
+      if (request.stage === "merge") {
+        throw sensitiveError;
+      }
+      throw new Error(`unexpected ${request.stage}`);
+    });
+    const input = baseInput({ projectRoot, model });
+    input.sensitiveInput = {
+      isSensitiveFailure: (error) => error === sensitiveError
+    };
+
+    const result = await runStagedCardPipeline(input);
+
+    expect(requests.map((request) => request.stage)).toEqual(["extract", "index", "match", "merge"]);
+    expect(result.coverageOutcome).toBe("no_update");
+    expect(result.state.candidates[0]).toMatchObject({
+      status: "skipped_sensitive",
+      mergeMode: "whole_card",
+      failure: {
+        code: "STAGED_SENSITIVE_CANDIDATE_SKIPPED",
+        details: {
+          stage: "merge",
+          candidateId: "candidate-0001",
+          mergeMode: "whole_card",
+          disposition: "skip_candidate"
+        }
+      }
+    });
+    expect(await readFile(path.join(projectRoot, "reports", "[报告]角色卡.md"), "utf8"))
+      .toBe(originalReport);
+  });
+
   it("repairs missing, multiple, disallowed, and semantically invalid match tool calls", async () => {
     const projectRoot = await createProjectRoot();
     let matchAttempt = 0;

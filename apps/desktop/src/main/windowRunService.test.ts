@@ -2062,6 +2062,626 @@ describe("window run parallel template batches", () => {
     ]);
   });
 
+  it("recovers a sensitive staged extract by probing chapters and retrying only the filtered window", async () => {
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-staged-sensitive-extract-"));
+    scratchDirs.push(projectRoot);
+    const windowText = [
+      "# 第151章 安全章节",
+      "",
+      "SAFE_STAGED_CHAPTER",
+      "",
+      "# 第152章 敏感章节",
+      "",
+      "SENSITIVE_STAGED_CHAPTER"
+    ].join("\n");
+    const windowTextPath = path.join(projectRoot, "runs", "job-1", "windows", "window-0001.txt");
+    await fs.mkdir(path.dirname(windowTextPath), { recursive: true });
+    await fs.writeFile(windowTextPath, windowText, "utf8");
+
+    const artifacts = createWindowArtifacts({
+      projectRoot,
+      templates: [createTemplate({ id: "template-1", name: "人物", fileName: "人物.md" })]
+    });
+    Object.assign(artifacts.runtimeWindowManifest.windows[0], {
+      windowHash: sha256(windowText),
+      contextChapterRange: "151-152",
+      submittedChapterRange: "151-152",
+      contextChapterTitles: ["第151章 安全章节", "第152章 敏感章节"],
+      submittedChapterTitles: ["第151章 安全章节", "第152章 敏感章节"],
+      characterCount: windowText.length
+    });
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+    const apiKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-1",
+      apiKey: "sk-staged-sensitive-extract"
+    });
+    const append = vi.fn(async (_tags: readonly string[], _value: unknown) => {});
+    const requestBodies: Record<string, unknown>[] = [];
+    let originalExtractAttemptCount = 0;
+    const fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      requestBodies.push(body);
+      const messages = messagesOf(body);
+      const system = String(messages.find((message) => message.role === "system")?.content ?? "");
+      const user = String(messages.find((message) => message.role === "user")?.content ?? "");
+      const isChapterProbe = messages.length === 1;
+
+      if (isChapterProbe) {
+        return user.includes("SENSITIVE_STAGED_CHAPTER")
+          ? createSensitiveInputResponse()
+          : new Response(JSON.stringify(createChatCompletionResponse({ content: "PROBE_OK" })), {
+              headers: { "Content-Type": "application/json" },
+              status: 200
+            });
+      }
+      if (system.includes("独立中间卡片")) {
+        if (user.includes("SENSITIVE_STAGED_CHAPTER") && originalExtractAttemptCount === 0) {
+          originalExtractAttemptCount += 1;
+          return createSensitiveInputResponse();
+        }
+        return new Response(
+          JSON.stringify(createChatCompletionResponse({ content: JSON.stringify({ cards: [] }) })),
+          { headers: { "Content-Type": "application/json" }, status: 200 }
+        );
+      }
+      throw new Error(`unexpected staged request: ${system}`);
+    });
+    const service = createWindowRunService({
+      clock: { now: () => "2026-08-09T00:00:00.000Z" },
+      credentialStore,
+      fetch,
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      onRuntimeState: async () => {},
+      providerStore: createProviderStore(createProviderConfig(apiKeyRef)),
+      registerReport: () => {},
+      taskLogger: { append, setSecrets: vi.fn() } as any,
+      // Keep a broken implementation bounded: an outer retry would receive a
+      // successful second full-window response, but the assertions below still fail.
+      templateBatchFailureRetryIntervalMs: 1
+    });
+
+    await expect(
+      service.runJobWindows({
+        artifacts,
+        job: {
+          ...createWindowRunJob({ templateIds: ["template-1"] }),
+          flowVersion: "staged-card-v1"
+        }
+      })
+    ).resolves.toMatchObject({ ok: true });
+
+    const probeBodies = requestBodies.filter((body) => messagesOf(body).length === 1);
+    const extractBodies = requestBodies.filter((body) =>
+      String(messagesOf(body).find((message) => message.role === "system")?.content ?? "").includes(
+        "独立中间卡片"
+      )
+    );
+    expect(requestBodies).toHaveLength(4);
+    expect(probeBodies).toHaveLength(2);
+    expect(extractBodies).toHaveLength(2);
+    const filteredExtractPrompt = String(
+      messagesOf(extractBodies[1]!).find((message) => message.role === "user")?.content ?? ""
+    );
+    expect(filteredExtractPrompt).toContain("SAFE_STAGED_CHAPTER");
+    expect(filteredExtractPrompt).not.toContain("SENSITIVE_STAGED_CHAPTER");
+    expect(append).toHaveBeenCalledWith(
+      ["简要流程", "输入敏感章节跳过"],
+      expect.objectContaining({ 跳过章节编号: ["152"] })
+    );
+    expect(
+      append.mock.calls.filter(([tags]) => JSON.stringify(tags) === JSON.stringify(["错误", "批次重试"]))
+    ).toHaveLength(0);
+  }, 20000);
+
+  it.each(["match", "merge"] as const)(
+    "marks a sensitive staged %s candidate as skipped_sensitive without chapter probing or batch retry",
+    async (sensitiveStage) => {
+      const projectRoot = await fs.mkdtemp(
+        path.join(os.tmpdir(), `novel-extractor-staged-sensitive-${sensitiveStage}-`)
+      );
+      scratchDirs.push(projectRoot);
+      await writeSingleWindowText(projectRoot);
+      const template = createTemplate({ id: "template-1", name: "人物", fileName: "人物.md" });
+      const reportPath = path.join(projectRoot, "assets", "books", "book-1", "reports", template.fileName);
+      await fs.mkdir(path.dirname(reportPath), { recursive: true });
+      await fs.writeFile(reportPath, "# 人物\n\n### 韩立\n\n- 身份：旧身份\n", "utf8");
+
+      const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+      const apiKeyRef = credentialStore.saveApiKey({
+        providerConfigId: "provider-1",
+        apiKey: `sk-staged-sensitive-${sensitiveStage}`
+      });
+      const append = vi.fn(async (_tags: readonly string[], _value: unknown) => {});
+      const requestBodies: Record<string, unknown>[] = [];
+      let sensitiveStageAttemptCount = 0;
+      const fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        requestBodies.push(body);
+        const messages = messagesOf(body);
+        const system = String(messages.find((message) => message.role === "system")?.content ?? "");
+        const user = String(messages.find((message) => message.role === "user")?.content ?? "{}");
+        if (system.includes("独立中间卡片")) {
+          return new Response(
+            JSON.stringify(
+              createChatCompletionResponse({
+                content: JSON.stringify({
+                  cards: [
+                    {
+                      cardName: "韩立",
+                      summary: "韩立获得新身份。",
+                      cardMarkdown: "### 韩立\n\n- 身份：新身份\n",
+                      evidence: [{ chapterTitle: "第一章", excerpt: "主角整理旧资料。" }]
+                    }
+                  ]
+                })
+              })
+            ),
+            { headers: { "Content-Type": "application/json" }, status: 200 }
+          );
+        }
+        if (system.includes("同一份正式报告中的旧卡片生成当前内容摘要")) {
+          const payload = JSON.parse(user) as { cards?: Array<{ cardHash: string; cardId: string }> };
+          return new Response(
+            JSON.stringify(
+              createChatCompletionResponse({
+                content: JSON.stringify({
+                  summaries: (payload.cards ?? []).map((card) => ({
+                    cardHash: card.cardHash,
+                    cardId: card.cardId,
+                    summary: "韩立是身份明确的修士。"
+                  }))
+                })
+              })
+            ),
+            { headers: { "Content-Type": "application/json" }, status: 200 }
+          );
+        }
+        if (system.includes("判断当前一张中间候选卡片")) {
+          if (sensitiveStage === "match") {
+            sensitiveStageAttemptCount += 1;
+            if (sensitiveStageAttemptCount === 1) {
+              return createSensitiveInputResponse();
+            }
+            return new Response(
+              JSON.stringify(
+                createChatCompletionResponse({
+                  toolCalls: [
+                    createToolCall("match-after-broken-retry", "submit_match_result", {
+                      result: "new",
+                      matchedCardIds: [],
+                      reason: "仅用于限制回归测试失败时的重试次数。"
+                    })
+                  ]
+                })
+              ),
+              { headers: { "Content-Type": "application/json" }, status: 200 }
+            );
+          }
+          const payload = JSON.parse(user) as { indexCards: Array<{ cardId: string }> };
+          return new Response(
+            JSON.stringify(
+              createChatCompletionResponse({
+                toolCalls: [
+                  createToolCall("match-1", "submit_match_result", {
+                    result: "matched",
+                    matchedCardIds: [payload.indexCards[0]!.cardId],
+                    reason: "同一人物"
+                  })
+                ]
+              })
+            ),
+            { headers: { "Content-Type": "application/json" }, status: 200 }
+          );
+        }
+        if (system.includes("当前模式：")) {
+          if (sensitiveStage === "merge") {
+            sensitiveStageAttemptCount += 1;
+            if (sensitiveStageAttemptCount === 1) {
+              return createSensitiveInputResponse();
+            }
+            const payload = JSON.parse(user) as {
+              candidate: { cardMarkdown: string; cardName: string };
+              matchedCards: Array<{ cardId: string }>;
+            };
+            return new Response(
+              JSON.stringify(
+                createChatCompletionResponse({
+                  toolCalls: [
+                    createToolCall("merge-after-broken-retry", "apply_whole_card_changes", {
+                      changes: [
+                        {
+                          targetCardId: payload.matchedCards[0]!.cardId,
+                          content: payload.candidate.cardMarkdown,
+                          summary: `${payload.candidate.cardName} 的合并后摘要。`
+                        }
+                      ]
+                    })
+                  ]
+                })
+              ),
+              { headers: { "Content-Type": "application/json" }, status: 200 }
+            );
+          }
+          throw new Error(`unexpected staged merge request for ${sensitiveStage}`);
+        }
+        throw new Error(`unexpected staged request: ${system}`);
+      });
+      const service = createWindowRunService({
+        clock: { now: () => "2026-08-09T00:00:00.000Z" },
+        credentialStore,
+        fetch,
+        findExistingReport: () => undefined,
+        idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+        onRuntimeState: async () => {},
+        providerStore: createProviderStore(createProviderConfig(apiKeyRef)),
+        registerReport: () => {},
+        taskLogger: { append, setSecrets: vi.fn() } as any,
+        templateBatchFailureRetryIntervalMs: 1
+      });
+
+      await expect(
+        service.runJobWindows({
+          artifacts: createWindowArtifacts({ projectRoot, templates: [template] }),
+          job: {
+            ...createWindowRunJob({ templateIds: [template.id] }),
+            flowVersion: "staged-card-v1"
+          }
+        })
+      ).resolves.toMatchObject({ ok: true });
+
+      expect(requestBodies.filter((body) => messagesOf(body).length === 1)).toHaveLength(0);
+      expect(sensitiveStageAttemptCount).toBe(1);
+      expect(
+        append.mock.calls.filter(([tags]) => JSON.stringify(tags) === JSON.stringify(["错误", "批次重试"]))
+      ).toHaveLength(0);
+      expect(append).toHaveBeenCalledWith(
+        ["上下文", "输入敏感候选跳过"],
+        expect.objectContaining({
+          阶段: sensitiveStage,
+          候选卡片ID: "candidate-0001",
+          处置: "skip_candidate"
+        })
+      );
+      const state = JSON.parse(
+        await fs.readFile(
+          path.join(projectRoot, "runs", "job-1", "intermediate", "window-1", "template-1.state.json"),
+          "utf8"
+        )
+      ) as { candidates: Array<{ failure?: { code?: string }; status: string }> };
+      expect(state.candidates).toEqual([
+        expect.objectContaining({
+          status: "skipped_sensitive",
+          failure: expect.objectContaining({ code: "STAGED_SENSITIVE_CANDIDATE_SKIPPED" })
+        })
+      ]);
+      const coverage = JSON.parse(
+        await fs.readFile(path.join(projectRoot, "metadata", "coverage", "coverage-index.json"), "utf8")
+      ) as { records: Array<{ status: string }> };
+      expect(coverage.records).toEqual([expect.objectContaining({ status: "no_update" })]);
+    },
+    20000
+  );
+
+  it("fails a sensitive staged index once with an auditable blocked terminal state and no chapter probe", async () => {
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-staged-sensitive-index-"));
+    scratchDirs.push(projectRoot);
+    await writeSingleWindowText(projectRoot);
+    const template = createTemplate({ id: "template-1", name: "人物", fileName: "人物.md" });
+    const reportPath = path.join(projectRoot, "assets", "books", "book-1", "reports", template.fileName);
+    await fs.mkdir(path.dirname(reportPath), { recursive: true });
+    await fs.writeFile(reportPath, "# 人物\n\n### 韩立\n\n- 身份：旧身份\n", "utf8");
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+    const apiKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-1",
+      apiKey: "sk-staged-sensitive-index"
+    });
+    const append = vi.fn(async (_tags: readonly string[], _value: unknown) => {});
+    const requestBodies: Record<string, unknown>[] = [];
+    let indexAttemptCount = 0;
+    const fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      requestBodies.push(body);
+      const messages = messagesOf(body);
+      const system = String(messages.find((message) => message.role === "system")?.content ?? "");
+      const user = String(messages.find((message) => message.role === "user")?.content ?? "{}");
+      if (system.includes("独立中间卡片")) {
+        return new Response(
+          JSON.stringify(createChatCompletionResponse({ content: JSON.stringify({ cards: [] }) })),
+          { headers: { "Content-Type": "application/json" }, status: 200 }
+        );
+      }
+      if (system.includes("同一份正式报告中的旧卡片生成当前内容摘要")) {
+        indexAttemptCount += 1;
+        if (indexAttemptCount === 1) {
+          return createSensitiveInputResponse();
+        }
+        const payload = JSON.parse(user) as { cards?: Array<{ cardHash: string; cardId: string }> };
+        return new Response(
+          JSON.stringify(
+            createChatCompletionResponse({
+              content: JSON.stringify({
+                summaries: (payload.cards ?? []).map((card) => ({
+                  cardHash: card.cardHash,
+                  cardId: card.cardId,
+                  summary: "韩立是修士。"
+                }))
+              })
+            })
+          ),
+          { headers: { "Content-Type": "application/json" }, status: 200 }
+        );
+      }
+      throw new Error(`unexpected staged request: ${system}`);
+    });
+    const service = createWindowRunService({
+      clock: { now: () => "2026-08-09T00:00:00.000Z" },
+      credentialStore,
+      fetch,
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      onRuntimeState: async () => {},
+      providerStore: createProviderStore(createProviderConfig(apiKeyRef)),
+      registerReport: () => {},
+      taskLogger: { append, setSecrets: vi.fn() } as any,
+      templateBatchFailureRetryIntervalMs: 1
+    });
+
+    const result = await service.runJobWindows({
+      artifacts: createWindowArtifacts({ projectRoot, templates: [template] }),
+      job: {
+        ...createWindowRunJob({ templateIds: [template.id] }),
+        flowVersion: "staged-card-v1"
+      }
+    });
+
+    expect(result).toMatchObject({ ok: false, error: { code: "job_failed" } });
+    expect(indexAttemptCount).toBe(1);
+    expect(requestBodies).toHaveLength(2);
+    expect(requestBodies.filter((body) => messagesOf(body).length === 1)).toHaveLength(0);
+    expect(append).toHaveBeenCalledWith(
+      ["错误", "输入敏感阶段阻塞"],
+      expect.objectContaining({
+        阶段: "index",
+        处置: "block_stage",
+        错误代码: "STAGED_SENSITIVE_INPUT_BLOCKED"
+      })
+    );
+    expect(
+      append.mock.calls.filter(([tags]) => JSON.stringify(tags) === JSON.stringify(["错误", "批次重试"]))
+    ).toHaveLength(0);
+  }, 20000);
+
+  it("records the first staged MiniMax Token Plan failure and waits for its reset delay instead of the fixed retry", async () => {
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-staged-token-plan-"));
+    scratchDirs.push(projectRoot);
+    await writeSingleWindowText(projectRoot);
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+    const apiKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-1",
+      apiKey: "sk-staged-token-plan"
+    });
+    let requestCount = 0;
+    const fetch = vi.fn(async () => {
+      requestCount += 1;
+      if (requestCount === 1) {
+        return new Response(JSON.stringify({ error: { message: "已达到 Token Plan 用量上限" } }), {
+          headers: { "Content-Type": "application/json" },
+          status: 500
+        });
+      }
+      return new Response(
+        JSON.stringify(createChatCompletionResponse({ content: JSON.stringify({ cards: [] }) })),
+        { headers: { "Content-Type": "application/json" }, status: 200 }
+      );
+    });
+    const tokenPlanWaitGate = {
+      getRemainingDelayMs: vi.fn(() => undefined),
+      recordFailure: vi.fn(async () => 75)
+    };
+    const append = vi.fn(async (_tags: readonly string[], _value: unknown) => {});
+    const onTokenPlanWaitStarted = vi.fn();
+    const onTokenPlanWaitEnded = vi.fn();
+    const service = createWindowRunService({
+      clock: { now: () => "2026-08-09T00:00:00.000Z" },
+      credentialStore,
+      fetch,
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      onRuntimeState: async () => {},
+      onTokenPlanWaitStarted,
+      onTokenPlanWaitEnded,
+      providerStore: createProviderStore(createProviderConfig(apiKeyRef)),
+      registerReport: () => {},
+      taskLogger: { append, setSecrets: vi.fn() } as any,
+      templateBatchFailureRetryIntervalMs: 10,
+      tokenPlanWaitGate
+    });
+
+    await expect(
+      service.runJobWindows({
+        artifacts: createWindowArtifacts({
+          projectRoot,
+          templates: [createTemplate({ id: "template-1", name: "人物", fileName: "人物.md" })]
+        }),
+        job: {
+          ...createWindowRunJob({ templateIds: ["template-1"] }),
+          flowVersion: "staged-card-v1"
+        }
+      })
+    ).resolves.toMatchObject({ ok: true });
+
+    expect(tokenPlanWaitGate.recordFailure).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(onTokenPlanWaitStarted).toHaveBeenCalledOnce();
+    expect(onTokenPlanWaitEnded).toHaveBeenCalledOnce();
+    const retryDelays = append.mock.calls
+      .filter(([tags]) => JSON.stringify(tags) === JSON.stringify(["错误", "批次重试"]))
+      .map(([, value]) => (value as Record<string, unknown>).下次重试延迟毫秒);
+    expect(retryDelays).toEqual([75]);
+    expect(append).toHaveBeenCalledWith(
+      ["简要流程", "限流"],
+      expect.objectContaining({
+        模板: "人物模板",
+        章节范围: "1",
+        错误: "MiniMax Token Plan 额度已用尽，等待额度窗口重置",
+        下次重试延迟毫秒: 75
+      })
+    );
+  }, 20000);
+
+  it("treats a staged provider context limit as fatal without entering the fixed batch retry loop", async () => {
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-staged-context-limit-"));
+    scratchDirs.push(projectRoot);
+    await writeSingleWindowText(projectRoot);
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+    const apiKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-1",
+      apiKey: "sk-staged-context-limit"
+    });
+    const append = vi.fn(async (_tags: readonly string[], _value: unknown) => {});
+    let requestCount = 0;
+    const fetch = vi.fn(async () => {
+      requestCount += 1;
+      if (requestCount === 1) {
+        return createContextLimitResponse();
+      }
+      return new Response(
+        JSON.stringify(createChatCompletionResponse({ content: JSON.stringify({ cards: [] }) })),
+        { headers: { "Content-Type": "application/json" }, status: 200 }
+      );
+    });
+    const service = createWindowRunService({
+      clock: { now: () => "2026-08-09T00:00:00.000Z" },
+      credentialStore,
+      fetch,
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      onRuntimeState: async () => {},
+      providerStore: createProviderStore(createProviderConfig(apiKeyRef)),
+      registerReport: () => {},
+      taskLogger: { append, setSecrets: vi.fn() } as any,
+      templateBatchFailureRetryIntervalMs: 1
+    });
+
+    const result = await service.runJobWindows({
+      artifacts: createWindowArtifacts({
+        projectRoot,
+        templates: [createTemplate({ id: "template-1", name: "人物", fileName: "人物.md" })]
+      }),
+      job: {
+        ...createWindowRunJob({ templateIds: ["template-1"] }),
+        flowVersion: "staged-card-v1"
+      }
+    });
+
+    expect(result).toMatchObject({ ok: false, error: { code: "job_failed" } });
+    const failureMessage = result.ok === false && result.error.code === "job_failed" ? result.error.message : "";
+    expect(failureMessage).toContain("上下文超限");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(append).toHaveBeenCalledWith(
+      ["错误", "大模型请求失败"],
+      expect.objectContaining({ 阶段: "extract", HTTP状态: 400, 输入敏感判定: false })
+    );
+    expect(
+      append.mock.calls.filter(([tags]) => JSON.stringify(tags) === JSON.stringify(["错误", "批次重试"]))
+    ).toHaveLength(0);
+  }, 20000);
+
+  it("settles successful staged usage before a later model failure terminates the window", async () => {
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-staged-failed-usage-"));
+    scratchDirs.push(projectRoot);
+    await writeSingleWindowText(projectRoot);
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+    const apiKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-1",
+      apiKey: "sk-staged-failed-usage"
+    });
+    let matchAttemptCount = 0;
+    const fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      const system = String(messagesOf(body).find((message) => message.role === "system")?.content ?? "");
+      if (system.includes("独立中间卡片")) {
+        return new Response(
+          JSON.stringify(
+            createChatCompletionResponse({
+              content: JSON.stringify({
+                cards: [
+                  {
+                    cardName: "韩立",
+                    summary: "韩立整理旧资料。",
+                    cardMarkdown: "### 韩立\n\n- 行事：谨慎。",
+                    evidence: [{ chapterTitle: "第一章", excerpt: "主角整理旧资料。" }]
+                  }
+                ]
+              })
+            })
+          ),
+          { headers: { "Content-Type": "application/json" }, status: 200 }
+        );
+      }
+      if (system.includes("判断当前一张中间候选卡片")) {
+        matchAttemptCount += 1;
+        if (matchAttemptCount === 1) {
+          return createContextLimitResponse();
+        }
+        return new Response(
+          JSON.stringify(
+            createChatCompletionResponse({
+              toolCalls: [
+                createToolCall("match-1", "submit_match_result", {
+                  result: "new",
+                  matchedCardIds: [],
+                  reason: "独立候选卡。"
+                })
+              ]
+            })
+          ),
+          { headers: { "Content-Type": "application/json" }, status: 200 }
+        );
+      }
+      throw new Error(`unexpected staged request: ${system}`);
+    });
+    const runtimeStates: JobRuntimeState[] = [];
+    const service = createWindowRunService({
+      clock: { now: () => "2026-08-09T00:00:00.000Z" },
+      credentialStore,
+      fetch,
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      onRuntimeState: async (state) => {
+        runtimeStates.push(structuredClone(state));
+      },
+      providerStore: createProviderStore(createProviderConfig(apiKeyRef)),
+      registerReport: () => {},
+      taskLogger: { append: vi.fn(async () => {}), setSecrets: vi.fn() } as any,
+      templateBatchFailureRetryIntervalMs: 1
+    });
+
+    const result = await service.runJobWindows({
+      artifacts: createWindowArtifacts({
+        projectRoot,
+        templates: [createTemplate({ id: "template-1", name: "人物", fileName: "人物.md" })]
+      }),
+      job: {
+        ...createWindowRunJob({ templateIds: ["template-1"] }),
+        flowVersion: "staged-card-v1"
+      }
+    });
+
+    expect(result).toMatchObject({ ok: false, error: { code: "job_failed" } });
+    expect(matchAttemptCount).toBe(1);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(runtimeStates.at(-1)).toMatchObject({
+      status: "failed",
+      usage: {
+        inputTokens: 11,
+        outputTokens: 7,
+        totalTokens: 18
+      }
+    });
+  }, 20000);
+
   it("forwards the staged merge write-ahead callback to the builtin report-card tool", async () => {
     const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-staged-runtime-wal-"));
     scratchDirs.push(projectRoot);
@@ -6402,6 +7022,18 @@ function createSensitiveInputResponse(): Response {
       error: {
         code: "image_content_policy_violation",
         message: "input new_sensitive (1026)"
+      }
+    }),
+    { headers: { "Content-Type": "application/json" }, status: 400 }
+  );
+}
+
+function createContextLimitResponse(): Response {
+  return new Response(
+    JSON.stringify({
+      error: {
+        code: "context_length_exceeded",
+        message: "This model's maximum context length is 128000 tokens"
       }
     }),
     { headers: { "Content-Type": "application/json" }, status: 400 }

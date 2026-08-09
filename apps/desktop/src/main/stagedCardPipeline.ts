@@ -65,6 +65,15 @@ import {
   type StagedCardStage
 } from "./stagedCardPrompts";
 import {
+  createStagedSensitiveInputError,
+  isStagedSensitiveInputError,
+  resolveStagedSensitiveFailure,
+  StagedSensitiveCandidateSkipError,
+  StagedSensitiveInputBlockedError,
+  type StagedSensitiveFailureResolution,
+  type StagedSensitiveInputPolicy
+} from "./stagedSensitiveRecovery";
+import {
   toReportCardIndexIdentity,
   toReportCardIndexRelativePath
 } from "./templateBatchArtifacts";
@@ -186,6 +195,14 @@ export interface StagedCardPipelineInput {
   rulesSemanticHash?: string;
   model: {
     complete(request: StagedCardPipelineModelRequest): Promise<StagedCardPipelineModelResponse>;
+  };
+  sensitiveInput?: {
+    isSensitiveFailure(error: unknown): boolean;
+    policy?: StagedSensitiveInputPolicy;
+    resolveAttempt?(manifest: StagedContextManifest): number;
+    onDecision?(
+      decision: Extract<StagedSensitiveFailureResolution, { kind: "sensitive" }>
+    ): Promise<void> | void;
   };
   contextWindowTokens: number;
   estimatedCharsPerToken: number;
@@ -497,11 +514,32 @@ async function requestModel(
     );
   }
   await input.onContextManifest?.(preparedContext.manifest);
-  const response = await input.model.complete({
-    stage: preparedContext.manifest.stage,
-    context: preparedContext,
-    toolNames: preparedContext.toolNames
-  });
+  let response: StagedCardPipelineModelResponse;
+  try {
+    response = await input.model.complete({
+      stage: preparedContext.manifest.stage,
+      context: preparedContext,
+      toolNames: preparedContext.toolNames
+    });
+  } catch (error) {
+    if (!input.sensitiveInput) {
+      throw error;
+    }
+    const resolution = resolveStagedSensitiveFailure({
+      error,
+      manifest: preparedContext.manifest,
+      isSensitiveFailure: input.sensitiveInput.isSensitiveFailure,
+      ...(input.sensitiveInput.resolveAttempt === undefined
+        ? {}
+        : { attempt: input.sensitiveInput.resolveAttempt(preparedContext.manifest) }),
+      ...(input.sensitiveInput.policy === undefined ? {} : { policy: input.sensitiveInput.policy })
+    });
+    if (resolution.kind === "not_sensitive") {
+      throw error;
+    }
+    await input.sensitiveInput.onDecision?.(resolution);
+    throw createStagedSensitiveInputError(resolution, error);
+  }
   if (usage && response.usage) {
     usage.promptTokens += response.usage.promptTokens ?? 0;
     usage.completionTokens += response.usage.completionTokens ?? 0;
@@ -1086,7 +1124,7 @@ async function ensureIndex(
       }
       return [...fixed, ...await summarizeIndexCards(input, hashReportContent(await readReport(input)), pending, usage)];
     },
-    rethrowSummaryError: (error) => isPipelineAbort(input, error)
+    rethrowSummaryError: (error) => isPipelineAbort(input, error) || isStagedSensitiveInputError(error)
   });
   if (result.status === "bootstrap_failed") {
     throw new StagedCardPipelineError(
@@ -2263,14 +2301,64 @@ async function failCandidate(
   error: unknown
 ): Promise<StagedCardProcessingState> {
   const current = state.candidates.find((candidate) => candidate.candidateId === candidateId);
-  if (!current || current.status === "failed" || current.status === "written_new" || current.status === "merged") {
+  if (
+    !current ||
+    current.status === "failed" ||
+    current.status === "written_new" ||
+    current.status === "merged" ||
+    current.status === "skipped_sensitive"
+  ) {
     return state;
   }
-  const next = transitionStagedCardCandidate(state, candidateId, {
+  const next = transitionStagedCardCandidate(state, current.candidateId, {
     status: "failed",
     failure: {
       code: error instanceof StagedCardPipelineError ? error.code : "STAGED_PIPELINE_FAILED",
       message: error instanceof Error ? error.message : String(error),
+      occurredAt: input.now()
+    },
+    updatedAt: input.now()
+  });
+  await artifactStore(input).saveState(next);
+  return next;
+}
+
+function candidateHasCommittedFieldBatch(
+  candidate: StagedCardCandidateProcessingState
+): boolean {
+  return candidate.status === "finalizing_index" ||
+    (candidate.fieldBatches?.some((batch) => batch.status === "completed") ?? false);
+}
+
+async function skipSensitiveCandidate(
+  input: StagedCardPipelineInput,
+  state: StagedCardProcessingState,
+  error: StagedSensitiveCandidateSkipError
+): Promise<StagedCardProcessingState> {
+  const candidateId = error.context.candidateId;
+  const current = candidateId === undefined
+    ? undefined
+    : state.candidates.find((candidate) => candidate.candidateId === candidateId);
+  if (!current) {
+    throw new StagedSensitiveInputBlockedError(
+      "STAGED_SENSITIVE_INPUT_BLOCKED",
+      { ...error.context, disposition: "block" },
+      { cause: error }
+    );
+  }
+  if (candidateHasCommittedFieldBatch(current)) {
+    throw new StagedSensitiveInputBlockedError(
+      "STAGED_SENSITIVE_INPUT_BLOCKED",
+      { ...error.context, disposition: "block" },
+      { cause: error }
+    );
+  }
+  const next = transitionStagedCardCandidate(state, current.candidateId, {
+    status: "skipped_sensitive",
+    failure: {
+      code: error.code,
+      message: error.message,
+      details: { ...error.context },
       occurredAt: input.now()
     },
     updatedAt: input.now()
@@ -2331,7 +2419,11 @@ export async function runStagedCardPipeline(
   for (const candidate of [...extraction.artifact.cards].sort((left, right) => left.ordinal - right.ordinal)) {
     try {
       let current = state.candidates.find((item) => item.candidateId === candidate.candidateId)!;
-      if (current.status === "written_new" || current.status === "merged") continue;
+      if (
+        current.status === "written_new" ||
+        current.status === "merged" ||
+        current.status === "skipped_sensitive"
+      ) continue;
       if (current.status === "failed") {
         state = resumeFailedStagedCardCandidate(state, candidate.candidateId, input.now());
         await store.saveState(state);
@@ -2340,7 +2432,11 @@ export async function runStagedCardPipeline(
       // A cleanup failure can mark a candidate as failed after its durable
       // state checkpoint already reached a terminal status.  Once resumed,
       // do not try to merge/write that same candidate a second time.
-      if (current.status === "written_new" || current.status === "merged") continue;
+      if (
+        current.status === "written_new" ||
+        current.status === "merged" ||
+        current.status === "skipped_sensitive"
+      ) continue;
       if (current.status === "pending_match") {
         const match = await matchCandidate(input, candidate, index, usage);
         state = transitionStagedCardCandidate(state, candidate.candidateId, {
@@ -2412,6 +2508,10 @@ export async function runStagedCardPipeline(
       // checkpoint before marking the candidate failed so an outer stale `state` value
       // cannot erase successfully committed batches.
       state = (await store.loadState(artifactKey(input))) ?? state;
+      if (error instanceof StagedSensitiveCandidateSkipError) {
+        state = await skipSensitiveCandidate(input, state, error);
+        continue;
+      }
       state = await failCandidate(input, state, candidate.candidateId, error);
       throw error;
     }

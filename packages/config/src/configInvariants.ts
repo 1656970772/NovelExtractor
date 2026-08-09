@@ -388,6 +388,29 @@ function assertStagedCardFlowDefaults(config: NovelExtractorConfig): void {
     assertStagedCardBoundaryProfile(profile, `staged card override ${outputFileName}`);
   }
 
+  assertConfigObject(defaults.sensitiveInputPolicy, "staged sensitive input policy");
+  const sensitiveInputPolicy = defaults.sensitiveInputPolicy as Record<string, unknown>;
+  assertConfigObject(sensitiveInputPolicy.scopes, "staged sensitive input policy scopes");
+  const sensitiveScopes = sensitiveInputPolicy.scopes as Record<string, unknown>;
+  const allowedSensitiveDispositions = {
+    raw_window: new Set(["recover_window", "block"]),
+    candidate_artifact: new Set(["skip_candidate", "block"]),
+    unscoped_artifact: new Set(["block"])
+  } as const;
+  for (const scope of ["raw_window", "candidate_artifact", "unscoped_artifact"] as const) {
+    assertConfigObject(sensitiveScopes[scope], `staged sensitive input ${scope} policy`);
+    const rule = sensitiveScopes[scope] as Record<string, unknown>;
+    assertAllowedValue(
+      String(rule.disposition),
+      allowedSensitiveDispositions[scope],
+      `staged sensitive input ${scope} disposition`
+    );
+    assertPositiveInteger(
+      rule.maxAttempts as number,
+      `staged sensitive input ${scope} max attempts`
+    );
+  }
+
   assertConfigObject(defaults.stageToolNames, "staged card stage tool names");
   const stageToolNames = defaults.stageToolNames as Record<string, unknown>;
   for (const stage of ["extract", "index"] as const) {

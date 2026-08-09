@@ -403,6 +403,15 @@ describe("config invariants", () => {
     const invalidBoundaryProfile = getDefaultConfig();
     invalidBoundaryProfile.stagedCardFlowDefaults.defaultCardBoundaryProfile.cardHeadingLevel = 4 as never;
     expectInvariantViolation(invalidBoundaryProfile, /staged card default boundary profile heading level/i);
+
+    const unsafeSensitiveDisposition = getDefaultConfig();
+    unsafeSensitiveDisposition.stagedCardFlowDefaults.sensitiveInputPolicy.scopes.unscoped_artifact
+      .disposition = "recover_window" as never;
+    expectInvariantViolation(unsafeSensitiveDisposition, /unscoped_artifact disposition/i);
+
+    const invalidSensitiveAttemptLimit = getDefaultConfig();
+    invalidSensitiveAttemptLimit.stagedCardFlowDefaults.sensitiveInputPolicy.scopes.raw_window.maxAttempts = 0;
+    expectInvariantViolation(invalidSensitiveAttemptLimit, /raw_window max attempts/i);
   });
 
   it("requires report path policy, rule layers and quantity policy defaults", () => {

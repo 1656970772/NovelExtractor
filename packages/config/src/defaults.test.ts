@@ -180,6 +180,13 @@ describe("default config", () => {
           fieldStrategy: "level-four-sections"
         }
       },
+      sensitiveInputPolicy: {
+        scopes: {
+          raw_window: { disposition: "recover_window", maxAttempts: 1 },
+          candidate_artifact: { disposition: "skip_candidate", maxAttempts: 1 },
+          unscoped_artifact: { disposition: "block", maxAttempts: 1 }
+        }
+      },
       stageToolNames: {
         extract: [],
         index: [],

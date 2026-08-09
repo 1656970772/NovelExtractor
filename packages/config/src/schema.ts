@@ -132,6 +132,31 @@ export interface StagedCardBoundaryProfile {
   fieldStrategy: StagedCardFieldStrategy;
 }
 
+export type StagedSensitiveInputScope =
+  | "raw_window"
+  | "candidate_artifact"
+  | "unscoped_artifact";
+
+export type StagedSensitiveInputDisposition =
+  | "recover_window"
+  | "skip_candidate"
+  | "block";
+
+export interface StagedSensitiveInputScopePolicy<
+  Disposition extends StagedSensitiveInputDisposition = StagedSensitiveInputDisposition
+> {
+  disposition: Disposition;
+  maxAttempts: number;
+}
+
+export interface StagedSensitiveInputPolicy {
+  scopes: {
+    raw_window: StagedSensitiveInputScopePolicy<"recover_window" | "block">;
+    candidate_artifact: StagedSensitiveInputScopePolicy<"skip_candidate" | "block">;
+    unscoped_artifact: StagedSensitiveInputScopePolicy<"block">;
+  };
+}
+
 export interface StagedCardFlowDefaults {
   flowVersion: typeof STAGED_CARD_FLOW_VERSION;
   summaryTargetChars: number;
@@ -142,6 +167,7 @@ export interface StagedCardFlowDefaults {
   maxStructuredCorrectionRounds: number;
   defaultCardBoundaryProfile: StagedCardBoundaryProfile;
   cardBoundaryProfileOverrides: Record<string, StagedCardBoundaryProfile>;
+  sensitiveInputPolicy: StagedSensitiveInputPolicy;
   stageToolNames: {
     extract: [];
     index: [];
