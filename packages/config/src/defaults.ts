@@ -132,8 +132,8 @@ const DEFAULT_CONFIG_SOURCE = defineNovelExtractorConfig({
   },
   stagedCardFlowDefaults: {
     flowVersion: "staged-card-v1",
-    summaryTargetChars: 80,
-    summaryMaxChars: 99,
+    summaryTargetChars: 200,
+    summaryMaxChars: 300,
     intermediateDirectoryName: "intermediate",
     cardIndexRelativeDirectory: "metadata/card-index",
     modelInteractionMaxChars: 500_000,
@@ -151,7 +151,7 @@ const DEFAULT_CONFIG_SOURCE = defineNovelExtractorConfig({
     stageToolNames: {
       extract: [],
       index: [],
-      match: [],
+      match: ["submit_match_result"],
       merge: {
         whole_card: ["apply_whole_card_changes", "skip_report_card_changes"],
         field_batch: ["apply_field_batch_changes", "skip_report_card_changes"]

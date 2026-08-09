@@ -3,6 +3,7 @@ export type ToolEffect = "read" | "write" | "state";
 const TOOL_EFFECTS = {
   apply_field_batch_changes: "write",
   apply_whole_card_changes: "write",
+  submit_match_result: "state",
   read_file: "read",
   read_report_excerpt: "read",
   grep: "read",
@@ -19,6 +20,8 @@ const TOOL_EFFECTS = {
   kill_shell: "write",
   mark_no_update: "state"
 } as const;
+
+export const STAGED_CARD_MATCH_TOOL_NAME = "submit_match_result" as const;
 
 export const REPORT_CARD_MERGE_TOOL_NAMES = {
   whole_card: ["apply_whole_card_changes", "skip_report_card_changes"],

@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  assertReportCardIndexMatchesReport,
   buildReportCardIndexRefreshPlan,
   ensureReportCardIndex,
   loadReportCardIndex,
@@ -118,6 +119,105 @@ describe("report card index", () => {
     expect(upgraded.summaryReevaluatedCardIds).toEqual([]);
     expect(upgraded.index.reportIdentity).toBe(baseInput.reportIdentity);
     expect(upgraded.index.cards[0]?.summary).toBe("谨慎的修士");
+  });
+
+  it("uses the configured 300-character summary hard limit when loading without an override", async () => {
+    await fs.mkdir(path.dirname(reportPath), { recursive: true });
+    await fs.writeFile(reportPath, "### 韩立\n\n- 性格：谨慎\n", "utf8");
+    const acceptedSummary = "摘".repeat(250);
+    await ensureReportCardIndex({
+      ...baseInput,
+      projectRoot: tempRoot,
+      summaryMaxChars: 300,
+      summarizeCards: async (requests) =>
+        requests.map((request) => ({ cardId: request.cardId, summary: acceptedSummary }))
+    });
+
+    await expect(
+      loadReportCardIndex({
+        projectRoot: tempRoot,
+        indexRelativePath: baseInput.indexRelativePath,
+        reportRelativePath: baseInput.reportRelativePath
+      })
+    ).resolves.toMatchObject({ status: "ready", index: { cards: [{ summary: acceptedSummary }] } });
+
+    const indexPath = path.join(tempRoot, ...baseInput.indexRelativePath.split("/"));
+    const oversized = JSON.parse(await fs.readFile(indexPath, "utf8")) as {
+      cards: Array<{ summary: string }>;
+    };
+    oversized.cards[0]!.summary = "超".repeat(301);
+    await fs.writeFile(indexPath, `${JSON.stringify(oversized, null, 2)}\n`, "utf8");
+
+    await expect(
+      loadReportCardIndex({
+        projectRoot: tempRoot,
+        indexRelativePath: baseInput.indexRelativePath,
+        reportRelativePath: baseInput.reportRelativePath
+      })
+    ).rejects.toMatchObject({ code: "REPORT_CARD_INDEX_INVALID" });
+  });
+
+  it("validates existing card names against the report and automatically rebuilds inconsistent metadata", async () => {
+    const reportContent = "### 韩立\n\n- 性格：谨慎\n";
+    await fs.mkdir(path.dirname(reportPath), { recursive: true });
+    await fs.writeFile(reportPath, reportContent, "utf8");
+    const created = await ensureReportCardIndex({
+      ...baseInput,
+      projectRoot: tempRoot,
+      summarizeCards: async (requests) =>
+        requests.map((request) => ({ cardId: request.cardId, summary: "谨慎的修士" }))
+    });
+    const corrupted = structuredClone(created.index);
+    corrupted.cards[0]!.cardName = "王林";
+    const indexPath = path.join(tempRoot, ...baseInput.indexRelativePath.split("/"));
+    await fs.writeFile(indexPath, `${JSON.stringify(corrupted, null, 2)}\n`, "utf8");
+
+    expect(() =>
+      assertReportCardIndexMatchesReport({
+        index: corrupted,
+        reportContent,
+        reportRelativePath: baseInput.reportRelativePath,
+        boundaryProfile,
+        summaryMaxChars: baseInput.summaryMaxChars
+      })
+    ).toThrowError(expect.objectContaining({ code: "REPORT_CARD_INDEX_STALE" }));
+
+    const repaired = await ensureReportCardIndex({
+      ...baseInput,
+      projectRoot: tempRoot,
+      summarizeCards: async () => {
+        throw new Error("unchanged card content must keep its validated summary");
+      }
+    });
+
+    expect(repaired.status).toBe("rebuilt");
+    expect(repaired.summaryReevaluatedCardIds).toEqual([]);
+    expect(repaired.index.cards[0]).toMatchObject({ cardName: "韩立", summary: "谨慎的修士" });
+  });
+
+  it("automatically rebuilds a structurally invalid existing index from the formal report", async () => {
+    await fs.mkdir(path.dirname(reportPath), { recursive: true });
+    await fs.writeFile(reportPath, "### 韩立\n\n- 性格：谨慎\n", "utf8");
+    const created = await ensureReportCardIndex({
+      ...baseInput,
+      projectRoot: tempRoot,
+      summarizeCards: summarize
+    });
+    const corrupted = structuredClone(created.index);
+    corrupted.cards[0]!.summary = "x".repeat(baseInput.summaryMaxChars + 1);
+    const indexPath = path.join(tempRoot, ...baseInput.indexRelativePath.split("/"));
+    await fs.writeFile(indexPath, `${JSON.stringify(corrupted, null, 2)}\n`, "utf8");
+
+    const rebuilt = await ensureReportCardIndex({
+      ...baseInput,
+      projectRoot: tempRoot,
+      summarizeCards: async (requests) =>
+        requests.map((request) => ({ cardId: request.cardId, summary: "修复后的摘要" }))
+    });
+
+    expect(rebuilt).toMatchObject({ status: "rebuilt", changeKind: "updated" });
+    expect(rebuilt.summaryReevaluatedCardIds).toEqual([rebuilt.index.cards[0]!.cardId]);
+    expect(rebuilt.index.cards[0]!.summary).toBe("修复后的摘要");
   });
 
   it("re-evaluates every changed card summary while allowing an accurate old summary to remain unchanged", async () => {

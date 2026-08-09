@@ -3,7 +3,9 @@ import {
   StagedCardProtocolError,
   countUnicodeCodePoints,
   createStagedCardFile,
-  normalizeStagedCardFile
+  normalizeStagedCardMarkdown,
+  normalizeStagedCardFile,
+  repairStagedCardFileReportSuffixes
 } from "./stagedCards";
 
 const summaryMaxChars = 80;
@@ -119,6 +121,17 @@ describe("staged card file protocol", () => {
         file.cards[1]
       ]
     };
+    const appendedReport = {
+      ...file,
+      cards: [
+        {
+          ...file.cards[0],
+          cardMarkdown:
+            "### 韩立\n\n- 身份：修炼者。\n\n# 《作品名》角色报告\n\n## 角色卡片\n\n报告外正文。\n"
+        },
+        file.cards[1]
+      ]
+    };
 
     expectProtocolError(
       () => normalizeStagedCardFile(duplicateIds, { summaryMaxChars }),
@@ -132,6 +145,48 @@ describe("staged card file protocol", () => {
       () => normalizeStagedCardFile(multipleCards, { summaryMaxChars }),
       "MULTIPLE_CARD_HEADINGS"
     );
+    expectProtocolError(
+      () => normalizeStagedCardFile(appendedReport, { summaryMaxChars }),
+      "CARD_OUTSIDE_CONTENT"
+    );
+  });
+
+  it("shares the strict single-card boundary validator and ignores headings inside code fences", () => {
+    expect(
+      normalizeStagedCardMarkdown(
+        "### 韩立\n\n- 示例：\n\n```markdown\n~~~\n# 这只是代码示例\n## 不是报告正文\n```\n",
+        "韩立"
+      )
+    ).toContain("# 这只是代码示例");
+
+    expectProtocolError(
+      () =>
+        normalizeStagedCardMarkdown(
+          "### 韩立\n\n- 身份：修炼者。\n\n## 角色卡片\n\n- 额外字段：错误。\n",
+          "韩立"
+        ),
+      "CARD_OUTSIDE_CONTENT"
+    );
+  });
+
+  it("repairs only an appended report suffix while preserving persisted candidate identity", () => {
+    const original = createStagedCardFile(createFileInput(), { summaryMaxChars });
+    const legacy = {
+      ...original,
+      cards: [
+        {
+          ...original.cards[0],
+          cardMarkdown:
+            `${original.cards[0]!.cardMarkdown}\n\n# 《作品名》角色报告\n\n## 角色卡片\n\n错误后缀。\n`
+        }
+      ]
+    };
+
+    const repaired = repairStagedCardFileReportSuffixes(legacy, { summaryMaxChars });
+
+    expect(repaired?.repairedCandidateIds).toEqual([original.cards[0]!.candidateId]);
+    expect(repaired?.file.cards[0]).toEqual(original.cards[0]);
+    expect(repairStagedCardFileReportSuffixes(original, { summaryMaxChars })).toBeUndefined();
   });
 
   it("counts summaries by Unicode code point and rejects oversized summaries or empty evidence", () => {

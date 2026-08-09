@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { getDefaultConfig } from "@novel-extractor/config";
 import {
   hashReportContent,
   parseReportCards,
@@ -8,6 +9,8 @@ import {
 
 export const REPORT_CARD_INDEX_VERSION = 1;
 export const REPORT_CARD_INDEX_BOOTSTRAP_FAILURE = "INDEX_BOOTSTRAP_FAILED";
+const DEFAULT_STAGED_CARD_SUMMARY_MAX_CHARS =
+  getDefaultConfig().stagedCardFlowDefaults.summaryMaxChars;
 
 export type ReportCardIndexErrorCode =
   | "REPORT_CARD_INDEX_CORRUPTED"
@@ -433,6 +436,27 @@ function indexUsesBoundaryProfile(index: ReportCardIndex, boundaryProfile: Repor
   return index.cards.every((card) => sameBoundaryProfile(card.boundaryProfile, boundaryProfile));
 }
 
+function indexMatchesRefreshPlan(
+  index: ReportCardIndex,
+  plan: ReportCardIndexRefreshPlan
+): boolean {
+  return (
+    index.reportHash === plan.reportHash &&
+    index.cards.length === plan.cards.length &&
+    index.cards.every((indexCard, ordinal) => {
+      const reportCard = plan.cards[ordinal];
+      return (
+        reportCard !== undefined &&
+        indexCard.cardId === reportCard.cardId &&
+        indexCard.cardName === reportCard.cardName &&
+        indexCard.cardHash === reportCard.cardHash &&
+        indexCard.ordinal === reportCard.ordinal &&
+        sameBoundaryProfile(indexCard.boundaryProfile, reportCard.boundaryProfile)
+      );
+    })
+  );
+}
+
 function restrictFailedSummaryRequests(
   previousIndex: ReportCardIndex | undefined,
   currentReportHash: string,
@@ -656,20 +680,7 @@ export function assertReportCardIndexMatchesReport(input: {
     boundaryProfile: input.boundaryProfile,
     previousIndex: input.index
   });
-  const matches =
-    input.index.reportHash === plan.reportHash &&
-    input.index.cards.length === plan.cards.length &&
-    input.index.cards.every((indexCard, ordinal) => {
-      const reportCard = plan.cards[ordinal];
-      return (
-        reportCard !== undefined &&
-        indexCard.cardId === reportCard.cardId &&
-        indexCard.cardHash === reportCard.cardHash &&
-        indexCard.ordinal === reportCard.ordinal &&
-        sameBoundaryProfile(indexCard.boundaryProfile, reportCard.boundaryProfile)
-      );
-    });
-  if (!matches) {
+  if (!indexMatchesRefreshPlan(input.index, plan)) {
     throw new ReportCardIndexError(
       "REPORT_CARD_INDEX_STALE",
       "report-card index does not match the current report content"
@@ -688,7 +699,10 @@ export async function loadReportCardIndex(
 ): Promise<ReportCardIndexLoadResult> {
   const indexPath = resolveProjectPath(input.projectRoot, input.indexRelativePath, "card index path");
   const reportPath = resolveProjectPath(input.projectRoot, input.reportRelativePath, "report path");
-  const index = await loadIndexFile(indexPath, input.summaryMaxChars ?? 80);
+  const index = await loadIndexFile(
+    indexPath,
+    input.summaryMaxChars ?? DEFAULT_STAGED_CARD_SUMMARY_MAX_CHARS
+  );
   const reportContent = await readUtf8IfExists(reportPath);
   if (reportContent === undefined) {
     return { status: "report_missing", index };
@@ -712,7 +726,20 @@ export async function ensureReportCardIndex(
   assertSummaryMaxChars(input.summaryMaxChars);
   const indexPath = resolveProjectPath(input.projectRoot, input.indexRelativePath, "card index path");
   const reportPath = resolveProjectPath(input.projectRoot, input.reportRelativePath, "report path");
-  const previousIndex = await loadIndexFile(indexPath, input.summaryMaxChars);
+  let previousIndex: ReportCardIndex | undefined;
+  let invalidPreviousIndex = false;
+  try {
+    previousIndex = await loadIndexFile(indexPath, input.summaryMaxChars);
+  } catch (error) {
+    if (
+      error instanceof ReportCardIndexError &&
+      (error.code === "REPORT_CARD_INDEX_CORRUPTED" || error.code === "REPORT_CARD_INDEX_INVALID")
+    ) {
+      invalidPreviousIndex = true;
+    } else {
+      throw error;
+    }
+  }
   const reportContent = await readUtf8IfExists(reportPath);
 
   if (reportContent === undefined) {
@@ -731,13 +758,14 @@ export async function ensureReportCardIndex(
     });
     return {
       status: "created_empty",
-      changeKind: previousIndex ? "none" : "created",
+      changeKind: previousIndex || invalidPreviousIndex ? "updated" : "created",
       index: emptyIndex,
       summaryReevaluatedCardIds: []
     };
   }
 
   const reportHash = hashReportContent(reportContent);
+  let plan: ReportCardIndexRefreshPlan | undefined;
   if (
     previousIndex &&
     !previousIndex.bootstrapFailure &&
@@ -745,15 +773,23 @@ export async function ensureReportCardIndex(
     previousIndex.reportHash === reportHash &&
     indexUsesBoundaryProfile(previousIndex, input.boundaryProfile)
   ) {
-    return {
-      status: "reused",
-      changeKind: "none",
-      index: previousIndex,
-      summaryReevaluatedCardIds: []
-    };
+    plan = buildReportCardIndexRefreshPlan({
+      reportContent,
+      reportRelativePath: input.reportRelativePath,
+      boundaryProfile: input.boundaryProfile,
+      previousIndex
+    });
+    if (indexMatchesRefreshPlan(previousIndex, plan)) {
+      return {
+        status: "reused",
+        changeKind: "none",
+        index: previousIndex,
+        summaryReevaluatedCardIds: []
+      };
+    }
   }
 
-  const plan = buildReportCardIndexRefreshPlan({
+  plan ??= buildReportCardIndexRefreshPlan({
     reportContent,
     reportRelativePath: input.reportRelativePath,
     boundaryProfile: input.boundaryProfile,
@@ -783,7 +819,7 @@ export async function ensureReportCardIndex(
     });
     return {
       status: "rebuilt",
-      changeKind: previousIndex ? "updated" : "created",
+      changeKind: previousIndex || invalidPreviousIndex ? "updated" : "created",
       index: nextIndex,
       summaryReevaluatedCardIds: summaryRequests.map((request) => request.cardId)
     };

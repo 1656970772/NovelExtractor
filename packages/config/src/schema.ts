@@ -145,7 +145,7 @@ export interface StagedCardFlowDefaults {
   stageToolNames: {
     extract: [];
     index: [];
-    match: [];
+    match: ["submit_match_result"];
     merge: {
       whole_card: ["apply_whole_card_changes", "skip_report_card_changes"];
       field_batch: ["apply_field_batch_changes", "skip_report_card_changes"];

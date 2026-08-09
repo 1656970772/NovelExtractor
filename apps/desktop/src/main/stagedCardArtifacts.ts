@@ -1,7 +1,9 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { getDefaultConfig } from "@novel-extractor/config";
 import {
   normalizeStagedCardFile,
+  repairStagedCardFileReportSuffixes,
   STAGED_CARD_FILE_VERSION,
   STAGED_CARD_FLOW_VERSION as EXTRACTION_STAGED_CARD_FLOW_VERSION,
   type StagedCardCandidate,
@@ -15,6 +17,8 @@ import {
 
 export const STAGED_CARD_ARTIFACT_VERSION = STAGED_CARD_FILE_VERSION;
 export const STAGED_CARD_FLOW_VERSION = EXTRACTION_STAGED_CARD_FLOW_VERSION;
+const DEFAULT_STAGED_CARD_SUMMARY_MAX_CHARS =
+  getDefaultConfig().stagedCardFlowDefaults.summaryMaxChars;
 
 export type StagedCardArtifactErrorCode =
   | "STAGED_CARD_ARTIFACT_CORRUPTED"
@@ -191,7 +195,7 @@ export interface StagedCardArtifactStore {
   deleteMergeReceipt(key: StagedCardArtifactKey): Promise<void>;
 }
 
-const saveLocksByPath = new Map<string, Promise<void>>();
+const saveLocksByPath = new Map<string, Promise<unknown>>();
 
 const defaultFileSystem: StagedCardArtifactFileSystem = {
   async mkdir(directoryPath) {
@@ -250,7 +254,10 @@ function asArtifactError(error: unknown, fallbackMessage: string): StagedCardArt
   });
 }
 
-function normalizeArtifact(value: unknown, summaryMaxChars = 80): StagedCardArtifact {
+function normalizeArtifact(
+  value: unknown,
+  summaryMaxChars = DEFAULT_STAGED_CARD_SUMMARY_MAX_CHARS
+): StagedCardArtifact {
   try {
     return normalizeStagedCardFile(value, { summaryMaxChars });
   } catch (error) {
@@ -522,12 +529,12 @@ function resolveProjectPath(projectRoot: string, relativePath: string): string {
   return absolutePath;
 }
 
-async function runWithPathLock(filePath: string, action: () => Promise<void>): Promise<void> {
+async function runWithPathLock<T>(filePath: string, action: () => Promise<T>): Promise<T> {
   const previous = saveLocksByPath.get(filePath) ?? Promise.resolve();
   const current = previous.catch(() => undefined).then(action);
   saveLocksByPath.set(filePath, current);
   try {
-    await current;
+    return await current;
   } finally {
     if (saveLocksByPath.get(filePath) === current) {
       saveLocksByPath.delete(filePath);
@@ -817,7 +824,7 @@ export function createStagedCardArtifactStore(
 ): StagedCardArtifactStore {
   const projectRoot = path.resolve(options.projectRoot);
   const intermediateDirectoryName = options.intermediateDirectoryName ?? "intermediate";
-  const summaryMaxChars = options.summaryMaxChars ?? 80;
+  const summaryMaxChars = options.summaryMaxChars ?? DEFAULT_STAGED_CARD_SUMMARY_MAX_CHARS;
   const fileSystem: StagedCardArtifactFileSystem = {
     ...defaultFileSystem,
     ...options.fileSystem
@@ -862,22 +869,44 @@ export function createStagedCardArtifactStore(
   }
 
   async function loadIntermediate(key: StagedCardArtifactKey): Promise<StagedCardArtifact | undefined> {
-    const raw = await readJson(getPaths(key).cardsPath, fileSystem);
-    if (raw === undefined) {
-      return undefined;
-    }
-    const artifact = normalizeArtifact(raw, summaryMaxChars);
-    if (
-      artifact.jobId !== key.jobId ||
-      artifact.windowId !== key.windowId ||
-      artifact.templateId !== key.templateId
-    ) {
-      throw new StagedCardArtifactError(
-        "STAGED_CARD_ARTIFACT_CORRUPTED",
-        "staged-card intermediate file does not match its path identity"
-      );
-    }
-    return clone(artifact);
+    const paths = getPaths(key);
+    return runWithPathLock(paths.cardsPath, async () => {
+      const raw = await readJson(paths.cardsPath, fileSystem);
+      if (raw === undefined) {
+        return undefined;
+      }
+      let artifact: StagedCardArtifact;
+      let repairedLegacySuffix = false;
+      try {
+        artifact = normalizeArtifact(raw, summaryMaxChars);
+      } catch (validationError) {
+        let repair: ReturnType<typeof repairStagedCardFileReportSuffixes>;
+        try {
+          repair = repairStagedCardFileReportSuffixes(raw, { summaryMaxChars });
+        } catch {
+          throw validationError;
+        }
+        if (repair === undefined) {
+          throw validationError;
+        }
+        artifact = repair.file;
+        repairedLegacySuffix = true;
+      }
+      if (
+        artifact.jobId !== key.jobId ||
+        artifact.windowId !== key.windowId ||
+        artifact.templateId !== key.templateId
+      ) {
+        throw new StagedCardArtifactError(
+          "STAGED_CARD_ARTIFACT_CORRUPTED",
+          "staged-card intermediate file does not match its path identity"
+        );
+      }
+      if (repairedLegacySuffix) {
+        await writeJsonAtomicallyUnlocked(paths.cardsPath, artifact, fileSystem);
+      }
+      return clone(artifact);
+    });
   }
 
   async function saveIntermediate(artifact: StagedCardArtifact): Promise<void> {

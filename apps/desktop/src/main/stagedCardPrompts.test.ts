@@ -116,8 +116,14 @@ describe("staged card prompt contexts", () => {
     expect(body).not.toContain("card-hash-2");
     expect(body).not.toContain(candidate.evidence[0].excerpt);
     expect(body).not.toContain(RAW_NOVEL_SENTINEL);
-    expect(context.toolNames).toEqual([]);
-    expect(context.manifest).toMatchObject({ stage: "match", candidateId: candidate.candidateId, enabledTools: [] });
+    expect(body).toContain("submit_match_result");
+    expect(body).toContain("不得用正文或 JSON 正文代替工具调用");
+    expect(context.toolNames).toEqual(["submit_match_result"]);
+    expect(context.manifest).toMatchObject({
+      stage: "match",
+      candidateId: candidate.candidateId,
+      enabledTools: ["submit_match_result"]
+    });
   });
 
   it("builds whole-card merge context with host-bound metadata and dedicated apply-or-skip tools", () => {
@@ -130,7 +136,8 @@ describe("staged card prompt contexts", () => {
         { ...indexCards[0], cardMarkdown: "### 韩立\n\n- 身份：旧身份\n" },
         { ...indexCards[1], cardMarkdown: "### 银月\n\n- 关系：旧关系\n" }
       ],
-      templateRules: "保留仍有效旧事实，并用当前证据补充。"
+      templateRules: "保留仍有效旧事实，并用当前证据补充。",
+      summaryTargetChars: 200
     });
 
     const body = JSON.stringify(context.messages);
@@ -143,6 +150,7 @@ describe("staged card prompt contexts", () => {
     expect(body).not.toContain("card-hash-1");
     expect(body).not.toContain(candidate.candidateId);
     expect(body).toContain("只有实际发生变更时才提交变化摘要");
+    expect(body).toContain("变化摘要均应控制在 200 个 Unicode 字符以内");
     expect(body).toContain("apply_whole_card_changes");
     expect(body).toContain("skip_report_card_changes");
     expect(context.toolNames).toEqual(["apply_whole_card_changes", "skip_report_card_changes"]);
@@ -182,7 +190,8 @@ describe("staged card prompt contexts", () => {
       fieldManifest,
       completedBatches: [],
       totalBatchCount: 2,
-      templateRules: "只修改当前允许字段。"
+      templateRules: "只修改当前允许字段。",
+      summaryTargetChars: 200
     };
     const first = buildFieldBatchMergeStageContext({
       ...common,

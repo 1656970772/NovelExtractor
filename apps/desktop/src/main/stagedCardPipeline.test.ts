@@ -92,6 +92,21 @@ function candidate(cardName: string, fieldName = "身份", fieldValue = "修炼�
   };
 }
 
+function matchToolResponse(arguments_: {
+  result: "new" | "matched" | "uncertain";
+  matchedCardIds: Array<string | undefined>;
+  reason: string;
+}): StagedCardPipelineModelResponse {
+  return {
+    content: "",
+    toolCalls: [{
+      id: "match-1",
+      name: "submit_match_result",
+      arguments: arguments_
+    }]
+  };
+}
+
 function baseInput(input: {
   projectRoot: string;
   model: StagedCardPipelineInput["model"];
@@ -212,6 +227,50 @@ describe("stagedCardPipeline", () => {
     const persisted = JSON.parse(await readFile(result.paths.cardsPath, "utf8")) as { cards: unknown[] };
     expect(persisted.cards).toHaveLength(3);
     expect(result.paths.cardsPath).toBe(result.paths.cardsPath.replace(/\.cards\.json$/u, ".cards.json"));
+  });
+
+  it("accepts summaries above the writing target while they remain within the configured hard limit", async () => {
+    const projectRoot = await createProjectRoot();
+    const acceptedSummary = "摘".repeat(250);
+    const { model, requests } = createModel((request) => {
+      expect(request.stage).toBe("extract");
+      return {
+        content: JSON.stringify({ cards: [{ ...candidate("韩立"), summary: acceptedSummary }] })
+      };
+    });
+
+    const result = await extractStagedCardArtifact(baseInput({ projectRoot, model }));
+
+    expect(result.artifact.cards[0]?.summary).toBe(acceptedSummary);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.body).toContain("summary 应控制在 200 个 Unicode 字符以内");
+  });
+
+  it("repairs summaries above the hard limit back to the configured writing target", async () => {
+    const projectRoot = await createProjectRoot();
+    const { model, requests } = createModel((request) => {
+      if (request.stage === "extract") {
+        return {
+          content: JSON.stringify({ cards: [{ ...candidate("韩立"), summary: "超".repeat(301) }] })
+        };
+      }
+
+      expect(request.stage).toBe("repair");
+      expect(request.context.messages[0]?.content).toContain(
+        "压缩所有被点名的摘要到 200 个 Unicode 字符以内"
+      );
+      const repairPayload = request.context.messages.at(-1)?.content ?? "";
+      expect(repairPayload).toContain('"maxLength": 300');
+      expect(request.context.messages[0]?.content).not.toContain("到 300 个 Unicode 字符以内");
+      return {
+        content: JSON.stringify({ cards: [{ ...candidate("韩立"), summary: "改".repeat(200) }] })
+      };
+    });
+
+    const result = await extractStagedCardArtifact(baseInput({ projectRoot, model }));
+
+    expect(Array.from(result.artifact.cards[0]?.summary ?? "")).toHaveLength(200);
+    expect(requests.map((request) => request.stage)).toEqual(["extract", "repair"]);
   });
 
   it("rejects an interaction above the unified character limit before invoking the model", async () => {
@@ -505,10 +564,10 @@ describe("stagedCardPipeline", () => {
           indexCards: Array<{ cardId: string; cardName: string }>;
         };
         if (payload.candidate.cardName === "新人物") {
-          return { content: JSON.stringify({ result: "new", matchedCardIds: [], reason: "new" }) };
+          return matchToolResponse({ result: "new", matchedCardIds: [], reason: "new" });
         }
         const matched = payload.indexCards.find((card) => card.cardName === payload.candidate.cardName)?.cardId;
-        return { content: JSON.stringify({ result: "matched", matchedCardIds: [matched], reason: "same entity" }) };
+        return matchToolResponse({ result: "matched", matchedCardIds: [matched], reason: "same entity" });
       }
       if (request.stage === "merge") {
         const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
@@ -552,6 +611,62 @@ describe("stagedCardPipeline", () => {
     expect(result.state.candidates.map((item) => item.status)).toEqual(["written_new", "merged", "merged"]);
   });
 
+  it("repairs missing, multiple, disallowed, and semantically invalid match tool calls", async () => {
+    const projectRoot = await createProjectRoot();
+    let matchAttempt = 0;
+    const { model, requests } = createModel((request) => {
+      if (request.stage === "extract") {
+        return { content: JSON.stringify({ cards: [candidate("新人物")] }) };
+      }
+      if (request.stage === "match") {
+        matchAttempt += 1;
+        if (matchAttempt === 1) {
+          return {
+            content: JSON.stringify({ result: "new", matchedCardIds: [], reason: "错误地使用了正文 JSON" })
+          };
+        }
+        if (matchAttempt === 2) {
+          return {
+            content: "",
+            toolCalls: [
+              { id: "match-2a", name: "submit_match_result", arguments: { result: "new", matchedCardIds: [], reason: "a" } },
+              { id: "match-2b", name: "submit_match_result", arguments: { result: "new", matchedCardIds: [], reason: "b" } }
+            ]
+          };
+        }
+        if (matchAttempt === 3) {
+          return {
+            content: "",
+            toolCalls: [{ id: "match-3", name: "skip_report_card_changes", arguments: { reason: "wrong tool" } }]
+          };
+        }
+        if (matchAttempt === 4) {
+          return matchToolResponse({ result: "matched", matchedCardIds: ["missing-card"], reason: "unknown id" });
+        }
+        return matchToolResponse({ result: "new", matchedCardIds: [], reason: "报告索引中没有对应卡片" });
+      }
+      throw new Error(`unexpected ${request.stage}`);
+    });
+
+    const result = await runStagedCardPipeline(
+      baseInput({
+        projectRoot,
+        model,
+        defaults: stagedDefaults({ maxStructuredCorrectionRounds: 4 })
+      })
+    );
+
+    const matchRequests = requests.filter((request) => request.stage === "match");
+    expect(result.status).toBe("completed");
+    expect(matchRequests).toHaveLength(5);
+    expect(matchRequests.every((request) => request.toolNames.length === 1)).toBe(true);
+    expect(matchRequests.every((request) => request.toolNames[0] === "submit_match_result")).toBe(true);
+    expect(matchRequests[1]?.body).toContain("TOOL_CALL_MISSING");
+    expect(matchRequests[2]?.body).toContain("TOOL_CALL_COUNT_INVALID");
+    expect(matchRequests[3]?.body).toContain("TOOL_NOT_ALLOWED");
+    expect(matchRequests[4]?.body).toContain("TOOL_ARGUMENTS_INVALID");
+  });
+
   it("keeps all small matched cards in one merge context and updates only changed-card summaries", async () => {
     const projectRoot = await createProjectRoot();
     await writeReport(projectRoot, "# 角色卡\n\n### 韩立\n\n- 身份：旧身份\n\n### 化身\n\n- 身份：旧化身\n");
@@ -564,7 +679,11 @@ describe("stagedCardPipeline", () => {
       }
       if (request.stage === "match") {
         const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as { indexCards: Array<{ cardId: string }> };
-        return { content: JSON.stringify({ result: "uncertain", matchedCardIds: payload.indexCards.map((card) => card.cardId), reason: "two related cards" }) };
+        return matchToolResponse({
+          result: "uncertain",
+          matchedCardIds: payload.indexCards.map((card) => card.cardId),
+          reason: "two related cards"
+        });
       }
       if (request.stage === "merge") {
         const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
@@ -606,13 +725,76 @@ describe("stagedCardPipeline", () => {
     expect(mergeRequest?.body).not.toContain("十章原文专用标记-RAW-NOVEL");
   });
 
+  it("repairs a mismatched whole-card title and then a summary above the hard limit", async () => {
+    const projectRoot = await createProjectRoot();
+    await writeReport(projectRoot, "# 角色卡\n\n### 韩立\n\n- 身份：旧身份\n");
+    let mergeAttempt = 0;
+    const parameterErrors: Array<{ errorCode: string; errorMessage: string; parameterRules: Record<string, unknown> }> = [];
+    const { model, requests } = createModel((request) => {
+      if (request.stage === "extract") {
+        return { content: JSON.stringify({ cards: [candidate("韩立", "身份", "新身份")] }) };
+      }
+      if (request.stage === "index") return responseWithSummaries(request);
+      if (request.stage === "match") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+          indexCards: Array<{ cardId: string }>;
+        };
+        return matchToolResponse({
+          result: "matched",
+          matchedCardIds: [payload.indexCards[0]!.cardId],
+          reason: "same"
+        });
+      }
+
+      mergeAttempt += 1;
+      const payload = JSON.parse(
+        request.context.messages.find((message) => message.role === "user")?.content ?? "{}"
+      ) as { matchedCards: Array<{ cardId: string }> };
+      return {
+        content: "",
+        toolCalls: [{
+          id: `merge-title-${mergeAttempt}`,
+          name: "apply_whole_card_changes",
+          arguments: {
+            changes: [{
+              targetCardId: payload.matchedCards[0]!.cardId,
+              content: mergeAttempt === 1
+                ? "### 王林\n\n- 身份：错误标题。\n"
+                : "### 韩立\n\n- 身份：新身份。\n",
+              summary: mergeAttempt === 2 ? "长".repeat(301) : "韩立身份已更新。"
+            }]
+          }
+        }]
+      };
+    });
+    const input = baseInput({ projectRoot, model });
+    input.onMergeToolParameterError = async (event) => {
+      parameterErrors.push(event);
+    };
+
+    const result = await runStagedCardPipeline(input);
+
+    expect(result.status).toBe("completed");
+    expect(requests.filter((request) => request.stage === "merge")).toHaveLength(3);
+    expect(parameterErrors.map((event) => event.errorCode)).toEqual([
+      "INVALID_CARD_CONTENT",
+      "INVALID_ARGUMENTS"
+    ]);
+    expect(parameterErrors[0]?.errorMessage).toContain("INVALID_CARD_TITLE");
+    expect(parameterErrors[1]?.errorMessage).toContain("summary must not exceed 300");
+    expect(JSON.stringify(parameterErrors[1]?.parameterRules)).toContain("应控制在 200 个 Unicode 字符以内");
+    expect(await readFile(path.join(projectRoot, "reports", "[报告]角色卡.md"), "utf8")).toContain(
+      "- 身份：新身份。"
+    );
+  });
+
   it("uses deterministic full-field batches, persists each successful batch, and finalizes per-card summaries without resending large card bodies", async () => {
     const projectRoot = await createProjectRoot();
     await writeReport(
       projectRoot,
       `# 角色卡\n\n### 韩立\n\n- 身份：${"旧身份".repeat(1_000)}\n- 关系：${"旧关系".repeat(1_000)}\n`
     );
-    const defaults = stagedDefaults({ modelInteractionMaxChars: 10_000 });
+    const defaults = stagedDefaults({ modelInteractionMaxChars: 10_500 });
     const { model, requests } = createModel((request) => {
       if (request.stage === "extract") {
         return { content: JSON.stringify({ cards: [candidate("韩立", "新字段", "新事实")] }) };
@@ -627,7 +809,7 @@ describe("stagedCardPipeline", () => {
       }
       if (request.stage === "match") {
         const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as { indexCards: Array<{ cardId: string }> };
-        return { content: JSON.stringify({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" }) };
+        return matchToolResponse({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" });
       }
       if (request.stage === "merge") {
         const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
@@ -700,7 +882,7 @@ describe("stagedCardPipeline", () => {
       }
       if (request.stage === "match") {
         const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as { indexCards: Array<{ cardId: string }> };
-        return { content: JSON.stringify({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" }) };
+        return matchToolResponse({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" });
       }
       throw new Error(`merge should not be called: ${request.stage}`);
     });
@@ -776,10 +958,10 @@ describe("stagedCardPipeline", () => {
           indexCards: Array<{ cardId: string; cardName: string }>;
         };
         if (payload.candidate.cardName.startsWith("新")) {
-          return { content: JSON.stringify({ result: "new", matchedCardIds: [], reason: "new" }) };
+          return matchToolResponse({ result: "new", matchedCardIds: [], reason: "new" });
         }
         const matched = payload.indexCards.find((card) => card.cardName === payload.candidate.cardName)!;
-        return { content: JSON.stringify({ result: "matched", matchedCardIds: [matched.cardId], reason: "same" }) };
+        return matchToolResponse({ result: "matched", matchedCardIds: [matched.cardId], reason: "same" });
       }
       const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
         currentBatch?: { batchId: string };
@@ -861,7 +1043,7 @@ describe("stagedCardPipeline", () => {
         const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
           indexCards: Array<{ cardId: string }>;
         };
-        return { content: JSON.stringify({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" }) };
+        return matchToolResponse({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" });
       }
       const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
         matchedCards: Array<{ cardId: string }>;
@@ -941,7 +1123,7 @@ describe("stagedCardPipeline", () => {
         const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
           indexCards: Array<{ cardId: string }>;
         };
-        return { content: JSON.stringify({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" }) };
+        return matchToolResponse({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" });
       }
       const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
         matchedCards: Array<{ cardId: string }>;
@@ -1021,7 +1203,7 @@ describe("stagedCardPipeline", () => {
           indexCards: Array<{ cardId: string; cardName: string }>;
         };
         const target = payload.indexCards.find((card) => card.cardName === payload.candidate.cardName)!;
-        return { content: JSON.stringify({ result: "matched", matchedCardIds: [target.cardId], reason: "same" }) };
+        return matchToolResponse({ result: "matched", matchedCardIds: [target.cardId], reason: "same" });
       }
       const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
         candidate: { cardName: string; cardMarkdown: string };
@@ -1135,7 +1317,7 @@ describe("stagedCardPipeline", () => {
         const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
           indexCards: Array<{ cardId: string }>;
         };
-        return { content: JSON.stringify({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" }) };
+        return matchToolResponse({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" });
       }
       return fieldBatchResponse(request);
     });
@@ -1282,7 +1464,7 @@ describe("stagedCardPipeline", () => {
         const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
           indexCards: Array<{ cardId: string }>;
         };
-        return { content: JSON.stringify({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" }) };
+        return matchToolResponse({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" });
       }
       expect(request.stage).toBe("merge");
       return {
@@ -1311,10 +1493,11 @@ describe("stagedCardPipeline", () => {
     expect(requests.filter((request) => request.stage === "index")).toHaveLength(1);
   });
 
-  it("rejects content-only NO_CHANGE because every merge decision must use the tool", async () => {
+  it("repairs content-only NO_CHANGE into a valid skip tool call", async () => {
     const projectRoot = await createProjectRoot();
     await writeReport(projectRoot, "# 角色卡\n\n### 韩立\n\n- 身份：旧身份\n");
-    const { model } = createModel((request) => {
+    let mergeAttempt = 0;
+    const { model, requests } = createModel((request) => {
       if (request.stage === "extract") {
         return { content: JSON.stringify({ cards: [candidate("韩立", "身份", "新身份")] }) };
       }
@@ -1323,23 +1506,50 @@ describe("stagedCardPipeline", () => {
         const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
           indexCards: Array<{ cardId: string }>;
         };
+        return matchToolResponse({
+          result: "matched",
+          matchedCardIds: [payload.indexCards[0]!.cardId],
+          reason: "same"
+        });
+      }
+      mergeAttempt += 1;
+      if (mergeAttempt === 1) {
         return {
-          content: JSON.stringify({
-            result: "matched",
-            matchedCardIds: [payload.indexCards[0]!.cardId],
-            reason: "same"
-          })
+          content: JSON.stringify({ result: "NO_CHANGE", reason: "正文返回不再是合法合并协议" }),
+          toolCalls: []
         };
       }
+      if (mergeAttempt === 2) {
+        return {
+          content: "",
+          toolCalls: [
+            { id: "merge-multiple-1", name: "skip_report_card_changes", arguments: { reason: "a" } },
+            { id: "merge-multiple-2", name: "skip_report_card_changes", arguments: { reason: "b" } }
+          ]
+        };
+      }
+      if (mergeAttempt === 3) {
+        return matchToolResponse({ result: "matched", matchedCardIds: ["wrong-stage"], reason: "wrong tool" });
+      }
       return {
-        content: JSON.stringify({ result: "NO_CHANGE", reason: "正文返回不再是合法合并协议" }),
-        toolCalls: []
+        content: "",
+        toolCalls: [{
+          id: "merge-corrected-skip",
+          name: "skip_report_card_changes",
+          arguments: { reason: "当前候选没有需要写入的新增信息" }
+        }]
       };
     });
 
-    await expect(runStagedCardPipeline(baseInput({ projectRoot, model }))).rejects.toMatchObject({
-      code: "STAGED_MERGE_TOOL_CALL_INVALID"
-    });
+    const result = await runStagedCardPipeline(baseInput({ projectRoot, model }));
+
+    const mergeRequests = requests.filter((request) => request.stage === "merge");
+    expect(result.status).toBe("completed");
+    expect(result.coverageOutcome).toBe("no_update");
+    expect(mergeRequests).toHaveLength(4);
+    expect(mergeRequests[1]?.body).toContain("TOOL_CALL_MISSING");
+    expect(mergeRequests[2]?.body).toContain("TOOL_CALL_COUNT_INVALID");
+    expect(mergeRequests[3]?.body).toContain("TOOL_NOT_ALLOWED");
   });
 
   it("accepts tool-based field-batch NO_CHANGE, checkpoints every batch, and does not write or re-summarize", async () => {
@@ -1359,7 +1569,7 @@ describe("stagedCardPipeline", () => {
         const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
           indexCards: Array<{ cardId: string }>;
         };
-        return { content: JSON.stringify({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" }) };
+        return matchToolResponse({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" });
       }
       expect(request.stage).toBe("merge");
       const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
@@ -1391,7 +1601,7 @@ describe("stagedCardPipeline", () => {
     expect(requests.filter((request) => request.stage === "index")).toHaveLength(1);
   });
 
-  it("returns semantic parameter rules plus host-bound fields and retries an invalid field change", async () => {
+  it("returns semantic parameter rules plus host-bound fields and repairs an invalid field block", async () => {
     const projectRoot = await createProjectRoot();
     const initialReport =
       `# 角色卡\n\n### 韩立\n\n- 身份：${"旧身份".repeat(4_000)}\n` +
@@ -1399,6 +1609,7 @@ describe("stagedCardPipeline", () => {
     await writeReport(projectRoot, initialReport);
     const defaults = stagedDefaults({ modelInteractionMaxChars: 40_000 });
     const parameterErrors: Array<{
+      errorCode: string;
       errorMessage: string;
       willRetry: boolean;
       parameterRules: Record<string, unknown>;
@@ -1413,13 +1624,11 @@ describe("stagedCardPipeline", () => {
         const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
           indexCards: Array<{ cardId: string }>;
         };
-        return {
-          content: JSON.stringify({
-            result: "matched",
-            matchedCardIds: [payload.indexCards[0]!.cardId],
-            reason: "same"
-          })
-        };
+        return matchToolResponse({
+          result: "matched",
+          matchedCardIds: [payload.indexCards[0]!.cardId],
+          reason: "same"
+        });
       }
 
       expect(request.stage).toBe("merge");
@@ -1442,7 +1651,7 @@ describe("stagedCardPipeline", () => {
                 changes: [{
                   targetCardId: payload.matchedCards[0]!.cardId,
                   fieldId: payload.currentBatch.fields[0]!.fieldId,
-                  content: null
+                  content: "- 错误字段：这不是当前字段的完整同名段块。"
                 }],
                 cardChangeSummaries: [{ targetCardId: payload.matchedCards[0]!.cardId, summary: "字段更新。" }]
               }
@@ -1459,7 +1668,8 @@ describe("stagedCardPipeline", () => {
     expect(result.coverageOutcome).toBe("no_update");
     expect(parameterErrors.length).toBeGreaterThan(0);
     expect(parameterErrors.every((event) => event.willRetry)).toBe(true);
-    expect(parameterErrors.every((event) => event.errorMessage === "changes.content must be a non-empty string")).toBe(true);
+    expect(parameterErrors.every((event) => event.errorCode === "INVALID_FIELD_CONTENT")).toBe(true);
+    expect(parameterErrors.every((event) => event.errorMessage.includes("content 必须包含一个完整且同名的字段块"))).toBe(true);
     expect(correctionToolResults).toHaveLength(parameterErrors.length);
     const feedback = correctionToolResults[0]!;
     for (const parameterName of [
@@ -1483,7 +1693,9 @@ describe("stagedCardPipeline", () => {
     ]) {
       expect(feedback).toContain(parameterName);
     }
-    expect(feedback).toContain("changes.content must be a non-empty string");
+    expect(feedback).toContain("INVALID_FIELD_CONTENT");
+    expect(feedback).toContain("每条应控制在 200 个 Unicode 字符以内");
+    expect(feedback).not.toContain("每条最多 300 个 Unicode 字符");
     expect(await readFile(path.join(projectRoot, "reports", "[报告]角色卡.md"), "utf8")).toBe(initialReport);
     expect(requests.filter((request) => request.stage === "merge").length).toBe(parameterErrors.length * 2);
   });
@@ -1532,7 +1744,7 @@ describe("stagedCardPipeline", () => {
         const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
           indexCards: Array<{ cardId: string }>;
         };
-        return { content: JSON.stringify({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" }) };
+        return matchToolResponse({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" });
       }
       if (request.stage === "index") {
         const body = request.context.messages.map((message) => message.content).join("\n");
@@ -1577,7 +1789,7 @@ describe("stagedCardPipeline", () => {
         const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
           indexCards: Array<{ cardId: string }>;
         };
-        return { content: JSON.stringify({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" }) };
+        return matchToolResponse({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" });
       }
       throw new Error(`merge must be rejected by preflight, got ${request.stage}`);
     });
@@ -1602,7 +1814,7 @@ describe("stagedCardPipeline", () => {
         const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
           indexCards: Array<{ cardId: string }>;
         };
-        return { content: JSON.stringify({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" }) };
+        return matchToolResponse({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" });
       }
       throw new Error(`merge must be rejected by the fallback budget, got ${request.stage}`);
     });
@@ -1637,7 +1849,7 @@ describe("stagedCardPipeline", () => {
         const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
           indexCards: Array<{ cardId: string }>;
         };
-        return { content: JSON.stringify({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" }) };
+        return matchToolResponse({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" });
       }
       const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
         matchedCards: Array<{ cardId: string }>;
@@ -1687,7 +1899,7 @@ describe("stagedCardPipeline", () => {
         const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
           indexCards: Array<{ cardId: string }>;
         };
-        return { content: JSON.stringify({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" }) };
+        return matchToolResponse({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" });
       }
       const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
         matchedCards: Array<{ cardId: string }>;

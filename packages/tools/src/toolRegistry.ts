@@ -29,6 +29,13 @@ export interface ToolValidationError {
   message: string;
 }
 
+export interface ToolSchemaOptions {
+  stagedCardSummary?: {
+    targetChars: number;
+    maxChars: number;
+  };
+}
+
 const stringSchema = (description: string): JsonSchema => ({ type: "string", description });
 
 const MARK_NO_UPDATE_TOOL: ToolSchema = {
@@ -45,6 +52,35 @@ const MARK_NO_UPDATE_TOOL: ToolSchema = {
   }
 };
 
+const SUBMIT_MATCH_RESULT_TOOL: ToolSchema = {
+  name: "submit_match_result",
+  description:
+    "提交当前 staged-card-v1 候选卡片与正式报告索引的匹配结论。matched 或 uncertain 必须提交全部相关 cardId；new 的 matchedCardIds 必须为空。",
+  parameters: {
+    type: "object",
+    properties: {
+      result: {
+        type: "string",
+        enum: ["new", "matched", "uncertain"],
+        description: "匹配结论：new 表示新卡片，matched 表示已确认匹配，uncertain 表示存在相关候选但不能完全确认。"
+      },
+      matchedCardIds: {
+        type: "array",
+        items: { type: "string", minLength: 1 },
+        uniqueItems: true,
+        description: "matched 或 uncertain 时填写索引中全部相关 cardId；new 时必须为空数组。"
+      },
+      reason: {
+        type: "string",
+        minLength: 1,
+        description: "简短说明名称、摘要和卡片内容如何支持该匹配结论。"
+      }
+    },
+    required: ["result", "matchedCardIds", "reason"],
+    additionalProperties: false
+  }
+};
+
 const BUILTIN_TOOLS = new Map<string, ToolSchema>([
   ...new Workspace().tools().map((tool) => [
     tool.name,
@@ -54,10 +90,54 @@ const BUILTIN_TOOLS = new Map<string, ToolSchema>([
       parameters: tool.schema()
     } satisfies ToolSchema
   ] as const),
+  ["submit_match_result", SUBMIT_MATCH_RESULT_TOOL],
   ["mark_no_update", MARK_NO_UPDATE_TOOL]
 ]);
 
-export function getEnabledTools(enabledNames: string[]): ToolSchema[] {
+function applyStagedCardSummarySchema(
+  value: unknown,
+  contract: NonNullable<ToolSchemaOptions["stagedCardSummary"]>,
+  propertyName?: string
+): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => applyStagedCardSummarySchema(item, contract));
+  }
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+
+  const record = value as Record<string, unknown>;
+  const mapped = Object.fromEntries(
+    Object.entries(record).map(([key, child]) => [
+      key,
+      applyStagedCardSummarySchema(child, contract, key)
+    ])
+  );
+  if (propertyName === "summary" && record.type === "string") {
+    return {
+      ...mapped,
+      description: `一句话摘要，应控制在 ${contract.targetChars} 个 Unicode 字符以内。`,
+      maxLength: contract.maxChars
+    };
+  }
+  return mapped;
+}
+
+function configureToolSchema(tool: ToolSchema, options?: ToolSchemaOptions): ToolSchema {
+  const contract = options?.stagedCardSummary;
+  if (
+    contract === undefined ||
+    (tool.name !== "apply_whole_card_changes" && tool.name !== "apply_field_batch_changes")
+  ) {
+    return tool;
+  }
+  return {
+    ...tool,
+    parameters: applyStagedCardSummarySchema(tool.parameters, contract)
+  };
+}
+
+export function getEnabledTools(enabledNames: string[], options?: ToolSchemaOptions): ToolSchema[] {
   for (const name of enabledNames) {
     classifyToolEffects(name);
   }
@@ -67,12 +147,15 @@ export function getEnabledTools(enabledNames: string[]): ToolSchema[] {
     if (tool === undefined) {
       throw new Error(`Unknown tool: ${name}`);
     }
-    return tool;
+    return configureToolSchema(tool, options);
   });
 }
 
-export function getEnabledToolDefinitions(enabledNames: string[]): ToolDefinitionSource[] {
-  return getEnabledTools(enabledNames).map((tool) => ({
+export function getEnabledToolDefinitions(
+  enabledNames: string[],
+  options?: ToolSchemaOptions
+): ToolDefinitionSource[] {
+  return getEnabledTools(enabledNames, options).map((tool) => ({
     name: tool.name,
     description: tool.description,
     inputSchema: tool.parameters

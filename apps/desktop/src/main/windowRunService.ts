@@ -478,9 +478,20 @@ function createRulesSemanticHash(templates: readonly TemplateDto[]): string {
   });
 }
 
+const STAGED_CARD_TOOL_SCHEMA_OPTIONS = {
+  stagedCardSummary: {
+    targetChars: DEFAULT_CONFIG.stagedCardFlowDefaults.summaryTargetChars,
+    maxChars: DEFAULT_CONFIG.stagedCardFlowDefaults.summaryMaxChars
+  }
+} as const;
+
 const STAGED_MERGE_TOOL_SCHEMA_CHARS = Math.max(
   ...Object.values(DEFAULT_CONFIG.stagedCardFlowDefaults.stageToolNames.merge).map((names) =>
-    Array.from(JSON.stringify(getEnabledToolDefinitions([...names]).map(toLlmToolDefinition))).length
+    Array.from(
+      JSON.stringify(
+        getEnabledToolDefinitions([...names], STAGED_CARD_TOOL_SCHEMA_OPTIONS).map(toLlmToolDefinition)
+      )
+    ).length
   )
 );
 
@@ -2956,7 +2967,10 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
   const tokenPlanWaitStateByJobId = new Map<string, TokenPlanWaitRuntimeState>();
   const enabledToolNames = options.enabledToolNames ?? DEFAULT_ENABLED_TOOL_NAMES;
   const enabledToolNameSet = new Set<string>(enabledToolNames);
-  const toolDefinitions = getEnabledToolDefinitions([...enabledToolNames]).map(toLlmToolDefinition);
+  const toolDefinitions = getEnabledToolDefinitions(
+    [...enabledToolNames],
+    STAGED_CARD_TOOL_SCHEMA_OPTIONS
+  ).map(toLlmToolDefinition);
   const toolInputSchemasByName = new Map(toolDefinitions.map((tool) => [tool.name, tool.inputSchema]));
 
   const llmCredentialStore: LlmCredentialStore = {
@@ -3079,7 +3093,10 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         `staged ${request.stage} stage received a tool list outside the configured whitelist`
       );
     }
-    return getEnabledToolDefinitions([...request.toolNames]).map(toLlmToolDefinition);
+    return getEnabledToolDefinitions(
+      [...request.toolNames],
+      STAGED_CARD_TOOL_SCHEMA_OPTIONS
+    ).map(toLlmToolDefinition);
   }
 
   async function appendStagedContextManifest(input: {

@@ -13,6 +13,7 @@ export type StagedCardProtocolErrorCode =
   | "CARD_HEADING_NOT_FIRST"
   | "MULTIPLE_CARD_HEADINGS"
   | "CARD_TITLE_MISMATCH"
+  | "CARD_OUTSIDE_CONTENT"
   | "SUMMARY_TOO_LONG"
   | "EMPTY_EVIDENCE"
   | "INVALID_EVIDENCE"
@@ -77,6 +78,11 @@ export interface StagedCardValidationOptions {
   summaryMaxChars: number;
 }
 
+export interface StagedCardBoundaryRepairResult {
+  file: StagedCardFile;
+  repairedCandidateIds: string[];
+}
+
 export function countUnicodeCodePoints(value: string): number {
   return Array.from(value).length;
 }
@@ -139,6 +145,61 @@ export function normalizeStagedCardFile(
     flowVersion: STAGED_CARD_FLOW_VERSION,
     ...normalizeFileMetadata(file),
     cards
+  };
+}
+
+/**
+ * Migrates the one legacy boundary defect that can be repaired without asking the
+ * model to reinterpret card content: an accidentally appended report-level suffix.
+ * Every candidate identity and all semantic fields remain untouched; the result is
+ * accepted only after the complete persisted-file validator succeeds again.
+ */
+export function repairStagedCardFileReportSuffixes(
+  value: unknown,
+  options: StagedCardValidationOptions
+): StagedCardBoundaryRepairResult | undefined {
+  assertSummaryMaxChars(options);
+  const file = assertRecord(value, "INVALID_FILE", "Staged card file must be an object.");
+  const candidateValues = assertArray(
+    file.cards,
+    "INVALID_FILE",
+    "Staged card file cards must be an array."
+  );
+  const repairedOrdinals = new Set<number>();
+  const repairedCards = candidateValues.map((candidate, ordinal) => {
+    const record = assertRecord(
+      candidate,
+      "INVALID_CANDIDATE",
+      "Staged card candidate must be an object."
+    );
+    if (typeof record.cardMarkdown !== "string") {
+      return record;
+    }
+    const normalizedMarkdown = record.cardMarkdown.replace(/\r\n?/gu, "\n").trim();
+    const inspection = inspectStagedCardMarkdown(normalizedMarkdown);
+    const cardHeadingIndex = inspection.cardHeadingIndexes[0];
+    const reportHeadingIndex = inspection.reportHeadingIndexes.find(
+      (index) => cardHeadingIndex !== undefined && index > cardHeadingIndex
+    );
+    if (reportHeadingIndex === undefined) {
+      return record;
+    }
+    repairedOrdinals.add(ordinal);
+    return {
+      ...record,
+      cardMarkdown: inspection.lines.slice(0, reportHeadingIndex).join("\n").trim()
+    };
+  });
+
+  if (repairedOrdinals.size === 0) {
+    return undefined;
+  }
+  const normalized = normalizeStagedCardFile({ ...file, cards: repairedCards }, options);
+  return {
+    file: normalized,
+    repairedCandidateIds: normalized.cards
+      .filter((candidate) => repairedOrdinals.has(candidate.ordinal))
+      .map((candidate) => candidate.candidateId)
   };
 }
 
@@ -229,7 +290,7 @@ function normalizeCandidateContent(
     );
   }
 
-  const cardMarkdown = normalizeCardMarkdown(record.cardMarkdown, cardName);
+  const cardMarkdown = normalizeStagedCardMarkdown(record.cardMarkdown, cardName);
   const evidence = normalizeEvidence(record.evidence);
 
   return {
@@ -240,7 +301,15 @@ function normalizeCandidateContent(
   };
 }
 
-function normalizeCardMarkdown(value: unknown, cardName: string): string {
+/**
+ * Normalizes and validates the complete Markdown payload for one staged card.
+ *
+ * Level-one and level-two headings close a level-three card in the formal report
+ * parser, so accepting either heading here would let report-level content escape
+ * the staged card and fail only at the later write step. Keep this check reusable
+ * for both fresh model output and persisted intermediate artifacts.
+ */
+export function normalizeStagedCardMarkdown(value: unknown, cardName: string): string {
   if (typeof value !== "string") {
     throw new StagedCardProtocolError("INVALID_CANDIDATE", "Staged card Markdown must be a string.");
   }
@@ -250,34 +319,8 @@ function normalizeCardMarkdown(value: unknown, cardName: string): string {
     throw new StagedCardProtocolError("INVALID_CANDIDATE", "Staged card Markdown must not be empty.");
   }
 
-  const lines = cardMarkdown.split("\n");
-  const cardHeadingIndexes: number[] = [];
-  const cardHeadings: string[] = [];
-  let firstContentIndex: number | undefined;
-  let activeFence: "`" | "~" | undefined;
-
-  for (const [index, line] of lines.entries()) {
-    const trimmed = line.trim();
-    const fenceMatch = /^(?<marker>`{3,}|~{3,})/u.exec(trimmed);
-    if (fenceMatch) {
-      const marker = fenceMatch.groups?.marker?.[0] as "`" | "~" | undefined;
-      if (marker && (activeFence === undefined || activeFence === marker)) {
-        activeFence = activeFence === undefined ? marker : undefined;
-      }
-      continue;
-    }
-    if (activeFence !== undefined) {
-      continue;
-    }
-    if (firstContentIndex === undefined && trimmed) {
-      firstContentIndex = index;
-    }
-    const headingMatch = /^###(?!#)[ \t]+(.+?)\s*$/u.exec(line);
-    if (headingMatch) {
-      cardHeadingIndexes.push(index);
-      cardHeadings.push(normalizeRequiredString(headingMatch[1], "card heading", "INVALID_CANDIDATE"));
-    }
-  }
+  const inspection = inspectStagedCardMarkdown(cardMarkdown);
+  const { cardHeadingIndexes, cardHeadings, firstContentIndex, reportHeadingIndexes } = inspection;
 
   if (cardHeadings.length === 0) {
     throw new StagedCardProtocolError(
@@ -303,8 +346,64 @@ function normalizeCardMarkdown(value: unknown, cardName: string): string {
       "Staged card Markdown heading must match cardName."
     );
   }
+  if (reportHeadingIndexes.some((index) => index > cardHeadingIndexes[0])) {
+    throw new StagedCardProtocolError(
+      "CARD_OUTSIDE_CONTENT",
+      "Staged card Markdown must not contain level-one or level-two report content outside its card."
+    );
+  }
 
   return cardMarkdown;
+}
+
+interface StagedCardMarkdownInspection {
+  lines: string[];
+  cardHeadingIndexes: number[];
+  cardHeadings: string[];
+  reportHeadingIndexes: number[];
+  firstContentIndex: number | undefined;
+}
+
+function inspectStagedCardMarkdown(cardMarkdown: string): StagedCardMarkdownInspection {
+  const lines = cardMarkdown.split("\n");
+  const cardHeadingIndexes: number[] = [];
+  const cardHeadings: string[] = [];
+  const reportHeadingIndexes: number[] = [];
+  let firstContentIndex: number | undefined;
+  let activeFence: "`" | "~" | undefined;
+
+  for (const [index, line] of lines.entries()) {
+    const trimmed = line.trim();
+    const fenceMatch = /^(?<marker>`{3,}|~{3,})/u.exec(trimmed);
+    if (fenceMatch) {
+      const marker = fenceMatch.groups?.marker?.[0] as "`" | "~" | undefined;
+      if (marker && (activeFence === undefined || activeFence === marker)) {
+        activeFence = activeFence === undefined ? marker : undefined;
+      }
+      continue;
+    }
+    if (activeFence !== undefined) {
+      continue;
+    }
+    if (firstContentIndex === undefined && trimmed) {
+      firstContentIndex = index;
+    }
+    const headingMatch = /^(#{1,6})[ \t]+(.+?)\s*#*\s*$/u.exec(line);
+    if (headingMatch?.[1].length === 3) {
+      cardHeadingIndexes.push(index);
+      cardHeadings.push(normalizeRequiredString(headingMatch[2], "card heading", "INVALID_CANDIDATE"));
+    } else if (headingMatch && headingMatch[1].length < 3) {
+      reportHeadingIndexes.push(index);
+    }
+  }
+
+  return {
+    lines,
+    cardHeadingIndexes,
+    cardHeadings,
+    reportHeadingIndexes,
+    firstContentIndex
+  };
 }
 
 function normalizeEvidence(value: unknown): StagedCardEvidence[] {

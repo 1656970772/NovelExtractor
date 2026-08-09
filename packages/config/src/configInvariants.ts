@@ -358,8 +358,8 @@ function assertStagedCardFlowDefaults(config: NovelExtractorConfig): void {
   }
   assertPositiveInteger(defaults.summaryTargetChars as number, "staged card summary target chars");
   assertPositiveInteger(defaults.summaryMaxChars as number, "staged card summary max chars");
-  if ((defaults.summaryTargetChars as number) > (defaults.summaryMaxChars as number)) {
-    throw new ConfigInvariantError("staged card summary target chars must not exceed summary max chars.");
+  if ((defaults.summaryTargetChars as number) >= (defaults.summaryMaxChars as number)) {
+    throw new ConfigInvariantError("staged card summary target chars must be lower than summary max chars.");
   }
   assertSafeDirectoryName(defaults.intermediateDirectoryName, "staged card intermediate directory name");
   assertSafeRelativePath(defaults.cardIndexRelativeDirectory, "staged card index relative directory");
@@ -390,10 +390,17 @@ function assertStagedCardFlowDefaults(config: NovelExtractorConfig): void {
 
   assertConfigObject(defaults.stageToolNames, "staged card stage tool names");
   const stageToolNames = defaults.stageToolNames as Record<string, unknown>;
-  for (const stage of ["extract", "index", "match"] as const) {
+  for (const stage of ["extract", "index"] as const) {
     if (!Array.isArray(stageToolNames[stage]) || stageToolNames[stage].length !== 0) {
       throw new ConfigInvariantError(`staged card ${stage} tool names must be empty.`);
     }
+  }
+  if (
+    !Array.isArray(stageToolNames.match) ||
+    stageToolNames.match.length !== 1 ||
+    stageToolNames.match[0] !== "submit_match_result"
+  ) {
+    throw new ConfigInvariantError("staged card match tool names must contain only submit_match_result.");
   }
   const mergeToolNames = stageToolNames.merge;
   if (mergeToolNames === null || typeof mergeToolNames !== "object" || Array.isArray(mergeToolNames)) {

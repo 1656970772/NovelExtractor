@@ -55,6 +55,7 @@ describe("P0 tool registry", () => {
       "bash_output",
       "wait",
       "mark_no_update",
+      "submit_match_result",
       "read_report_excerpt",
       "apply_whole_card_changes",
       "apply_field_batch_changes",
@@ -98,6 +99,16 @@ describe("P0 tool registry", () => {
       additionalProperties: false
     });
     expect(tools[6].parameters).toMatchObject({
+      type: "object",
+      properties: {
+        result: { type: "string", enum: ["new", "matched", "uncertain"] },
+        matchedCardIds: { type: "array", uniqueItems: true, items: { type: "string" } },
+        reason: { type: "string" }
+      },
+      required: ["result", "matchedCardIds", "reason"],
+      additionalProperties: false
+    });
+    expect(tools[7].parameters).toMatchObject({
       type: "object",
       properties: {
         outputFileName: { type: "string" },
@@ -259,6 +270,32 @@ describe("P0 tool registry", () => {
     expect(JSON.stringify(tool)).not.toContain("\"function\"");
     expect(JSON.stringify(tool)).not.toContain("\"parameters\"");
     expect(getEnabledTools(["upsert_report_section"])[0].parameters).toEqual(tool.inputSchema);
+  });
+
+  it("applies the configured staged-card summary target and hard limit to merge tool schemas", () => {
+    const tools = getEnabledToolDefinitions(
+      ["apply_whole_card_changes", "apply_field_batch_changes"],
+      { stagedCardSummary: { targetChars: 200, maxChars: 300 } }
+    );
+
+    const wholeCardSchema = tools[0]?.inputSchema as any;
+    const wholeCardSummary = wholeCardSchema.properties.changes.items.properties.summary;
+    expect(wholeCardSummary).toMatchObject({
+      type: "string",
+      maxLength: 300,
+      description: expect.stringContaining("200 个 Unicode 字符以内")
+    });
+
+    const fieldBatchSchema = tools[1]?.inputSchema as any;
+    const fieldBatchSummary =
+      fieldBatchSchema.properties.cardChangeSummaries.items.properties.summary;
+    expect(fieldBatchSummary).toMatchObject({
+      type: "string",
+      maxLength: 300,
+      description: expect.stringContaining("200 个 Unicode 字符以内")
+    });
+
+    expect(JSON.stringify(tools)).not.toContain("应控制在 300 个 Unicode 字符以内");
   });
 
   it("reports nested array schema violations with stable paths", () => {

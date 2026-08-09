@@ -2277,7 +2277,11 @@ describe("window run parallel template batches", () => {
         return new Response(
           JSON.stringify(
             createChatCompletionResponse({
-              content: JSON.stringify({ result: "new", matchedCardIds: [], reason: "独立候选卡。" })
+              toolCalls: [createToolCall("match-1", "submit_match_result", {
+                result: "new",
+                matchedCardIds: [],
+                reason: "独立候选卡。"
+              })]
             })
           ),
           { headers: { "Content-Type": "application/json" }, status: 200 }
@@ -2450,7 +2454,11 @@ describe("window run parallel template batches", () => {
         return new Response(
           JSON.stringify(
             createChatCompletionResponse({
-              content: JSON.stringify({ result: "new", matchedCardIds: [], reason: "报告中尚无此卡。" })
+              toolCalls: [createToolCall("match-1", "submit_match_result", {
+                result: "new",
+                matchedCardIds: [],
+                reason: "报告中尚无此卡。"
+              })]
             })
           ),
           { headers: { "Content-Type": "application/json" }, status: 200 }
@@ -2487,7 +2495,8 @@ describe("window run parallel template batches", () => {
     expect(requestBodies).toHaveLength(2);
     expect(JSON.stringify(messagesOf(requestBodies[0]!))).toContain("主角整理旧资料");
     expect(JSON.stringify(messagesOf(requestBodies[1]!))).not.toContain("主角整理旧资料");
-    expect(requestBodies.every((body) => body.tools === undefined || JSON.stringify(body.tools) === "[]")).toBe(true);
+    expect(requestBodies[0]?.tools === undefined || JSON.stringify(requestBodies[0]?.tools) === "[]").toBe(true);
+    expect(JSON.stringify(requestBodies[1]?.tools)).toContain("submit_match_result");
     await expect(
       fs.readFile(path.join(projectRoot, "assets", "books", "book-1", "reports", template.fileName), "utf8")
     ).resolves.toContain("### 韩立");
@@ -2574,11 +2583,11 @@ describe("window run parallel template batches", () => {
         return new Response(
           JSON.stringify(
             createChatCompletionResponse({
-              content: JSON.stringify({
+              toolCalls: [createToolCall("match-1", "submit_match_result", {
                 result: "matched",
                 matchedCardIds: [payload.indexCards[0]!.cardId],
                 reason: "同一人物"
-              })
+              })]
             })
           ),
           { headers: { "Content-Type": "application/json" }, status: 200 }

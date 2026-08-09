@@ -11,9 +11,12 @@ import {
   applyWholeCardChanges,
   buildReportFieldManifest,
   executeBuiltinFileTool,
+  getEnabledTools,
   hashReportContent,
   parseReportCards,
+  STAGED_CARD_MATCH_TOOL_NAME,
   ToolExecutionError,
+  validateToolArguments,
   type ReportCard,
   type ReportCardBoundaryProfile,
   type ReportCardChangePreparedResult,
@@ -51,6 +54,7 @@ import {
   buildIndexSummaryReevaluationStageContext,
   buildMatchStageContext,
   buildMergeToolCorrectionStageContext,
+  buildToolCallCorrectionStageContext,
   buildStructuredRepairStageContext,
   buildWholeCardMergeStageContext,
   decideMergeContextMode,
@@ -69,6 +73,7 @@ export type StagedCardPipelineErrorCode =
   | "STAGED_PIPELINE_ABORTED"
   | "STAGED_RESPONSE_INVALID"
   | "STAGED_RESPONSE_REPAIR_EXHAUSTED"
+  | "STAGED_MATCH_TOOL_CALL_INVALID"
   | "STAGED_MERGE_TOOL_CALL_INVALID"
   | "STAGED_INTERMEDIATE_IDENTITY_CONFLICT"
   | "REPORT_CARD_INDEX_BOOTSTRAP_FAILED"
@@ -312,17 +317,14 @@ function createSummaryResponseContract(summaryMaxChars: number): StructuredRespo
   };
 }
 
-const matchResponseContract: StructuredResponseContract = {
-  schema: {
-    type: "object",
-    required: ["result", "matchedCardIds", "reason"],
-    properties: {
-      result: { enum: ["new", "matched", "uncertain"] },
-      matchedCardIds: { type: "array", items: { type: "string", minLength: 1 } },
-      reason: { type: "string", minLength: 1 }
-    }
+const matchToolArgumentsSchema = getEnabledTools([STAGED_CARD_MATCH_TOOL_NAME])[0]!.parameters;
+
+class CorrectableToolCallError extends Error {
+  constructor(readonly code: string, message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "CorrectableToolCallError";
   }
-};
+}
 
 function unicodeLength(value: string): number {
   return Array.from(value).length;
@@ -523,6 +525,86 @@ async function requestModel(
   return response;
 }
 
+function validateSingleToolCall<T>(input: {
+  response: StagedCardPipelineModelResponse;
+  allowedToolNames: readonly string[];
+  validateArguments(toolCall: StagedCardPipelineToolCall): T;
+}): T {
+  const calls = input.response.toolCalls ?? [];
+  if (calls.length === 0) {
+    throw new CorrectableToolCallError(
+      "TOOL_CALL_MISSING",
+      `必须调用且只能调用一个工具：${input.allowedToolNames.join(", ")}；不能用正文代替工具调用。`
+    );
+  }
+  if (calls.length !== 1) {
+    throw new CorrectableToolCallError(
+      "TOOL_CALL_COUNT_INVALID",
+      `本阶段必须只调用一个工具，实际调用了 ${calls.length} 个。`
+    );
+  }
+  const toolCall = calls[0]!;
+  if (!input.allowedToolNames.includes(toolCall.name)) {
+    throw new CorrectableToolCallError(
+      "TOOL_NOT_ALLOWED",
+      `本阶段不允许调用 ${toolCall.name}；只允许：${input.allowedToolNames.join(", ")}。`
+    );
+  }
+  try {
+    return input.validateArguments(toolCall);
+  } catch (error) {
+    throw new CorrectableToolCallError(
+      "TOOL_ARGUMENTS_INVALID",
+      error instanceof Error ? error.message : String(error),
+      { cause: error }
+    );
+  }
+}
+
+async function requestValidatedSingleToolCallWithCorrection<T>(input: {
+  pipeline: StagedCardPipelineInput;
+  initialContext: StagedStageContext;
+  allowedToolNames: readonly string[];
+  parameterRules: Record<string, unknown>;
+  validateArguments(toolCall: StagedCardPipelineToolCall): T;
+  exhaustedErrorCode: StagedCardPipelineErrorCode;
+  exhaustedMessage: string;
+  usage?: StagedCardPipelineResult["usage"];
+}): Promise<T> {
+  let context = input.initialContext;
+  const maxAttempts = input.pipeline.defaults.maxStructuredCorrectionRounds + 1;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const response = await requestModel(input.pipeline, context, input.usage);
+    try {
+      return validateSingleToolCall({
+        response,
+        allowedToolNames: input.allowedToolNames,
+        validateArguments: input.validateArguments
+      });
+    } catch (error) {
+      if (!(error instanceof CorrectableToolCallError)) throw error;
+      if (attempt === maxAttempts) {
+        throw new StagedCardPipelineError(input.exhaustedErrorCode, input.exhaustedMessage, {
+          cause: error
+        });
+      }
+      context = decorateContext(
+        input.pipeline,
+        buildToolCallCorrectionStageContext({
+          previousContext: context,
+          assistantContent: response.content,
+          toolCalls: response.toolCalls ?? [],
+          errorCode: error.code,
+          errorMessage: error.message,
+          parameterRules: input.parameterRules,
+          budgetChars: input.pipeline.defaults.modelInteractionMaxChars
+        })
+      );
+    }
+  }
+  throw new StagedCardPipelineError(input.exhaustedErrorCode, input.exhaustedMessage);
+}
+
 async function parseStructuredWithRepair<T>(input: {
   pipeline: StagedCardPipelineInput;
   sourceStage: Exclude<StagedCardStage, "repair">;
@@ -554,6 +636,7 @@ async function parseStructuredWithRepair<T>(input: {
         schema: input.contract.schema,
         validOutputExample: input.contract.validOutputExample,
         validationErrors,
+        summaryTargetChars: input.pipeline.defaults.summaryTargetChars,
         budgetChars: input.pipeline.defaults.modelInteractionMaxChars
       })
     );
@@ -1124,13 +1207,38 @@ async function matchCandidate(
     }),
     { candidateId: candidate.candidateId }
   );
-  const response = await requestModel(input, context, usage);
-  return parseStructuredWithRepair({
+  const allowedToolNames = stageTools(input, "match");
+  return requestValidatedSingleToolCallWithCorrection({
     pipeline: input,
-    sourceStage: "match",
-    initialContent: response.content,
-    contract: matchResponseContract,
-    validate: (value) => validateMatch(value, index),
+    initialContext: context,
+    allowedToolNames,
+    parameterRules: {
+      allowedTools: {
+        [STAGED_CARD_MATCH_TOOL_NAME]: {
+          required: ["result", "matchedCardIds", "reason"],
+          result: ["new", "matched", "uncertain"],
+          rules: [
+            "new 的 matchedCardIds 必须为空数组。",
+            "matched 或 uncertain 的 matchedCardIds 必须至少包含一个 indexCards 中真实存在且不重复的 cardId。",
+            "reason 必须是非空字符串。"
+          ]
+        }
+      },
+      instruction: `只调用 ${STAGED_CARD_MATCH_TOOL_NAME} 一次，不得用正文或 JSON 正文代替工具调用。`
+    },
+    validateArguments: (toolCall) => {
+      const schemaErrors = validateToolArguments(matchToolArgumentsSchema, toolCall.arguments);
+      if (schemaErrors.length > 0) {
+        throw new Error(
+          `match tool arguments failed schema validation: ${schemaErrors
+            .map((error) => `${error.path} ${error.message}`)
+            .join("; ")}`
+        );
+      }
+      return validateMatch(toolCall.arguments, index);
+    },
+    exhaustedErrorCode: "STAGED_MATCH_TOOL_CALL_INVALID",
+    exhaustedMessage: "match stage did not produce one valid submit_match_result tool call after corrections",
     usage
   });
 }
@@ -1194,22 +1302,6 @@ function currentMatchedCards(
   });
 }
 
-function resolveMergeDecision(
-  input: StagedCardPipelineInput,
-  scope: ReportCardChangeExecutionScope,
-  response: StagedCardPipelineModelResponse
-): StagedCardPipelineToolCall {
-  const calls = response.toolCalls ?? [];
-  const allowedNames = stageTools(input, "merge", scope.mergeMode);
-  if (calls.length !== 1 || !allowedNames.includes(calls[0]?.name ?? "")) {
-    throw new StagedCardPipelineError(
-      "STAGED_MERGE_TOOL_CALL_INVALID",
-      `merge stage must call exactly one of: ${allowedNames.join(", ")}`
-    );
-  }
-  return calls[0];
-}
-
 function createMergeToolParameterRules(input: {
   pipeline: StagedCardPipelineInput;
   scope: ReportCardChangeExecutionScope;
@@ -1222,12 +1314,12 @@ function createMergeToolParameterRules(input: {
         ? {
             required: ["changes", "cardChangeSummaries"],
             changeFields: ["targetCardId", "fieldId", "content"],
-            rule: `changes 与 cardChangeSummaries 都必须是非空数组；摘要必须恰好覆盖实际变化卡片，每条最多 ${input.scope.summaryMaxChars} 个 Unicode 字符。`
+            rule: `changes 与 cardChangeSummaries 都必须是非空数组；摘要必须恰好覆盖实际变化卡片，每条应控制在 ${input.pipeline.defaults.summaryTargetChars} 个 Unicode 字符以内。`
           }
         : {
             required: ["changes"],
             changeFields: ["targetCardId", "content", "summary"],
-            rule: `changes 必须是非空数组；每条 summary 最多 ${input.scope.summaryMaxChars} 个 Unicode 字符。`
+            rule: `changes 必须是非空数组；每条 summary 应控制在 ${input.pipeline.defaults.summaryTargetChars} 个 Unicode 字符以内。`
           },
       [skipTool]: {
         required: ["reason"],
@@ -1273,13 +1365,42 @@ async function executeMergeDecisionWithCorrection(input: {
   const maxAttempts = input.pipeline.defaults.maxStructuredCorrectionRounds + 1;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     const response = await requestModel(input.pipeline, context, input.usage);
-    const toolCall = resolveMergeDecision(input.pipeline, input.scope, response);
+    const parameterRules = createMergeToolParameterRules(input);
+    let toolCall: StagedCardPipelineToolCall;
+    try {
+      toolCall = validateSingleToolCall({
+        response,
+        allowedToolNames: stageTools(input.pipeline, "merge", input.scope.mergeMode),
+        validateArguments: (call) => call
+      });
+    } catch (error) {
+      if (!(error instanceof CorrectableToolCallError)) throw error;
+      if (attempt === maxAttempts) {
+        throw new StagedCardPipelineError(
+          "STAGED_MERGE_TOOL_CALL_INVALID",
+          "merge stage did not produce exactly one allowed tool call after corrections",
+          { cause: error }
+        );
+      }
+      context = decorateContext(
+        input.pipeline,
+        buildToolCallCorrectionStageContext({
+          previousContext: context,
+          assistantContent: response.content,
+          toolCalls: response.toolCalls ?? [],
+          errorCode: error.code,
+          errorMessage: error.message,
+          parameterRules,
+          budgetChars: input.pipeline.defaults.modelInteractionMaxChars
+        })
+      );
+      continue;
+    }
     try {
       return await executeMergeTool(input.pipeline, toolCall, input.scope);
     } catch (error) {
       if (!isModelCorrectableMergeToolError(error)) throw error;
       const willRetry = attempt < maxAttempts;
-      const parameterRules = createMergeToolParameterRules(input);
       await input.pipeline.onMergeToolParameterError?.({
         toolName: toolCall.name,
         candidateId: input.scope.candidateId,
@@ -1573,6 +1694,7 @@ function createFieldBatchMergeContext(input: {
       totalBatchCount: input.totalBatchCount,
       fields: [...input.fields],
       templateRules: input.pipeline.template.mergeRules,
+      summaryTargetChars: input.pipeline.defaults.summaryTargetChars,
       budgetChars: input.pipeline.defaults.modelInteractionMaxChars
     }),
     {
@@ -1701,6 +1823,7 @@ async function mergeWholeCard(input: {
         cardMarkdown: card.cardMarkdown
       })),
       templateRules: input.pipeline.template.mergeRules,
+      summaryTargetChars: input.pipeline.defaults.summaryTargetChars,
       budgetChars: input.pipeline.defaults.modelInteractionMaxChars
     }),
     {
@@ -2122,6 +2245,7 @@ function selectMergeMode(
       cardMarkdown: card.cardMarkdown
     })),
     templateRules: input.template.mergeRules,
+    summaryTargetChars: input.defaults.summaryTargetChars,
     budgetChars: input.defaults.modelInteractionMaxChars
   });
   const prepared = withResolvedInteractionBudget(input, decorateContext(input, context));

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { ChatCompletionMessage, ToolCallArguments } from "@novel-extractor/llm";
-import { reportCardMergeToolNames } from "@novel-extractor/tools";
+import { reportCardMergeToolNames, STAGED_CARD_MATCH_TOOL_NAME } from "@novel-extractor/tools";
 
 export type StagedCardStage = "extract" | "index" | "match" | "merge" | "repair";
 export type StagedMergeMode = "whole_card" | "field_batch";
@@ -148,40 +148,72 @@ export function buildMergeToolCorrectionStageContext(input: {
   errorMessage: string;
   parameterRules: Record<string, unknown>;
 } & StageContextOptions): StagedStageContext {
+  return buildToolCallCorrectionStageContext({
+    previousContext: input.previousContext,
+    assistantContent: input.assistantContent,
+    toolCalls: [input.toolCall],
+    errorCode: input.errorCode,
+    errorMessage: input.errorMessage,
+    parameterRules: input.parameterRules,
+    instruction: "上一次工具调用参数错误。请按 parameterRules 修正业务参数，并重新选择当前允许的变更或跳过工具；不要用正文代替工具调用。",
+    ...(input.budgetChars === undefined ? {} : { budgetChars: input.budgetChars }),
+    ...(input.estimatedOutputChars === undefined ? {} : { estimatedOutputChars: input.estimatedOutputChars })
+  });
+}
+
+export function buildToolCallCorrectionStageContext(input: {
+  previousContext: StagedStageContext;
+  assistantContent: string;
+  toolCalls: Array<{ id: string; name: string; arguments: unknown }>;
+  errorCode: string;
+  errorMessage: string;
+  parameterRules: Record<string, unknown>;
+  instruction?: string;
+} & StageContextOptions): StagedStageContext {
   const toolError = {
     ok: false,
     errorCode: input.errorCode,
     errorMessage: input.errorMessage,
-    instruction: "上一次工具调用参数错误。请按 parameterRules 修正业务参数，并重新选择当前允许的变更或跳过工具；不要用正文代替工具调用。",
+    instruction:
+      input.instruction ??
+      "上一次工具调用无效。请按 parameterRules 修正，并且只调用当前阶段允许的一个工具一次；不要用正文代替工具调用。",
     parameterRules: input.parameterRules
   };
+  const assistantMessage: ChatCompletionMessage = {
+    role: "assistant",
+    content: input.assistantContent,
+    ...(input.toolCalls.length === 0
+      ? {}
+      : {
+          toolCalls: input.toolCalls.map((toolCall) => ({
+            id: toolCall.id,
+            name: toolCall.name,
+            arguments: toolCall.arguments as ToolCallArguments
+          }))
+        })
+  };
+  const correctionMessages: ChatCompletionMessage[] = input.toolCalls.length === 0
+    ? [{ role: "user", content: serialize(toolError) }]
+    : input.toolCalls.map((toolCall) => ({
+        role: "tool",
+        toolCallId: toolCall.id,
+        name: toolCall.name,
+        content: serialize(toolError)
+      }));
   const messages: ChatCompletionMessage[] = [
     ...input.previousContext.messages,
-    {
-      role: "assistant",
-      content: input.assistantContent,
-      toolCalls: [{
-        id: input.toolCall.id,
-        name: input.toolCall.name,
-        arguments: input.toolCall.arguments as ToolCallArguments
-      }]
-    },
-    {
-      role: "tool",
-      toolCallId: input.toolCall.id,
-      name: input.toolCall.name,
-      content: serialize(toolError)
-    }
+    assistantMessage,
+    ...correctionMessages
   ];
   const corrected = createContext({
-    stage: "merge",
+    stage: input.previousContext.manifest.stage,
     messages,
     toolNames: [...input.previousContext.toolNames],
     includedArtifacts: [
       ...input.previousContext.manifest.includedArtifacts,
-      artifact("mergeToolParameterError", toolError)
+      artifact(`${input.previousContext.manifest.stage}ToolCallError`, toolError)
     ],
-    containsRawNovelText: false,
+    containsRawNovelText: input.previousContext.manifest.containsRawNovelText,
     candidateId: input.previousContext.manifest.candidateId,
     mergeMode: input.previousContext.manifest.mergeMode,
     batchId: input.previousContext.manifest.batchId,
@@ -360,9 +392,9 @@ export function buildMatchStageContext(
   const system = [
     "你负责判断当前一张中间候选卡片与目标正式报告索引的对应关系。",
     "同名不必然是同一对象，异名也可能是别名；必须结合名称、摘要和卡片内容判断。",
-    "输出严格 JSON：{result:'new'|'matched'|'uncertain',matchedCardIds:string[],reason:string}。",
+    `必须且只能调用 ${STAGED_CARD_MATCH_TOOL_NAME} 一次提交结果，不得用正文或 JSON 正文代替工具调用。`,
     "matched 或 uncertain 必须完整返回所有相关 cardId；new 的 matchedCardIds 必须为空。",
-    "不得调用工具。"
+    "只能引用本请求 indexCards 中真实存在的 cardId，不能重复。"
   ].join("\n");
   const candidateWithoutEvidence = {
     candidateId: input.candidate.candidateId,
@@ -388,7 +420,7 @@ export function buildMatchStageContext(
   return createContext({
     stage: "match",
     messages,
-    toolNames: [],
+    toolNames: [STAGED_CARD_MATCH_TOOL_NAME],
     includedArtifacts: [artifact("candidate", candidateWithoutEvidence), artifact("cardIndex", indexCards)],
     containsRawNovelText: false,
     candidateId: input.candidate.candidateId,
@@ -400,7 +432,11 @@ export function buildMatchStageContext(
   });
 }
 
-function mergeSystem(templateRules: string, mergeMode: StagedMergeMode): string {
+function mergeSystem(
+  templateRules: string,
+  mergeMode: StagedMergeMode,
+  summaryTargetChars: number
+): string {
   const [applyTool, skipTool] = reportCardMergeToolNames(mergeMode);
   return [
     "你负责把当前唯一一张中间候选卡片合并进它已匹配的正式报告卡片。",
@@ -411,6 +447,7 @@ function mergeSystem(templateRules: string, mergeMode: StagedMergeMode): string 
       : "必须在一次调用中处理本候选固定的全部匹配集合，可只修改其中确实需要变化的卡片。",
     `需要修改时调用 ${applyTool}；确实无需修改时调用 ${skipTool} 并说明 reason。必须且只能调用其中一个工具一次，不得用正文返回处理结果。`,
     "只有实际发生变更时才提交变化摘要：整卡变更必须为每张实际更新卡片提供基于结果正文重评的一句话摘要；字段批次必须按实际变更的 cardId 提供 cardChangeSummaries。",
+    `所有变化摘要均应控制在 ${summaryTargetChars} 个 Unicode 字符以内。`,
     "模板合并规则：",
     templateRules
   ].join("\n");
@@ -424,6 +461,7 @@ export function buildWholeCardMergeStageContext(
     candidate: StagedCandidatePromptCard;
     matchedCards: Array<StagedIndexPromptCard & { cardMarkdown: string }>;
     templateRules: string;
+    summaryTargetChars: number;
   } & StageContextOptions
 ): StagedStageContext {
   const { candidateId: _candidateId, ...candidate } = input.candidate;
@@ -432,7 +470,10 @@ export function buildWholeCardMergeStageContext(
     matchedCards: input.matchedCards.map(({ cardHash: _cardHash, ...card }) => card)
   };
   const messages: ChatCompletionMessage[] = [
-    { role: "system", content: mergeSystem(input.templateRules, "whole_card") },
+    {
+      role: "system",
+      content: mergeSystem(input.templateRules, "whole_card", input.summaryTargetChars)
+    },
     { role: "user", content: serialize(payload) }
   ];
   return createContext({
@@ -472,6 +513,7 @@ export function buildFieldBatchMergeStageContext(
     totalBatchCount: number;
     fields: StagedFieldPromptBody[];
     templateRules: string;
+    summaryTargetChars: number;
   } & StageContextOptions
 ): StagedStageContext {
   const { candidateId: _candidateId, ...candidate } = input.candidate;
@@ -488,7 +530,10 @@ export function buildFieldBatchMergeStageContext(
     }
   };
   const messages: ChatCompletionMessage[] = [
-    { role: "system", content: mergeSystem(input.templateRules, "field_batch") },
+    {
+      role: "system",
+      content: mergeSystem(input.templateRules, "field_batch", input.summaryTargetChars)
+    },
     { role: "user", content: serialize(payload) }
   ];
   return createContext({
@@ -520,6 +565,7 @@ export function buildStructuredRepairStageContext(input: {
   schema: unknown;
   validOutputExample?: unknown;
   validationErrors: string[];
+  summaryTargetChars: number;
 } & StageContextOptions): StagedStageContext {
   const payload = {
     sourceStage: input.stage,
@@ -532,7 +578,7 @@ export function buildStructuredRepairStageContext(input: {
     {
       role: "system",
       content:
-        "只修复所提供输出，使其同时满足完整 Schema、validOutputExample（如果提供）与全部校验错误；字段名和嵌套层级必须严格遵循 Schema，不得自行改用同义字段。必须一次修复 validationErrors 中列出的每一项。若是摘要长度超限，重写并压缩所有被点名的摘要到上限以内；必须保留并返回每个请求对象且恰好一次，不得遗漏、重复或照抄示例中的占位内容。禁止补充小说原文或重新执行语义提取。不得调用工具。"
+        `只修复所提供输出，使其同时满足完整 Schema、validOutputExample（如果提供）与全部校验错误；字段名和嵌套层级必须严格遵循 Schema，不得自行改用同义字段。必须一次修复 validationErrors 中列出的每一项。若是摘要长度超限，重写并压缩所有被点名的摘要到 ${input.summaryTargetChars} 个 Unicode 字符以内；必须保留并返回每个请求对象且恰好一次，不得遗漏、重复或照抄示例中的占位内容。禁止补充小说原文或重新执行语义提取。不得调用工具。`
     },
     { role: "user", content: serialize(payload) }
   ];

@@ -387,8 +387,8 @@ describe("config invariants", () => {
 
     const invalidSummaryTarget = getDefaultConfig();
     invalidSummaryTarget.stagedCardFlowDefaults.summaryTargetChars =
-      invalidSummaryTarget.stagedCardFlowDefaults.summaryMaxChars + 1;
-    expectInvariantViolation(invalidSummaryTarget, /summary target chars must not exceed/i);
+      invalidSummaryTarget.stagedCardFlowDefaults.summaryMaxChars;
+    expectInvariantViolation(invalidSummaryTarget, /summary target chars must be lower/i);
 
     const invalidInteractionLimit = getDefaultConfig();
     invalidInteractionLimit.stagedCardFlowDefaults.modelInteractionMaxChars = 0;

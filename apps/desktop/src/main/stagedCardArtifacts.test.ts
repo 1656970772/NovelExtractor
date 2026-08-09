@@ -133,6 +133,63 @@ describe("staged card artifacts", () => {
     await expect(fs.readFile(paths.cardsPath, "utf8")).resolves.toBe("{ damaged");
   });
 
+  it("uses the configured 300-character summary hard limit when no store override is provided", async () => {
+    const store = createStagedCardArtifactStore({ projectRoot: tempRoot });
+    const accepted = createArtifact({
+      cards: [{ ...createArtifact().cards[0]!, summary: "摘".repeat(250) }]
+    });
+
+    expect(
+      createInitialStagedCardProcessingState(accepted, "2026-08-08T00:00:00.000Z").candidates
+    ).toHaveLength(1);
+    await expect(store.saveIntermediate(accepted)).resolves.toBeUndefined();
+    await expect(store.loadIntermediate(artifactKey)).resolves.toMatchObject({
+      cards: [{ summary: "摘".repeat(250) }]
+    });
+
+    const oversizedStore = createStagedCardArtifactStore({ projectRoot: tempRoot });
+    await expect(
+      oversizedStore.saveIntermediate(
+        createArtifact({
+          jobId: "job-oversized",
+          cards: [{ ...createArtifact().cards[0]!, summary: "超".repeat(301) }]
+        })
+      )
+    ).rejects.toMatchObject({ code: "STAGED_CARD_ARTIFACT_CORRUPTED" });
+  });
+
+  it("atomically repairs a legacy report suffix without changing candidate identity or saved state", async () => {
+    const store = createStagedCardArtifactStore({ projectRoot: tempRoot });
+    const paths = store.getPaths(artifactKey);
+    const artifact = createArtifact();
+    const legacyArtifact = {
+      ...artifact,
+      cards: [
+        {
+          ...artifact.cards[0]!,
+          cardMarkdown:
+            "### 韩立\n\n- 性格：谨慎\n\n# 《作品名》人物报告\n\n## 人物卡片\n\n错误后缀。\n"
+        }
+      ]
+    };
+    const state = createInitialStagedCardProcessingState(artifact, "2026-08-08T00:00:00.000Z");
+    await fs.mkdir(path.dirname(paths.cardsPath), { recursive: true });
+    await fs.writeFile(paths.cardsPath, `${JSON.stringify(legacyArtifact, null, 2)}\n`, "utf8");
+    await store.saveState(state);
+
+    const repaired = await store.loadIntermediate(artifactKey);
+
+    const expectedRepaired = {
+      ...artifact,
+      cards: [{ ...artifact.cards[0]!, cardMarkdown: artifact.cards[0]!.cardMarkdown.trim() }]
+    };
+    expect(repaired).toEqual(expectedRepaired);
+    expect(repaired?.cards[0]).toMatchObject({ candidateId: "candidate-0001", ordinal: 0 });
+    expect(await store.loadState(artifactKey)).toEqual(state);
+    const persisted = JSON.parse(await fs.readFile(paths.cardsPath, "utf8")) as StagedCardArtifact;
+    expect(persisted).toEqual(expectedRepaired);
+  });
+
   it("persists ordered candidate progress, freezes matching and batch plans, and resumes at the first uncompleted batch", async () => {
     const artifact = createArtifact();
     const store = createStagedCardArtifactStore({ projectRoot: tempRoot });
