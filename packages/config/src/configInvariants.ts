@@ -73,6 +73,7 @@ const ALLOWED_REPORT_PATH_POLICY_MODES = new Set<ReportPathPolicyMode>(["flat"])
 const ALLOWED_QUANTITY_EVIDENCE_SCOPES = new Set<QuantityPolicyDefaults["evidenceScope"]>([
   "current-window"
 ]);
+const ALLOWED_STAGED_CARD_FIELD_STRATEGIES = new Set(["markdown-fields", "level-four-sections"]);
 const ALLOWED_TOOL_LOOP_TOOL_NAMES = new Set<ToolLoopToolName>([
   "read_file",
   "read_report_excerpt",
@@ -323,6 +324,96 @@ function assertRawWindowReportDefaults(config: NovelExtractorConfig): void {
   const defaults = rawWindowReportDefaults as Record<string, unknown>;
   assertSafeRawWindowReportFileNamePrefix(defaults.fileNamePrefix);
   assertNonEmpty(defaults.displayNamePrefix, "raw window report display name prefix");
+}
+
+function assertSafeDirectoryName(value: unknown, label: string): void {
+  assertNonEmpty(value, label);
+
+  if (value === "." || value === ".." || /[\\/]/u.test(value)) {
+    throw new ConfigInvariantError(`${label} must be a single directory name.`);
+  }
+}
+
+function assertStagedCardBoundaryProfile(value: unknown, label: string): void {
+  assertConfigObject(value, `${label} boundary profile`);
+  const profile = value as Record<string, unknown>;
+
+  if (profile.cardHeadingLevel !== 3) {
+    throw new ConfigInvariantError(`${label} boundary profile heading level must be 3.`);
+  }
+  assertAllowedValue(
+    String(profile.fieldStrategy),
+    ALLOWED_STAGED_CARD_FIELD_STRATEGIES,
+    `${label} boundary profile field strategy`
+  );
+}
+
+function assertStagedCardFlowDefaults(config: NovelExtractorConfig): void {
+  const stagedCardFlowDefaults = (config as { stagedCardFlowDefaults?: unknown }).stagedCardFlowDefaults;
+  assertConfigObject(stagedCardFlowDefaults, "staged card flow defaults");
+  const defaults = stagedCardFlowDefaults as Record<string, unknown>;
+
+  if (defaults.flowVersion !== "staged-card-v1") {
+    throw new ConfigInvariantError("staged card flow version must be staged-card-v1.");
+  }
+  assertPositiveInteger(defaults.summaryTargetChars as number, "staged card summary target chars");
+  assertPositiveInteger(defaults.summaryMaxChars as number, "staged card summary max chars");
+  if ((defaults.summaryTargetChars as number) > (defaults.summaryMaxChars as number)) {
+    throw new ConfigInvariantError("staged card summary target chars must not exceed summary max chars.");
+  }
+  assertSafeDirectoryName(defaults.intermediateDirectoryName, "staged card intermediate directory name");
+  assertSafeRelativePath(defaults.cardIndexRelativeDirectory, "staged card index relative directory");
+  if (
+    (defaults.cardIndexRelativeDirectory as string)
+      .replace(/\\/g, "/")
+      .toLowerCase()
+      .startsWith("reports/")
+  ) {
+    throw new ConfigInvariantError("staged card index relative directory must not be under reports.");
+  }
+
+  assertPositiveInteger(
+    defaults.modelInteractionMaxChars as number,
+    "staged card model interaction max chars"
+  );
+  assertPositiveInteger(
+    defaults.maxStructuredCorrectionRounds as number,
+    "staged card max structured correction rounds"
+  );
+
+  assertStagedCardBoundaryProfile(defaults.defaultCardBoundaryProfile, "staged card default");
+  assertConfigObject(defaults.cardBoundaryProfileOverrides, "staged card boundary profile overrides");
+  for (const [outputFileName, profile] of Object.entries(defaults.cardBoundaryProfileOverrides)) {
+    assertNonEmpty(outputFileName, "staged card boundary profile override output file name");
+    assertStagedCardBoundaryProfile(profile, `staged card override ${outputFileName}`);
+  }
+
+  assertConfigObject(defaults.stageToolNames, "staged card stage tool names");
+  const stageToolNames = defaults.stageToolNames as Record<string, unknown>;
+  for (const stage of ["extract", "index", "match"] as const) {
+    if (!Array.isArray(stageToolNames[stage]) || stageToolNames[stage].length !== 0) {
+      throw new ConfigInvariantError(`staged card ${stage} tool names must be empty.`);
+    }
+  }
+  const mergeToolNames = stageToolNames.merge;
+  if (mergeToolNames === null || typeof mergeToolNames !== "object" || Array.isArray(mergeToolNames)) {
+    throw new ConfigInvariantError("staged card merge tool names must be configured by merge mode.");
+  }
+  const mergeToolsByMode = mergeToolNames as Record<string, unknown>;
+  const expectedMergeTools = {
+    whole_card: ["apply_whole_card_changes", "skip_report_card_changes"],
+    field_batch: ["apply_field_batch_changes", "skip_report_card_changes"]
+  } as const;
+  for (const mode of ["whole_card", "field_batch"] as const) {
+    const actual = mergeToolsByMode[mode];
+    if (
+      !Array.isArray(actual) ||
+      actual.length !== expectedMergeTools[mode].length ||
+      actual.some((name, index) => name !== expectedMergeTools[mode][index])
+    ) {
+      throw new ConfigInvariantError(`staged card merge tool names are invalid for ${mode}.`);
+    }
+  }
 }
 
 function assertToolLoopDefaults(config: NovelExtractorConfig): void {
@@ -744,6 +835,7 @@ export function assertValidConfigInvariants(config: NovelExtractorConfig): void 
     );
   }
   assertRawWindowReportDefaults(config);
+  assertStagedCardFlowDefaults(config);
   assertToolLoopDefaults(config);
   assertTemplatePromptProfileDefaults(config);
   assertBatchOutcomeDefaults(config);

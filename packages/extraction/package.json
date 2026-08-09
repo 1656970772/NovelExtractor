@@ -14,7 +14,8 @@
     "./templateRouter": "./src/templateRouter.ts",
     "./runtimeWindows": "./src/runtimeWindows.ts",
     "./extractionRules": "./src/extractionRules.ts",
-    "./templatePromptProfile": "./src/templatePromptProfile.ts"
+    "./templatePromptProfile": "./src/templatePromptProfile.ts",
+    "./stagedCards": "./src/stagedCards.ts"
   },
   "scripts": {
     "test": "vitest run",

@@ -12,6 +12,8 @@ export interface ProviderModelConfig {
   displayName: string;
   enabled: boolean;
   isDefault: boolean;
+  /** Optional custom-model context window used by runtime budget preflights. */
+  contextWindow?: number;
 }
 
 export interface ProviderConfig {

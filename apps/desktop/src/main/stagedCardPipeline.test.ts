@@ -1,0 +1,1670 @@
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { getDefaultConfig } from "@novel-extractor/config";
+import type { StagedCardFlowDefaults } from "@novel-extractor/config";
+import { executeBuiltinFileTool } from "@novel-extractor/tools";
+import {
+  ensureStagedCardReportIndex,
+  extractStagedCardArtifact,
+  runStagedCardPipeline,
+  StagedCardPipelineError,
+  type StagedCardPipelineInput,
+  type StagedCardPipelineModelRequest,
+  type StagedCardPipelineModelResponse,
+  type StagedCardReportIndexChangeEvent
+} from "./stagedCardPipeline";
+import {
+  createStagedCardArtifactStore,
+  type StagedCardArtifactStore,
+  type StagedCardProcessingState
+} from "./stagedCardArtifacts";
+
+const tempRoots: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(tempRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+});
+
+async function createProjectRoot(): Promise<string> {
+  const root = await mkdtemp(path.join(os.tmpdir(), "novel-extractor-staged-pipeline-"));
+  tempRoots.push(root);
+  return root;
+}
+
+function stagedDefaults(overrides: Partial<StagedCardFlowDefaults> = {}): StagedCardFlowDefaults {
+  return {
+    ...structuredClone(getDefaultConfig().stagedCardFlowDefaults),
+    ...overrides,
+    defaultCardBoundaryProfile: {
+      ...getDefaultConfig().stagedCardFlowDefaults.defaultCardBoundaryProfile,
+      ...(overrides.defaultCardBoundaryProfile ?? {})
+    },
+    cardBoundaryProfileOverrides: {
+      ...getDefaultConfig().stagedCardFlowDefaults.cardBoundaryProfileOverrides,
+      ...(overrides.cardBoundaryProfileOverrides ?? {})
+    },
+    stageToolNames: {
+      ...getDefaultConfig().stagedCardFlowDefaults.stageToolNames,
+      ...(overrides.stageToolNames ?? {})
+    }
+  };
+}
+
+interface RecordedRequest {
+  stage: StagedCardPipelineModelRequest["stage"];
+  body: string;
+  toolNames: readonly string[];
+  request: StagedCardPipelineModelRequest;
+}
+
+function createModel(
+  handler: (request: StagedCardPipelineModelRequest, recorded: readonly RecordedRequest[]) => StagedCardPipelineModelResponse
+): {
+  model: StagedCardPipelineInput["model"];
+  requests: RecordedRequest[];
+} {
+  const requests: RecordedRequest[] = [];
+  return {
+    requests,
+    model: {
+      async complete(request) {
+        const recorded: RecordedRequest = {
+          stage: request.stage,
+          body: request.context.messages.map((message) => message.content).join("\n"),
+          toolNames: request.toolNames,
+          request
+        };
+        requests.push(recorded);
+        return handler(request, requests);
+      }
+    }
+  };
+}
+
+function candidate(cardName: string, fieldName = "身份", fieldValue = "修炼者") {
+  return {
+    cardName,
+    summary: `${cardName} 的一句话摘要。`,
+    cardMarkdown: `### ${cardName}\n\n- ${fieldName}：${fieldValue}\n`,
+    evidence: [{ chapterTitle: "第591章", excerpt: `${cardName} 的当前窗口证据。` }]
+  };
+}
+
+function baseInput(input: {
+  projectRoot: string;
+  model: StagedCardPipelineInput["model"];
+  defaults?: StagedCardFlowDefaults;
+  rawNovelText?: string;
+  contextWindowTokens?: number;
+  estimatedCharsPerToken?: number;
+}): StagedCardPipelineInput {
+  return {
+    projectRoot: input.projectRoot,
+    jobId: "job-1",
+    bookId: "book-1",
+    window: {
+      windowId: "591-600",
+      windowHash: "window-hash-1",
+      chapterRange: "第591-600章",
+      chapterTitles: ["第591章", "第600章"],
+      rawNovelText: input.rawNovelText ?? "十章原文专用标记-RAW-NOVEL"
+    },
+    template: {
+      templateId: "character-card",
+      templateHash: "template-hash-1",
+      outputFileName: "[报告]角色卡.md",
+      promptProfile: "角色卡模板字段：身份、关系。",
+      mergeRules: "保留旧事实，仅按当前候选补充或修正。"
+    },
+    reportRelativePath: "reports/[报告]角色卡.md",
+    defaults: input.defaults ?? stagedDefaults(),
+    model: input.model,
+    contextWindowTokens: input.contextWindowTokens ?? 1_000_000,
+    estimatedCharsPerToken: input.estimatedCharsPerToken ?? 4,
+    now: () => "2026-08-08T00:00:00.000Z"
+  };
+}
+
+function failOneStateCheckpoint(
+  store: StagedCardArtifactStore,
+  shouldFail: (state: StagedCardProcessingState) => boolean,
+  message: string
+): StagedCardArtifactStore {
+  let failed = false;
+  return {
+    ...store,
+    async saveState(state) {
+      if (!failed && shouldFail(state)) {
+        failed = true;
+        throw new Error(message);
+      }
+      await store.saveState(state);
+    }
+  };
+}
+
+function failOneMergeReceiptDelete(
+  store: StagedCardArtifactStore,
+  message: string
+): StagedCardArtifactStore {
+  let failed = false;
+  return {
+    ...store,
+    async deleteMergeReceipt(key) {
+      if (!failed) {
+        failed = true;
+        throw new Error(message);
+      }
+      await store.deleteMergeReceipt(key);
+    }
+  };
+}
+
+function pipelineArtifactKey() {
+  return {
+    jobId: "job-1",
+    windowId: "591-600",
+    templateId: "character-card",
+    outputFileName: "[报告]角色卡.md"
+  };
+}
+
+function responseWithSummaries(request: StagedCardPipelineModelRequest): StagedCardPipelineModelResponse {
+  const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+    cards?: Array<{ cardId: string; cardName: string }>;
+    cardId?: string;
+  };
+  const cards = payload.cards ?? (payload.cardId ? [{ cardId: payload.cardId, cardName: "卡片" }] : []);
+  return {
+    content: JSON.stringify({
+      summaries: cards.map((card) => ({ cardId: card.cardId, summary: `${card.cardName} 的最新摘要。` }))
+    })
+  };
+}
+
+async function writeReport(root: string, content: string): Promise<void> {
+  const reportPath = path.join(root, "reports", "[报告]角色卡.md");
+  await mkdir(path.dirname(reportPath), { recursive: true });
+  await writeFile(reportPath, content, "utf8");
+}
+
+describe("stagedCardPipeline", () => {
+  it("extracts all candidates in one tool-free request and persists one validated intermediate file", async () => {
+    const projectRoot = await createProjectRoot();
+    const { model, requests } = createModel((request) => {
+      expect(request.stage).toBe("extract");
+      return { content: JSON.stringify({ cards: [candidate("韩立"), candidate("银月"), candidate("南宫婉")] }) };
+    });
+
+    const result = await extractStagedCardArtifact(baseInput({ projectRoot, model }));
+
+    expect(result.reused).toBe(false);
+    expect(result.artifact.cards.map((card) => card.candidateId)).toEqual([
+      "candidate-0001",
+      "candidate-0002",
+      "candidate-0003"
+    ]);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.body).toContain("十章原文专用标记-RAW-NOVEL");
+    expect(requests[0]?.toolNames).toEqual([]);
+    const persisted = JSON.parse(await readFile(result.paths.cardsPath, "utf8")) as { cards: unknown[] };
+    expect(persisted.cards).toHaveLength(3);
+    expect(result.paths.cardsPath).toBe(result.paths.cardsPath.replace(/\.cards\.json$/u, ".cards.json"));
+  });
+
+  it("rejects an interaction above the unified character limit before invoking the model", async () => {
+    const projectRoot = await createProjectRoot();
+    const { model, requests } = createModel(() => {
+      throw new Error("the oversized request must be rejected before model invocation");
+    });
+
+    await expect(
+      extractStagedCardArtifact(
+        baseInput({
+          projectRoot,
+          model,
+          rawNovelText: "原".repeat(250_000)
+        })
+      )
+    ).rejects.toMatchObject({
+      code: "MODEL_INTERACTION_CONTEXT_BUDGET_EXCEEDED"
+    } satisfies Partial<StagedCardPipelineError>);
+    expect(requests).toHaveLength(0);
+  });
+
+  it("repairs malformed extraction JSON without resending the raw novel text", async () => {
+    const projectRoot = await createProjectRoot();
+    const { model, requests } = createModel((request) => {
+      if (request.stage === "extract") {
+        return { content: "{not valid json" };
+      }
+      expect(request.stage).toBe("repair");
+      return { content: JSON.stringify({ cards: [candidate("韩立")] }) };
+    });
+
+    const result = await extractStagedCardArtifact(baseInput({ projectRoot, model }));
+
+    expect(result.artifact.cards).toHaveLength(1);
+    expect(requests.map((request) => request.stage)).toEqual(["extract", "repair"]);
+    expect(requests[1]?.body).not.toContain("十章原文专用标记-RAW-NOVEL");
+    expect(requests[1]?.toolNames).toEqual([]);
+  });
+
+  it("repairs a structurally invalid candidate before persisting the intermediate file", async () => {
+    const projectRoot = await createProjectRoot();
+    const { model, requests } = createModel((request) => {
+      if (request.stage === "extract") {
+        return {
+          content: JSON.stringify({
+            cards: [{ ...candidate("韩立"), evidence: [] }]
+          })
+        };
+      }
+      expect(request.stage).toBe("repair");
+      expect(request.context.messages.at(-1)?.content).toContain(
+        "Staged card evidence must contain at least one item."
+      );
+      return { content: JSON.stringify({ cards: [candidate("韩立")] }) };
+    });
+
+    const result = await extractStagedCardArtifact(baseInput({ projectRoot, model }));
+
+    expect(result.artifact.cards[0]?.evidence).toEqual([
+      { chapterTitle: "第591章", excerpt: "韩立 的当前窗口证据。" }
+    ]);
+    expect(requests.map((request) => request.stage)).toEqual(["extract", "repair"]);
+    expect(requests[1]?.body).not.toContain("十章原文专用标记-RAW-NOVEL");
+  });
+
+  it("saves a legal empty artifact without creating or changing the formal report", async () => {
+    const projectRoot = await createProjectRoot();
+    const { model } = createModel((request) => {
+      if (request.stage === "extract") {
+        return { content: JSON.stringify({ cards: [] }) };
+      }
+      throw new Error(`unexpected ${request.stage} request`);
+    });
+
+    const result = await runStagedCardPipeline(baseInput({ projectRoot, model }));
+
+    expect(result.status).toBe("completed");
+    expect(result.artifact.cards).toEqual([]);
+    await expect(readFile(path.join(projectRoot, "reports", "[报告]角色卡.md"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("reuses a matching intermediate artifact and never performs a second extraction request", async () => {
+    const projectRoot = await createProjectRoot();
+    const { model, requests } = createModel(() => ({ content: JSON.stringify({ cards: [candidate("韩立")] }) }));
+    const input = baseInput({ projectRoot, model });
+
+    await extractStagedCardArtifact(input);
+    const reused = await extractStagedCardArtifact(input);
+
+    expect(reused.reused).toBe(true);
+    expect(requests).toHaveLength(1);
+  });
+
+  it("creates an empty index for a missing report without an index model request", async () => {
+    const projectRoot = await createProjectRoot();
+    const indexChanges: StagedCardReportIndexChangeEvent[] = [];
+    const { model, requests } = createModel(() => {
+      throw new Error("model must not be called for an empty report index");
+    });
+
+    const index = await ensureStagedCardReportIndex({
+      ...baseInput({ projectRoot, model }),
+      onReportCardIndexChanged: (event) => {
+        indexChanges.push(event);
+      }
+    });
+
+    expect(index.status).toBe("created_empty");
+    expect(index.index.cards).toEqual([]);
+    expect(indexChanges).toEqual([
+      expect.objectContaining({
+        changeKind: "created",
+        outputFileName: "[报告]角色卡.md",
+        cardCount: 0,
+        summaryReevaluatedCardIds: []
+      })
+    ]);
+    expect(requests).toHaveLength(0);
+  });
+
+  it("builds and refreshes old-report summaries without raw text or tools, passing the old summary for re-evaluation", async () => {
+    const projectRoot = await createProjectRoot();
+    await writeReport(projectRoot, "# 角色卡\n\n### 韩立\n\n- 身份：修炼者\n\n### 银月\n\n- 身份：器灵\n");
+    let indexRound = 0;
+    const { model, requests } = createModel((request) => {
+      expect(request.stage).toBe("index");
+      indexRound += 1;
+      const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+        cards?: Array<{ cardId: string; cardName: string }>;
+      };
+      return {
+        content: JSON.stringify({
+          summaries: (payload.cards ?? []).map((card) => ({
+            cardId: card.cardId,
+            summary: indexRound === 1 ? `${card.cardName} 的初版摘要。` : `${card.cardName} 的更新摘要。`
+          }))
+        })
+      };
+    });
+    const indexChanges: StagedCardReportIndexChangeEvent[] = [];
+    const input: StagedCardPipelineInput = {
+      ...baseInput({ projectRoot, model }),
+      onReportCardIndexChanged: (event) => {
+        indexChanges.push(event);
+      }
+    };
+
+    const first = await ensureStagedCardReportIndex(input);
+    await writeReport(projectRoot, "# 角色卡\n\n### 韩立\n\n- 身份：元婴修士\n\n### 银月\n\n- 身份：器灵\n");
+    const second = await ensureStagedCardReportIndex(input);
+
+    expect(first.status).toBe("rebuilt");
+    expect(second.status).toBe("rebuilt");
+    expect(indexChanges.map((event) => event.changeKind)).toEqual(["created", "updated"]);
+    expect(indexChanges.map((event) => event.cardCount)).toEqual([2, 2]);
+    expect(indexChanges.map((event) => event.summaryReevaluatedCardIds.length)).toEqual([2, 1]);
+    const secondIndexRequest = requests.filter((request) => request.stage === "index").at(-1);
+    expect(secondIndexRequest?.body).toContain("韩立 的初版摘要。");
+    expect(secondIndexRequest?.body).not.toContain("十章原文专用标记-RAW-NOVEL");
+    expect(secondIndexRequest?.toolNames).toEqual([]);
+    expect(second.index.cards.find((card) => card.cardName === "银月")?.summary).toBe("银月 的初版摘要。");
+    expect(second.index.cards.find((card) => card.cardName === "韩立")?.summary).toBe("韩立 的更新摘要。");
+  });
+
+  it("reports every overlong index summary in one repair request and repairs the whole batch at once", async () => {
+    const projectRoot = await createProjectRoot();
+    await writeReport(
+      projectRoot,
+      "# 角色卡\n\n### 韩立\n\n- 身份：修炼者\n\n### 银月\n\n- 身份：器灵\n\n### 南宫婉\n\n- 身份：修士\n"
+    );
+    let requestedCards: Array<{ cardId: string; cardName: string }> = [];
+    const { model, requests } = createModel((request) => {
+      if (request.stage === "index") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+          cards?: Array<{ cardId: string; cardName: string }>;
+        };
+        requestedCards = payload.cards ?? [];
+        return {
+          content: JSON.stringify({
+            summaries: requestedCards.map((card) => ({
+              cardId: card.cardId,
+              summary: `${card.cardName} 的摘要明显超过限制。`
+            }))
+          })
+        };
+      }
+
+      expect(request.stage).toBe("repair");
+      const repairBody = request.context.messages.at(-1)?.content ?? "";
+      for (const card of requestedCards) {
+        expect(repairBody).toContain(`summary for ${card.cardId} has`);
+        expect(repairBody).toContain("maximum is 8");
+      }
+      return {
+        content: JSON.stringify({
+          summaries: requestedCards.map((card) => ({ cardId: card.cardId, summary: card.cardName }))
+        })
+      };
+    });
+
+    const result = await ensureStagedCardReportIndex(
+      baseInput({
+        projectRoot,
+        model,
+        defaults: stagedDefaults({
+          summaryTargetChars: 4,
+          summaryMaxChars: 8,
+          maxStructuredCorrectionRounds: 1
+        })
+      })
+    );
+
+    expect(result.status).toBe("rebuilt");
+    expect(result.index.cards.map((card) => card.summary)).toEqual(["韩立", "银月", "南宫婉"]);
+    expect(requests.map((request) => request.stage)).toEqual(["index", "repair"]);
+    expect(requests[1]?.body).not.toContain("十章原文专用标记-RAW-NOVEL");
+    expect(requests[1]?.toolNames).toEqual([]);
+  });
+
+  it("processes candidates in ordinal order, writes new cards directly, and keeps candidates isolated per request", async () => {
+    const projectRoot = await createProjectRoot();
+    await writeReport(projectRoot, "# 角色卡\n\n### 韩立\n\n- 身份：旧身份\n\n### 银月\n\n- 身份：旧器灵\n");
+    const { model, requests } = createModel((request) => {
+      if (request.stage === "extract") {
+        return { content: JSON.stringify({ cards: [candidate("新人物"), candidate("韩立"), candidate("银月")] }) };
+      }
+      if (request.stage === "index") {
+        return responseWithSummaries(request);
+      }
+      if (request.stage === "match") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+          candidate: { cardName: string };
+          indexCards: Array<{ cardId: string; cardName: string }>;
+        };
+        if (payload.candidate.cardName === "新人物") {
+          return { content: JSON.stringify({ result: "new", matchedCardIds: [], reason: "new" }) };
+        }
+        const matched = payload.indexCards.find((card) => card.cardName === payload.candidate.cardName)?.cardId;
+        return { content: JSON.stringify({ result: "matched", matchedCardIds: [matched], reason: "same entity" }) };
+      }
+      if (request.stage === "merge") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+          candidate: { cardName: string; cardMarkdown: string };
+          matchedCards: Array<{ cardId: string; cardName: string }>;
+        };
+        const old = payload.matchedCards[0]!;
+        return {
+          content: "",
+          toolCalls: [
+            {
+              id: "merge-1",
+              name: "apply_whole_card_changes",
+              arguments: {
+                changes: [
+                  {
+                    targetCardId: old.cardId,
+                    content: payload.candidate.cardMarkdown,
+                    summary: `${payload.candidate.cardName} 的合并后摘要。`
+                  }
+                ]
+              }
+            }
+          ]
+        };
+      }
+      throw new Error(`unexpected ${request.stage}`);
+    });
+
+    const result = await runStagedCardPipeline(baseInput({ projectRoot, model }));
+
+    expect(result.status).toBe("completed");
+    const matchBodies = requests.filter((request) => request.stage === "match").map((request) => request.body);
+    expect(matchBodies).toHaveLength(3);
+    expect(matchBodies[1]).toContain("### 韩立");
+    expect(matchBodies[1]).not.toContain("### 新人物");
+    expect(matchBodies[1]).not.toContain("### 银月");
+    expect(requests.filter((request) => request.stage === "merge")).toHaveLength(2);
+    const report = await readFile(path.join(projectRoot, "reports", "[报告]角色卡.md"), "utf8");
+    expect(report).toContain("### 新人物");
+    expect(result.state.candidates.map((item) => item.status)).toEqual(["written_new", "merged", "merged"]);
+  });
+
+  it("keeps all small matched cards in one merge context and updates only changed-card summaries", async () => {
+    const projectRoot = await createProjectRoot();
+    await writeReport(projectRoot, "# 角色卡\n\n### 韩立\n\n- 身份：旧身份\n\n### 化身\n\n- 身份：旧化身\n");
+    const { model, requests } = createModel((request) => {
+      if (request.stage === "extract") {
+        return { content: JSON.stringify({ cards: [candidate("韩立", "身份", "新身份")] }) };
+      }
+      if (request.stage === "index") {
+        return responseWithSummaries(request);
+      }
+      if (request.stage === "match") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as { indexCards: Array<{ cardId: string }> };
+        return { content: JSON.stringify({ result: "uncertain", matchedCardIds: payload.indexCards.map((card) => card.cardId), reason: "two related cards" }) };
+      }
+      if (request.stage === "merge") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+          candidate: { cardMarkdown: string };
+          matchedCards: Array<{ cardId: string; cardName: string }>;
+        };
+        expect(payload.matchedCards).toHaveLength(2);
+        const changed = payload.matchedCards.find((card) => card.cardName === "韩立")!;
+        return {
+          content: "",
+          toolCalls: [
+            {
+              id: "whole-multi",
+              name: "apply_whole_card_changes",
+              arguments: {
+                changes: [
+                  {
+                    targetCardId: changed.cardId,
+                    content: payload.candidate.cardMarkdown,
+                    summary: "韩立的重评摘要。"
+                  }
+                ]
+              }
+            }
+          ]
+        };
+      }
+      throw new Error(`unexpected ${request.stage}`);
+    });
+
+    const result = await runStagedCardPipeline(baseInput({ projectRoot, model }));
+
+    const unchanged = result.index.cards.find((card) => card.cardName === "化身");
+    const changed = result.index.cards.find((card) => card.cardName === "韩立");
+    expect(changed?.summary).toBe("韩立的重评摘要。");
+    expect(unchanged?.summary).toBe("化身 的最新摘要。");
+    const mergeRequest = requests.find((request) => request.stage === "merge");
+    expect(mergeRequest?.toolNames).toEqual(["apply_whole_card_changes", "skip_report_card_changes"]);
+    expect(mergeRequest?.body).not.toContain("十章原文专用标记-RAW-NOVEL");
+  });
+
+  it("uses deterministic full-field batches, persists each successful batch, and finalizes per-card summaries without resending large card bodies", async () => {
+    const projectRoot = await createProjectRoot();
+    await writeReport(
+      projectRoot,
+      `# 角色卡\n\n### 韩立\n\n- 身份：${"旧身份".repeat(1_000)}\n- 关系：${"旧关系".repeat(1_000)}\n`
+    );
+    const defaults = stagedDefaults({ modelInteractionMaxChars: 10_000 });
+    const { model, requests } = createModel((request) => {
+      if (request.stage === "extract") {
+        return { content: JSON.stringify({ cards: [candidate("韩立", "新字段", "新事实")] }) };
+      }
+      if (request.stage === "index") {
+        const body = request.context.messages.map((message) => message.content).join("\n");
+        if (body.includes("cardChangeSummaries")) {
+          const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as { cardId: string };
+          return { content: JSON.stringify({ summaries: [{ cardId: payload.cardId, summary: "韩立的字段批次最终摘要。" }] }) };
+        }
+        return responseWithSummaries(request);
+      }
+      if (request.stage === "match") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as { indexCards: Array<{ cardId: string }> };
+        return { content: JSON.stringify({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" }) };
+      }
+      if (request.stage === "merge") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+          matchedCards: Array<{ cardId: string }>;
+          currentBatch: { batchId: string; fields: Array<{ fieldId: string; fieldName: string; source: string }> };
+        };
+        const field = payload.currentBatch.fields[0]!;
+        const targetCardId = payload.matchedCards[0]!.cardId;
+        const change =
+          field.source === "existing"
+            ? {
+                targetCardId,
+                fieldId: field.fieldId,
+                content: `- ${field.fieldName}：已更新`
+              }
+            : {
+                targetCardId,
+                fieldId: field.fieldId,
+                content: `- ${field.fieldName}：新事实`
+              };
+        return {
+          content: "",
+          toolCalls: [
+            {
+              id: payload.currentBatch.batchId,
+              name: "apply_field_batch_changes",
+              arguments: {
+                changes: [change],
+                cardChangeSummaries: [{ targetCardId, summary: `${field.fieldName} 已合并。` }]
+              }
+            }
+          ]
+        };
+      }
+      throw new Error(`unexpected ${request.stage}`);
+    });
+
+    const result = await runStagedCardPipeline(baseInput({ projectRoot, model, defaults }));
+
+    expect(result.status).toBe("completed");
+    const mergeRequests = requests.filter((request) => request.stage === "merge");
+    expect(mergeRequests.length).toBeGreaterThan(1);
+    for (const request of mergeRequests) {
+      expect(request.toolNames).toEqual(["apply_field_batch_changes", "skip_report_card_changes"]);
+      expect(request.body).not.toContain("十章原文专用标记-RAW-NOVEL");
+    }
+    const batchReportHashes = mergeRequests.map((request) => {
+      const payload = JSON.parse(request.request.context.messages.at(-1)?.content ?? "{}") as { reportHash?: string };
+      return payload.reportHash;
+    });
+    expect(batchReportHashes.every((reportHash) => reportHash === undefined)).toBe(true);
+    expect(result.state.candidates[0]?.status).toBe("merged");
+    expect(result.index.cards[0]?.summary).toBe("韩立的字段批次最终摘要。");
+    const finalSummaryRequest = requests.filter((request) => request.stage === "index").at(-1)!;
+    expect(finalSummaryRequest.body).toContain("cardChangeSummaries");
+    expect(finalSummaryRequest.body).not.toContain("- 身份：已更新");
+    expect(finalSummaryRequest.body).not.toContain("- 关系：已更新");
+  });
+
+  it("stops at a typed field context budget failure before calling the merge model", async () => {
+    const projectRoot = await createProjectRoot();
+    await writeReport(projectRoot, "# 角色卡\n\n### 韩立\n\n- 身份：旧身份\n");
+    const defaults = stagedDefaults();
+    const { model, requests } = createModel((request) => {
+      if (request.stage === "extract") {
+        return { content: JSON.stringify({ cards: [candidate("韩立")] }) };
+      }
+      if (request.stage === "index") {
+        return responseWithSummaries(request);
+      }
+      if (request.stage === "match") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as { indexCards: Array<{ cardId: string }> };
+        return { content: JSON.stringify({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" }) };
+      }
+      throw new Error(`merge should not be called: ${request.stage}`);
+    });
+
+    await expect(
+      runStagedCardPipeline(
+        baseInput({ projectRoot, model, defaults, contextWindowTokens: 1, estimatedCharsPerToken: 1 })
+      )
+    ).rejects.toMatchObject({ code: "MODEL_INTERACTION_CONTEXT_BUDGET_EXCEEDED" } satisfies Partial<StagedCardPipelineError>);
+    expect(requests.some((request) => request.stage === "merge")).toBe(false);
+  });
+
+  it("resumes a failed third candidate from its first pending field batch without re-extracting, re-matching, or replaying successful batches", async () => {
+    const projectRoot = await createProjectRoot();
+    await writeReport(
+      projectRoot,
+      [
+        "# 角色卡",
+        "",
+        "### 韩立",
+        "",
+        `- A：${"旧A".repeat(1_500)}`,
+        `- B：${"旧B".repeat(1_500)}`,
+        `- C：${"旧C".repeat(1_500)}`,
+        ""
+      ].join("\n")
+    );
+    const defaults = stagedDefaults({ modelInteractionMaxChars: 12_000 });
+
+    const fieldBatchToolResponse = (request: StagedCardPipelineModelRequest, suffix: string): StagedCardPipelineModelResponse => {
+      const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+        matchedCards: Array<{ cardId: string }>;
+        currentBatch: { batchId: string; fields: Array<{ fieldId: string; fieldName: string }> };
+      };
+      const field = payload.currentBatch.fields[0]!;
+      const targetCardId = payload.matchedCards[0]!.cardId;
+      return {
+        content: "",
+        toolCalls: [
+          {
+            id: payload.currentBatch.batchId,
+            name: "apply_field_batch_changes",
+            arguments: {
+              changes: [
+                {
+                  targetCardId,
+                  fieldId: field.fieldId,
+                  content: `- ${field.fieldName}：${suffix}`
+                }
+              ],
+              cardChangeSummaries: [{ targetCardId, summary: `${field.fieldName} 已更新。` }]
+            }
+          }
+        ]
+      };
+    };
+
+    let firstRunFieldBatchCount = 0;
+    const first = createModel((request) => {
+      if (request.stage === "extract") {
+        return {
+          content: JSON.stringify({
+            cards: [candidate("新甲", "身份", "新甲"), candidate("新乙", "身份", "新乙"), candidate("韩立", "A", "新A")]
+          })
+        };
+      }
+      if (request.stage === "index") {
+        return responseWithSummaries(request);
+      }
+      if (request.stage === "match") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+          candidate: { cardName: string };
+          indexCards: Array<{ cardId: string; cardName: string }>;
+        };
+        if (payload.candidate.cardName.startsWith("新")) {
+          return { content: JSON.stringify({ result: "new", matchedCardIds: [], reason: "new" }) };
+        }
+        const matched = payload.indexCards.find((card) => card.cardName === payload.candidate.cardName)!;
+        return { content: JSON.stringify({ result: "matched", matchedCardIds: [matched.cardId], reason: "same" }) };
+      }
+      const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+        currentBatch?: { batchId: string };
+      };
+      if (payload.currentBatch) {
+        firstRunFieldBatchCount += 1;
+        if (firstRunFieldBatchCount === 3) {
+          throw new Error("simulated third-field interruption");
+        }
+        return fieldBatchToolResponse(request, `批次${firstRunFieldBatchCount}`);
+      }
+      throw new Error("only the third candidate should enter merge");
+    });
+    const firstInput = baseInput({ projectRoot, model: first.model, defaults });
+
+    await expect(runStagedCardPipeline(firstInput)).rejects.toThrow("simulated third-field interruption");
+    expect(firstRunFieldBatchCount).toBe(3);
+    const statePath = path.join(projectRoot, "runs", "job-1", "intermediate", "591-600", "character-card.state.json");
+    const interrupted = JSON.parse(await readFile(statePath, "utf8")) as {
+      candidates: Array<{
+        candidateId: string;
+        status: string;
+        resumeStatus?: string;
+        matchedCardIds?: string[];
+        fieldBatchPlan?: Array<{ batchId: string }>;
+        fieldBatches?: Array<{ batchId: string; status: string }>;
+      }>;
+    };
+    const interruptedThird = interrupted.candidates[2]!;
+    expect(JSON.stringify(interruptedThird)).toContain("simulated third-field interruption");
+    expect(interrupted.candidates.slice(0, 2).map((item) => item.status)).toEqual(["written_new", "written_new"]);
+    expect(interruptedThird.status).toBe("failed");
+    expect(interruptedThird.resumeStatus).toBe("merging_field_batch");
+    expect(interruptedThird.fieldBatches?.filter((batch) => batch.status === "completed").map((batch) => batch.batchId)).toEqual([
+      "batch-0001",
+      "batch-0002"
+    ]);
+
+    const second = createModel((request) => {
+      if (request.stage === "extract" || request.stage === "match") {
+        throw new Error(`${request.stage} must not repeat during field-batch recovery`);
+      }
+      if (request.stage === "index") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as { cardId?: string; cardChangeSummaries?: unknown };
+        expect(payload.cardId).toBeTruthy();
+        expect(payload.cardChangeSummaries).toBeTruthy();
+        return { content: JSON.stringify({ summaries: [{ cardId: payload.cardId, summary: "韩立恢复后的最终摘要。" }] }) };
+      }
+      return fieldBatchToolResponse(request, "恢复批次");
+    });
+
+    const recovered = await runStagedCardPipeline(baseInput({ projectRoot, model: second.model, defaults }));
+
+    expect(recovered.status).toBe("completed");
+    expect(recovered.state.candidates[2]?.status).toBe("merged");
+    const recoveryMergeRequests = second.requests.filter((request) => request.stage === "merge");
+    expect(recoveryMergeRequests).toHaveLength(1);
+    const recoveryPayload = JSON.parse(recoveryMergeRequests[0]!.request.context.messages.at(-1)?.content ?? "{}") as {
+      currentBatch: { batchId: string };
+    };
+    expect(recoveryPayload.currentBatch.batchId).toBe("batch-0003");
+    expect(recoveryMergeRequests[0]?.body).not.toContain("批次1");
+    expect(recoveryMergeRequests[0]?.body).not.toContain("批次2");
+    const restored = JSON.parse(await readFile(statePath, "utf8")) as { candidates: typeof interrupted.candidates };
+    expect(restored.candidates[2]?.matchedCardIds).toEqual(interruptedThird.matchedCardIds);
+    expect(restored.candidates[2]?.fieldBatchPlan).toEqual(interruptedThird.fieldBatchPlan);
+  });
+
+  it("recovers a whole-card report write from its receipt when the final state checkpoint fails without replaying the merge", async () => {
+    const projectRoot = await createProjectRoot();
+    await writeReport(projectRoot, "# 角色卡\n\n### 韩立\n\n- 身份：旧身份\n");
+    const incoming = candidate("韩立", "身份", "新身份");
+    const first = createModel((request) => {
+      if (request.stage === "extract") {
+        return { content: JSON.stringify({ cards: [incoming] }) };
+      }
+      if (request.stage === "index") return responseWithSummaries(request);
+      if (request.stage === "match") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+          indexCards: Array<{ cardId: string }>;
+        };
+        return { content: JSON.stringify({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" }) };
+      }
+      const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+        matchedCards: Array<{ cardId: string }>;
+      };
+      const targetCard = payload.matchedCards[0]!;
+      return {
+        content: "",
+        toolCalls: [{
+          id: "whole-write-before-checkpoint",
+          name: "apply_whole_card_changes",
+          arguments: {
+            changes: [{
+              targetCardId: targetCard.cardId,
+              content: incoming.cardMarkdown,
+              summary: "韩立写入回执后的摘要。"
+            }]
+          }
+        }]
+      };
+    });
+    const defaults = stagedDefaults();
+    const durableStore = createStagedCardArtifactStore({
+      projectRoot,
+      intermediateDirectoryName: defaults.intermediateDirectoryName,
+      summaryMaxChars: defaults.summaryMaxChars
+    });
+    const firstInput = baseInput({ projectRoot, model: first.model, defaults });
+    firstInput.artifactStore = failOneStateCheckpoint(
+      durableStore,
+      (state) => state.candidates.some((candidateState) => candidateState.status === "merged"),
+      "simulated whole-card state checkpoint failure"
+    );
+
+    await expect(runStagedCardPipeline(firstInput)).rejects.toThrow("simulated whole-card state checkpoint failure");
+    expect(first.requests.filter((request) => request.stage === "merge")).toHaveLength(1);
+    expect(await readFile(path.join(projectRoot, "reports", "[报告]角色卡.md"), "utf8")).toContain("- 身份：新身份");
+    await expect(durableStore.loadMergeReceipt(pipelineArtifactKey())).resolves.toMatchObject({
+      candidateId: "candidate-0001",
+      mergeMode: "whole_card",
+      changed: true
+    });
+
+    const recovered = createModel((request) => {
+      if (request.stage === "extract" || request.stage === "match" || request.stage === "merge") {
+        throw new Error(`${request.stage} must not repeat after a whole-card write receipt`);
+      }
+      return responseWithSummaries(request);
+    });
+
+    const result = await runStagedCardPipeline(baseInput({ projectRoot, model: recovered.model, defaults }));
+
+    expect(result.status).toBe("completed");
+    expect(result.coverageOutcome).toBe("written");
+    expect(result.state.candidates[0]?.status).toBe("merged");
+    expect(recovered.requests.filter((request) => request.stage === "merge")).toHaveLength(0);
+    expect((await readFile(path.join(projectRoot, "reports", "[报告]角色卡.md"), "utf8")).match(/- 身份：新身份/gu)).toHaveLength(1);
+    await expect(durableStore.loadMergeReceipt(pipelineArtifactKey())).resolves.toBeUndefined();
+  });
+
+  it("recognizes a report replacement after an abrupt post-write stop because the tool saved its receipt first", async () => {
+    const projectRoot = await createProjectRoot();
+    const original = "# 角色卡\n\n### 韩立\n\n- 身份：旧身份\n";
+    await writeReport(projectRoot, original);
+    const incoming = candidate("韩立", "身份", "新身份");
+    const defaults = stagedDefaults();
+    const durableStore = createStagedCardArtifactStore({
+      projectRoot,
+      intermediateDirectoryName: defaults.intermediateDirectoryName,
+      summaryMaxChars: defaults.summaryMaxChars
+    });
+    const first = createModel((request) => {
+      if (request.stage === "extract") {
+        return { content: JSON.stringify({ cards: [incoming] }) };
+      }
+      if (request.stage === "index") return responseWithSummaries(request);
+      if (request.stage === "match") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+          indexCards: Array<{ cardId: string }>;
+        };
+        return { content: JSON.stringify({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" }) };
+      }
+      const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+        matchedCards: Array<{ cardId: string }>;
+      };
+      const target = payload.matchedCards[0]!;
+      return {
+        content: "",
+        toolCalls: [{
+          id: "write-ahead-hard-stop",
+          name: "apply_whole_card_changes",
+          arguments: {
+            changes: [{
+              targetCardId: target.cardId,
+              content: incoming.cardMarkdown,
+              summary: "韩立的写前回执摘要。"
+            }]
+          }
+        }]
+      };
+    });
+    const firstInput = baseInput({ projectRoot, model: first.model, defaults });
+    firstInput.artifactStore = durableStore;
+    firstInput.executeMergeTool = async ({ toolCall, scope, prepareReceipt }) => {
+      await executeBuiltinFileTool(toolCall.name, toolCall.arguments, {
+        projectRoot,
+        reportsRoot: path.join(projectRoot, "reports"),
+        allowedReportFileNames: ["[报告]角色卡.md"],
+        reportCardChangeScope: scope,
+        onReportCardChangePrepared: prepareReceipt
+      });
+      // Models a process stop after the tool's formal report replacement but
+      // before the pipeline can receive its normal tool result/checkpoint.
+      throw new Error("simulated abrupt stop after formal report replacement");
+    };
+
+    await expect(runStagedCardPipeline(firstInput)).rejects.toThrow("simulated abrupt stop after formal report replacement");
+    expect(await readFile(path.join(projectRoot, "reports", "[报告]角色卡.md"), "utf8")).toContain("- 身份：新身份");
+    await expect(durableStore.loadMergeReceipt(pipelineArtifactKey())).resolves.toMatchObject({
+      expectedReportHash: expect.any(String),
+      changed: true,
+      newReportHash: expect.any(String)
+    });
+
+    const recovered = createModel((request) => {
+      if (request.stage === "index") return responseWithSummaries(request);
+      throw new Error(`${request.stage} must not repeat after the write-ahead receipt proves the report write`);
+    });
+    const result = await runStagedCardPipeline(baseInput({ projectRoot, model: recovered.model, defaults }));
+
+    expect(result.status).toBe("completed");
+    expect(result.coverageOutcome).toBe("written");
+    expect(recovered.requests.filter((request) => request.stage === "merge")).toHaveLength(0);
+    expect((await readFile(path.join(projectRoot, "reports", "[报告]角色卡.md"), "utf8")).match(/- 身份：新身份/gu)).toHaveLength(1);
+    await expect(durableStore.loadMergeReceipt(pipelineArtifactKey())).resolves.toBeUndefined();
+  });
+
+  it("cleans a receipt already consumed by state so it cannot poison the next candidate", async () => {
+    const projectRoot = await createProjectRoot();
+    await writeReport(
+      projectRoot,
+      "# 角色卡\n\n### 韩立\n\n- 身份：旧韩立\n\n### 银月\n\n- 身份：旧银月\n"
+    );
+    const firstCard = candidate("韩立", "身份", "新韩立");
+    const secondCard = candidate("银月", "身份", "新银月");
+    const defaults = stagedDefaults();
+    const makeWholeMergeModel = (forbidFirstMerge: boolean) => createModel((request) => {
+      if (request.stage === "extract") {
+        if (forbidFirstMerge) {
+          throw new Error("extract must not repeat after the stale receipt cleanup");
+        }
+        return { content: JSON.stringify({ cards: [firstCard, secondCard] }) };
+      }
+      if (request.stage === "index") return responseWithSummaries(request);
+      if (request.stage === "match") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+          candidate: { cardName: string };
+          indexCards: Array<{ cardId: string; cardName: string }>;
+        };
+        const target = payload.indexCards.find((card) => card.cardName === payload.candidate.cardName)!;
+        return { content: JSON.stringify({ result: "matched", matchedCardIds: [target.cardId], reason: "same" }) };
+      }
+      const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+        candidate: { cardName: string; cardMarkdown: string };
+        matchedCards: Array<{ cardId: string }>;
+      };
+      const candidateId = request.context.manifest.candidateId!;
+      if (forbidFirstMerge && candidateId === "candidate-0001") {
+        throw new Error("the already-consumed first receipt must not trigger another merge");
+      }
+      const target = payload.matchedCards[0]!;
+      return {
+        content: "",
+        toolCalls: [{
+          id: `merge-${candidateId}`,
+          name: "apply_whole_card_changes",
+          arguments: {
+            changes: [{
+              targetCardId: target.cardId,
+              content: payload.candidate.cardMarkdown,
+              summary: `${payload.candidate.cardName} 的更新摘要。`
+            }]
+          }
+        }]
+      };
+    });
+    const first = makeWholeMergeModel(false);
+    const durableStore = createStagedCardArtifactStore({
+      projectRoot,
+      intermediateDirectoryName: defaults.intermediateDirectoryName,
+      summaryMaxChars: defaults.summaryMaxChars
+    });
+    const interruptedInput = baseInput({ projectRoot, model: first.model, defaults });
+    interruptedInput.artifactStore = failOneMergeReceiptDelete(
+      durableStore,
+      "simulated stop after state consumes receipt but before cleanup"
+    );
+
+    await expect(runStagedCardPipeline(interruptedInput)).rejects.toThrow(
+      "simulated stop after state consumes receipt but before cleanup"
+    );
+    const interruptedState = await durableStore.loadState(pipelineArtifactKey());
+    expect(interruptedState?.candidates[0]).toMatchObject({
+      status: "merged",
+      resultingReportHash: expect.any(String)
+    });
+    await expect(durableStore.loadMergeReceipt(pipelineArtifactKey())).resolves.toMatchObject({
+      candidateId: "candidate-0001",
+      mergeMode: "whole_card"
+    });
+
+    const recovered = makeWholeMergeModel(true);
+    const result = await runStagedCardPipeline(baseInput({ projectRoot, model: recovered.model, defaults }));
+
+    expect(result.status).toBe("completed");
+    expect(result.state.candidates.map((item) => item.status)).toEqual(["merged", "merged"]);
+    const recoveryMergeRequests = recovered.requests.filter((request) => request.stage === "merge");
+    expect(recoveryMergeRequests).toHaveLength(1);
+    expect(
+      JSON.parse(recoveryMergeRequests[0]!.request.context.messages.at(-1)?.content ?? "{}")
+    ).toMatchObject({ candidate: { cardName: "银月" } });
+    await expect(durableStore.loadMergeReceipt(pipelineArtifactKey())).resolves.toBeUndefined();
+  });
+
+  it("recognizes a written field-batch receipt after its checkpoint fails and resumes from the following batch", async () => {
+    const projectRoot = await createProjectRoot();
+    await writeReport(
+      projectRoot,
+      `# 角色卡\n\n### 韩立\n\n- A：${"旧A".repeat(1_500)}\n- B：${"旧B".repeat(1_500)}\n`
+    );
+    const defaults = stagedDefaults({ modelInteractionMaxChars: 10_000 });
+    const incoming = candidate("韩立", "A", "新A");
+    const fieldBatchResponse = (request: StagedCardPipelineModelRequest): StagedCardPipelineModelResponse => {
+      const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+        matchedCards: Array<{ cardId: string }>;
+        currentBatch: {
+          batchId: string;
+          fields: Array<{ fieldId: string; fieldName: string; source: "existing" | "incoming_only" }>;
+        };
+      };
+      const field = payload.currentBatch.fields[0]!;
+      const targetCardId = payload.matchedCards[0]!.cardId;
+      const change = field.source === "existing"
+        ? {
+            targetCardId,
+            fieldId: field.fieldId,
+            content: `- ${field.fieldName}：${field.fieldName} 的新值`
+          }
+        : {
+            targetCardId,
+            fieldId: field.fieldId,
+            content: `- ${field.fieldName}：${field.fieldName} 的新值`
+          };
+      return {
+        content: "",
+        toolCalls: [{
+          id: payload.currentBatch.batchId,
+          name: "apply_field_batch_changes",
+          arguments: {
+            changes: [change],
+            cardChangeSummaries: [{ targetCardId, summary: `${field.fieldName} 已写入。` }]
+          }
+        }]
+      };
+    };
+    const first = createModel((request) => {
+      if (request.stage === "extract") {
+        return { content: JSON.stringify({ cards: [incoming] }) };
+      }
+      if (request.stage === "index") return responseWithSummaries(request);
+      if (request.stage === "match") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+          indexCards: Array<{ cardId: string }>;
+        };
+        return { content: JSON.stringify({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" }) };
+      }
+      return fieldBatchResponse(request);
+    });
+    const durableStore = createStagedCardArtifactStore({
+      projectRoot,
+      intermediateDirectoryName: defaults.intermediateDirectoryName,
+      summaryMaxChars: defaults.summaryMaxChars
+    });
+    const firstInput = baseInput({ projectRoot, model: first.model, defaults });
+    firstInput.artifactStore = failOneStateCheckpoint(
+      durableStore,
+      (state) => state.candidates.some((candidateState) =>
+        candidateState.status === "merging_field_batch" &&
+        candidateState.fieldBatches?.some((batch) => batch.status === "completed")
+      ),
+      "simulated field-batch state checkpoint failure"
+    );
+
+    await expect(runStagedCardPipeline(firstInput)).rejects.toThrow("simulated field-batch state checkpoint failure");
+    const firstMerge = first.requests.find((request) => request.stage === "merge")!;
+    const firstBatchId = (JSON.parse(firstMerge.request.context.messages.at(-1)?.content ?? "{}") as {
+      currentBatch: { batchId: string };
+    }).currentBatch.batchId;
+    await expect(durableStore.loadMergeReceipt(pipelineArtifactKey())).resolves.toMatchObject({
+      candidateId: "candidate-0001",
+      mergeMode: "field_batch",
+      batchId: firstBatchId,
+      changed: true
+    });
+
+    const recovered = createModel((request) => {
+      if (request.stage === "extract" || request.stage === "match") {
+        throw new Error(`${request.stage} must not repeat during field-batch receipt recovery`);
+      }
+      if (request.stage === "index") return responseWithSummaries(request);
+      return fieldBatchResponse(request);
+    });
+
+    const result = await runStagedCardPipeline(baseInput({ projectRoot, model: recovered.model, defaults }));
+
+    const recoveryMerges = recovered.requests.filter((request) => request.stage === "merge");
+    expect(result.status).toBe("completed");
+    expect(result.coverageOutcome).toBe("written");
+    expect(result.state.candidates[0]?.status).toBe("merged");
+    expect(recoveryMerges.length).toBeGreaterThan(0);
+    expect(
+      recoveryMerges.map((request) => (JSON.parse(request.request.context.messages.at(-1)?.content ?? "{}") as {
+        currentBatch: { batchId: string };
+      }).currentBatch.batchId)
+    ).not.toContain(firstBatchId);
+    expect(await readFile(path.join(projectRoot, "reports", "[报告]角色卡.md"), "utf8")).toContain("- A：A 的新值");
+    expect(await readFile(path.join(projectRoot, "reports", "[报告]角色卡.md"), "utf8")).toContain("- B：B 的新值");
+    await expect(durableStore.loadMergeReceipt(pipelineArtifactKey())).resolves.toBeUndefined();
+  });
+
+  it("summarizes one oversized legacy card through complete field batches and a compact final aggregation without raw novel text or tools", async () => {
+    const projectRoot = await createProjectRoot();
+    const fieldBlocks = Array.from({ length: 5 }, (_, index) => `- 字段${index + 1}：${"长内容".repeat(38)}`);
+    const reportContent = ["# 角色卡", "", "### 超大旧卡", "", ...fieldBlocks, ""].join("\n");
+    await writeReport(projectRoot, reportContent);
+    const defaults = stagedDefaults({ modelInteractionMaxChars: 1_200 });
+    const { model, requests } = createModel((request) => {
+      expect(request.stage).toBe("index");
+      expect(request.toolNames).toEqual([]);
+      const body = request.context.messages.map((message) => message.content).join("\n");
+      expect(body).not.toContain("十章原文专用标记-RAW-NOVEL");
+      const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+        cardId: string;
+        partialSummaries?: string[];
+        cards?: Array<{ cardId: string; cardName: string; cardMarkdown: string }>;
+      };
+      if (payload.partialSummaries) {
+        expect(payload.partialSummaries.length).toBeGreaterThan(1);
+        expect(body).not.toContain(reportContent);
+        return { content: JSON.stringify({ summaries: [{ cardId: payload.cardId, summary: "超大旧卡的最终聚合摘要。" }] }) };
+      }
+      const card = payload.cards?.[0]!;
+      expect(card.cardMarkdown).not.toBe(reportContent);
+      expect(fieldBlocks.some((field) => card.cardMarkdown.includes(field))).toBe(true);
+      return { content: JSON.stringify({ summaries: [{ cardId: card.cardId, summary: `${card.cardName} 的字段摘要。` }] }) };
+    });
+
+    const result = await ensureStagedCardReportIndex(baseInput({ projectRoot, model, defaults }));
+
+    expect(result.status).toBe("rebuilt");
+    expect(result.index.cards).toHaveLength(1);
+    expect(result.index.cards[0]?.summary).toBe("超大旧卡的最终聚合摘要。");
+    expect(requests.length).toBeGreaterThan(2);
+    const indexRequestBodies = requests.map((request) => request.body);
+    for (const field of fieldBlocks) {
+      expect(indexRequestBodies.some((body) => body.includes(field))).toBe(true);
+    }
+    expect(indexRequestBodies.some((body) => body.includes(reportContent))).toBe(false);
+  });
+
+  it("sends a legacy index field intact without changing the formal report", async () => {
+    const projectRoot = await createProjectRoot();
+    const fieldTail = "OVERSIZED-INDEX-FIELD-TAIL-MUST-BE-PRESERVED";
+    const oversizedField = `- 超大字段：${"字段内容".repeat(13_360)}${fieldTail}`;
+    const reportContent = ["# 角色卡", "", "### 超大旧卡", "", oversizedField, ""].join("\n");
+    await writeReport(projectRoot, reportContent);
+    const defaults = stagedDefaults({ modelInteractionMaxChars: 500_000 });
+    const { model, requests } = createModel((request) => {
+      expect(request.stage).toBe("index");
+      expect(request.context.manifest.interactionChars).toBeLessThanOrEqual(defaults.modelInteractionMaxChars);
+      const body = request.context.messages.map((message) => message.content).join("\n");
+      const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+        cardId?: string;
+        partialSummaries?: string[];
+        cards?: Array<{ cardId: string; cardMarkdown: string }>;
+      };
+      expect(payload.partialSummaries).toBeUndefined();
+      expect(body).not.toContain("索引摘要输入已截断");
+      expect(body).toContain(fieldTail);
+      const card = payload.cards?.[0]!;
+      return {
+        content: JSON.stringify({
+          summaries: [{ cardId: card.cardId, summary: "完整超大字段的卡片摘要。" }]
+        })
+      };
+    });
+
+    const result = await ensureStagedCardReportIndex(baseInput({ projectRoot, model, defaults }));
+
+    expect(result.status).toBe("rebuilt");
+    expect(result.index.cards[0]?.summary).toBe("完整超大字段的卡片摘要。");
+    expect(requests.map((request) => request.stage)).toEqual(["index"]);
+    await expect(readFile(path.join(projectRoot, "reports", "[报告]角色卡.md"), "utf8")).resolves.toBe(
+      reportContent
+    );
+  });
+
+  it("accepts tool-based whole-card NO_CHANGE, checkpoints it, and ignores accompanying prose", async () => {
+    const projectRoot = await createProjectRoot();
+    const initialReport = "# 角色卡\n\n### 韩立\n\n- 身份：旧身份\n";
+    await writeReport(projectRoot, initialReport);
+    let reportWrittenNotifications = 0;
+    const { model, requests } = createModel((request) => {
+      if (request.stage === "extract") {
+        return { content: JSON.stringify({ cards: [candidate("韩立", "身份", "新身份")] }) };
+      }
+      if (request.stage === "index") return responseWithSummaries(request);
+      if (request.stage === "match") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+          indexCards: Array<{ cardId: string }>;
+        };
+        return { content: JSON.stringify({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" }) };
+      }
+      expect(request.stage).toBe("merge");
+      return {
+        content: "I'll analyze the candidate before using the required tool.",
+        toolCalls: [{
+          id: "whole-no-change",
+          name: "skip_report_card_changes",
+          arguments: {
+            reason: "候选证据没有改变已知事实"
+          }
+        }]
+      };
+    });
+    const input = baseInput({ projectRoot, model });
+    input.onReportWritten = async () => {
+      reportWrittenNotifications += 1;
+    };
+
+    const result = await runStagedCardPipeline(input);
+
+    expect(result.coverageOutcome).toBe("no_update");
+    expect(result.state.candidates[0]?.status).toBe("merged");
+    expect(reportWrittenNotifications).toBe(0);
+    expect(await readFile(path.join(projectRoot, "reports", "[报告]角色卡.md"), "utf8")).toBe(initialReport);
+    expect(requests.filter((request) => request.stage === "merge")).toHaveLength(1);
+    expect(requests.filter((request) => request.stage === "index")).toHaveLength(1);
+  });
+
+  it("rejects content-only NO_CHANGE because every merge decision must use the tool", async () => {
+    const projectRoot = await createProjectRoot();
+    await writeReport(projectRoot, "# 角色卡\n\n### 韩立\n\n- 身份：旧身份\n");
+    const { model } = createModel((request) => {
+      if (request.stage === "extract") {
+        return { content: JSON.stringify({ cards: [candidate("韩立", "身份", "新身份")] }) };
+      }
+      if (request.stage === "index") return responseWithSummaries(request);
+      if (request.stage === "match") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+          indexCards: Array<{ cardId: string }>;
+        };
+        return {
+          content: JSON.stringify({
+            result: "matched",
+            matchedCardIds: [payload.indexCards[0]!.cardId],
+            reason: "same"
+          })
+        };
+      }
+      return {
+        content: JSON.stringify({ result: "NO_CHANGE", reason: "正文返回不再是合法合并协议" }),
+        toolCalls: []
+      };
+    });
+
+    await expect(runStagedCardPipeline(baseInput({ projectRoot, model }))).rejects.toMatchObject({
+      code: "STAGED_MERGE_TOOL_CALL_INVALID"
+    });
+  });
+
+  it("accepts tool-based field-batch NO_CHANGE, checkpoints every batch, and does not write or re-summarize", async () => {
+    const projectRoot = await createProjectRoot();
+    const initialReport =
+      `# 角色卡\n\n### 韩立\n\n- 身份：${"旧身份".repeat(1_000)}\n` +
+      `- 关系：${"旧关系".repeat(1_000)}\n`;
+    await writeReport(projectRoot, initialReport);
+    const defaults = stagedDefaults({ modelInteractionMaxChars: 10_000 });
+    let reportWrittenNotifications = 0;
+    const { model, requests } = createModel((request) => {
+      if (request.stage === "extract") {
+        return { content: JSON.stringify({ cards: [candidate("韩立", "身份", "新身份")] }) };
+      }
+      if (request.stage === "index") return responseWithSummaries(request);
+      if (request.stage === "match") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+          indexCards: Array<{ cardId: string }>;
+        };
+        return { content: JSON.stringify({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" }) };
+      }
+      expect(request.stage).toBe("merge");
+      const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+        currentBatch: { batchId: string };
+      };
+      return {
+        content: "本批字段无需更新。",
+        toolCalls: [{
+          id: payload.currentBatch.batchId,
+          name: "skip_report_card_changes",
+          arguments: {
+            reason: "本批字段无需更新"
+          }
+        }]
+      };
+    });
+    const input = baseInput({ projectRoot, model, defaults });
+    input.onReportWritten = async () => {
+      reportWrittenNotifications += 1;
+    };
+
+    const result = await runStagedCardPipeline(input);
+
+    expect(result.coverageOutcome).toBe("no_update");
+    expect(result.state.candidates[0]?.fieldBatches?.every((batch) => batch.status === "completed")).toBe(true);
+    expect(result.state.candidates[0]?.fieldBatches?.every((batch) => batch.changedFieldIds?.length === 0)).toBe(true);
+    expect(reportWrittenNotifications).toBe(0);
+    expect(await readFile(path.join(projectRoot, "reports", "[报告]角色卡.md"), "utf8")).toBe(initialReport);
+    expect(requests.filter((request) => request.stage === "index")).toHaveLength(1);
+  });
+
+  it("returns semantic parameter rules plus host-bound fields and retries an invalid field change", async () => {
+    const projectRoot = await createProjectRoot();
+    const initialReport =
+      `# 角色卡\n\n### 韩立\n\n- 身份：${"旧身份".repeat(4_000)}\n` +
+      `- 关系：${"旧关系".repeat(4_000)}\n`;
+    await writeReport(projectRoot, initialReport);
+    const defaults = stagedDefaults({ modelInteractionMaxChars: 40_000 });
+    const parameterErrors: Array<{
+      errorMessage: string;
+      willRetry: boolean;
+      parameterRules: Record<string, unknown>;
+    }> = [];
+    const correctionToolResults: string[] = [];
+    const { model, requests } = createModel((request) => {
+      if (request.stage === "extract") {
+        return { content: JSON.stringify({ cards: [candidate("韩立", "身份", "新身份")] }) };
+      }
+      if (request.stage === "index") return responseWithSummaries(request);
+      if (request.stage === "match") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+          indexCards: Array<{ cardId: string }>;
+        };
+        return {
+          content: JSON.stringify({
+            result: "matched",
+            matchedCardIds: [payload.indexCards[0]!.cardId],
+            reason: "same"
+          })
+        };
+      }
+
+      expect(request.stage).toBe("merge");
+      const sourceMessage = [...request.context.messages].reverse().find((message) => message.role === "user");
+      const payload = JSON.parse(sourceMessage?.content ?? "{}") as {
+        matchedCards: Array<{ cardId: string }>;
+        currentBatch: { batchId: string; fields: Array<{ fieldId: string }> };
+      };
+      const correctionMessage = request.context.messages.at(-1);
+      const isCorrection = correctionMessage?.role === "tool";
+      if (isCorrection) correctionToolResults.push(correctionMessage.content);
+      return {
+        content: isCorrection ? "已按工具错误中的完整参数规则修正。" : "本批字段无需更新。",
+        toolCalls: [{
+          id: `${payload.currentBatch.batchId}-${isCorrection ? "corrected" : "invalid"}`,
+          name: isCorrection ? "skip_report_card_changes" : "apply_field_batch_changes",
+          arguments: isCorrection
+            ? { reason: "本批字段无需更新" }
+            : {
+                changes: [{
+                  targetCardId: payload.matchedCards[0]!.cardId,
+                  fieldId: payload.currentBatch.fields[0]!.fieldId,
+                  content: null
+                }],
+                cardChangeSummaries: [{ targetCardId: payload.matchedCards[0]!.cardId, summary: "字段更新。" }]
+              }
+        }]
+      };
+    });
+    const input = baseInput({ projectRoot, model, defaults });
+    input.onMergeToolParameterError = async (event) => {
+      parameterErrors.push(event);
+    };
+
+    const result = await runStagedCardPipeline(input);
+
+    expect(result.coverageOutcome).toBe("no_update");
+    expect(parameterErrors.length).toBeGreaterThan(0);
+    expect(parameterErrors.every((event) => event.willRetry)).toBe(true);
+    expect(parameterErrors.every((event) => event.errorMessage === "changes.content must be a non-empty string")).toBe(true);
+    expect(correctionToolResults).toHaveLength(parameterErrors.length);
+    const feedback = correctionToolResults[0]!;
+    for (const parameterName of [
+      "outputFileName",
+      "candidateId",
+      "mergeMode",
+      "batchId",
+      "expectedReportHash",
+      "matchedCardIds",
+      "allowedFieldIds",
+      "changes",
+      "operation",
+      "targetCardId",
+      "expectedCardHash",
+      "fieldId",
+      "fieldName",
+      "expectedFieldHash",
+      "content",
+      "skip_report_card_changes",
+      "cardChangeSummaries"
+    ]) {
+      expect(feedback).toContain(parameterName);
+    }
+    expect(feedback).toContain("changes.content must be a non-empty string");
+    expect(await readFile(path.join(projectRoot, "reports", "[报告]角色卡.md"), "utf8")).toBe(initialReport);
+    expect(requests.filter((request) => request.stage === "merge").length).toBe(parameterErrors.length * 2);
+  });
+
+  it("keeps coverage as written when all persisted field batches resume only to finish the index", async () => {
+    const projectRoot = await createProjectRoot();
+    await writeReport(
+      projectRoot,
+      `# 角色卡\n\n### 韩立\n\n- 身份：${"旧身份".repeat(1_000)}\n- 关系：${"旧关系".repeat(1_000)}\n`
+    );
+    const defaults = stagedDefaults({ modelInteractionMaxChars: 12_000 });
+    const fieldBatchResponse = (request: StagedCardPipelineModelRequest): StagedCardPipelineModelResponse => {
+      const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+        matchedCards: Array<{ cardId: string }>;
+        currentBatch: { batchId: string; fields: Array<{ fieldId: string; fieldName: string; source: string }> };
+      };
+      const field = payload.currentBatch.fields[0]!;
+      const targetCardId = payload.matchedCards[0]!.cardId;
+      return {
+        content: "",
+        toolCalls: [{
+          id: payload.currentBatch.batchId,
+          name: "apply_field_batch_changes",
+          arguments: {
+            changes: [field.source === "existing"
+              ? {
+                  targetCardId,
+                  fieldId: field.fieldId,
+                  content: `- ${field.fieldName}：已更新`
+                }
+              : {
+                  targetCardId,
+                  fieldId: field.fieldId,
+                  content: `- ${field.fieldName}：新增事实`
+                }],
+            cardChangeSummaries: [{ targetCardId, summary: `${field.fieldName} 已更新。` }]
+          }
+        }]
+      };
+    };
+    const first = createModel((request) => {
+      if (request.stage === "extract") {
+        return { content: JSON.stringify({ cards: [candidate("韩立", "新字段", "新增事实")] }) };
+      }
+      if (request.stage === "match") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+          indexCards: Array<{ cardId: string }>;
+        };
+        return { content: JSON.stringify({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" }) };
+      }
+      if (request.stage === "index") {
+        const body = request.context.messages.map((message) => message.content).join("\n");
+        if (body.includes("cardChangeSummaries")) {
+          throw new Error("simulated final-index interruption");
+        }
+        return responseWithSummaries(request);
+      }
+      return fieldBatchResponse(request);
+    });
+
+    await expect(runStagedCardPipeline(baseInput({ projectRoot, model: first.model, defaults }))).rejects.toThrow(
+      "simulated final-index interruption"
+    );
+    expect(first.requests.filter((request) => request.stage === "merge").length).toBeGreaterThan(0);
+
+    const recovered = createModel((request) => {
+      if (request.stage === "extract" || request.stage === "match" || request.stage === "merge") {
+        throw new Error(`${request.stage} must not repeat after all field batches are persisted`);
+      }
+      const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as { cardId: string };
+      return { content: JSON.stringify({ summaries: [{ cardId: payload.cardId, summary: "恢复后的最终摘要。" }] }) };
+    });
+
+    const result = await runStagedCardPipeline(baseInput({ projectRoot, model: recovered.model, defaults }));
+
+    expect(result.coverageOutcome).toBe("written");
+    expect(result.state.candidates[0]?.status).toBe("merged");
+    expect(recovered.requests.filter((request) => request.stage === "merge")).toHaveLength(0);
+  });
+
+  it("counts estimated output and tool-schema chars before invoking a field merge", async () => {
+    const projectRoot = await createProjectRoot();
+    await writeReport(projectRoot, "# 角色卡\n\n### 韩立\n\n- 身份：旧身份\n");
+    const defaults = stagedDefaults({ modelInteractionMaxChars: 10_000 });
+    const { model, requests } = createModel((request) => {
+      if (request.stage === "extract") {
+        return { content: JSON.stringify({ cards: [candidate("韩立", "身份", "新身份")] }) };
+      }
+      if (request.stage === "index") return responseWithSummaries(request);
+      if (request.stage === "match") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+          indexCards: Array<{ cardId: string }>;
+        };
+        return { content: JSON.stringify({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" }) };
+      }
+      throw new Error(`merge must be rejected by preflight, got ${request.stage}`);
+    });
+    const input = baseInput({ projectRoot, model, defaults, contextWindowTokens: 1_000, estimatedCharsPerToken: 4 });
+    input.toolSchemaChars = 2_200;
+
+    await expect(runStagedCardPipeline(input)).rejects.toMatchObject({
+      code: "MODEL_INTERACTION_CONTEXT_BUDGET_EXCEEDED"
+    } satisfies Partial<StagedCardPipelineError>);
+    expect(requests.some((request) => request.stage === "merge")).toBe(false);
+  });
+
+  it("re-resolves the active model context budget before the merge request", async () => {
+    const projectRoot = await createProjectRoot();
+    await writeReport(projectRoot, "# 角色卡\n\n### 韩立\n\n- 身份：旧身份\n");
+    const { model, requests } = createModel((request) => {
+      if (request.stage === "extract") {
+        return { content: JSON.stringify({ cards: [candidate("韩立", "身份", "新身份")] }) };
+      }
+      if (request.stage === "index") return responseWithSummaries(request);
+      if (request.stage === "match") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+          indexCards: Array<{ cardId: string }>;
+        };
+        return { content: JSON.stringify({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" }) };
+      }
+      throw new Error(`merge must be rejected by the fallback budget, got ${request.stage}`);
+    });
+    const input = baseInput({ projectRoot, model });
+    let resolutionCount = 0;
+    input.resolveContextBudget = () => {
+      resolutionCount += 1;
+      return resolutionCount === 1
+        ? { contextWindowTokens: 1_000_000, estimatedCharsPerToken: 4, toolSchemaChars: 0 }
+        : { contextWindowTokens: 1, estimatedCharsPerToken: 1, toolSchemaChars: 0 };
+    };
+
+    await expect(runStagedCardPipeline(input)).rejects.toMatchObject({
+      code: "MODEL_INTERACTION_CONTEXT_BUDGET_EXCEEDED"
+    } satisfies Partial<StagedCardPipelineError>);
+    expect(resolutionCount).toBeGreaterThanOrEqual(2);
+    expect(requests.some((request) => request.stage === "merge")).toBe(false);
+  });
+
+  it("stops after a merge-model response if cancellation arrives before the response is consumed", async () => {
+    const projectRoot = await createProjectRoot();
+    const initialReport = "# 角色卡\n\n### 韩立\n\n- 身份：旧身份\n";
+    await writeReport(projectRoot, initialReport);
+    let aborted = false;
+    let mergeToolExecutions = 0;
+    const { model } = createModel((request) => {
+      if (request.stage === "extract") {
+        return { content: JSON.stringify({ cards: [candidate("韩立", "身份", "新身份")] }) };
+      }
+      if (request.stage === "index") return responseWithSummaries(request);
+      if (request.stage === "match") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+          indexCards: Array<{ cardId: string }>;
+        };
+        return { content: JSON.stringify({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" }) };
+      }
+      const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+        matchedCards: Array<{ cardId: string }>;
+      };
+      aborted = true;
+      return {
+        content: "",
+        toolCalls: [{
+          id: "merge-after-abort",
+          name: "apply_whole_card_changes",
+          arguments: {
+            changes: [{
+              targetCardId: payload.matchedCards[0]!.cardId,
+              content: candidate("韩立", "身份", "新身份").cardMarkdown,
+              summary: "新摘要。"
+            }]
+          }
+        }]
+      };
+    });
+    const input = baseInput({ projectRoot, model });
+    input.shouldAbort = () => aborted;
+    input.executeMergeTool = async () => {
+      mergeToolExecutions += 1;
+      throw new Error("cancelled response must not execute the tool");
+    };
+
+    await expect(runStagedCardPipeline(input)).rejects.toMatchObject({
+      code: "STAGED_PIPELINE_ABORTED"
+    } satisfies Partial<StagedCardPipelineError>);
+    expect(mergeToolExecutions).toBe(0);
+    expect(await readFile(path.join(projectRoot, "reports", "[报告]角色卡.md"), "utf8")).toBe(initialReport);
+  });
+
+  it("rechecks cancellation after waiting for the report lock and before executing the merge tool", async () => {
+    const projectRoot = await createProjectRoot();
+    const initialReport = "# 角色卡\n\n### 韩立\n\n- 身份：旧身份\n";
+    await writeReport(projectRoot, initialReport);
+    let aborted = false;
+    let mergeToolExecutions = 0;
+    const { model } = createModel((request) => {
+      if (request.stage === "extract") {
+        return { content: JSON.stringify({ cards: [candidate("韩立", "身份", "新身份")] }) };
+      }
+      if (request.stage === "index") return responseWithSummaries(request);
+      if (request.stage === "match") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+          indexCards: Array<{ cardId: string }>;
+        };
+        return { content: JSON.stringify({ result: "matched", matchedCardIds: [payload.indexCards[0]!.cardId], reason: "same" }) };
+      }
+      const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+        matchedCards: Array<{ cardId: string }>;
+      };
+      return {
+        content: "",
+        toolCalls: [{
+          id: "merge-after-lock-wait",
+          name: "apply_whole_card_changes",
+          arguments: {
+            changes: [{
+              targetCardId: payload.matchedCards[0]!.cardId,
+              content: candidate("韩立", "身份", "新身份").cardMarkdown,
+              summary: "新摘要。"
+            }]
+          }
+        }]
+      };
+    });
+    const input = baseInput({ projectRoot, model });
+    input.shouldAbort = () => aborted;
+    input.withReportLock = async (action) => {
+      aborted = true;
+      return action();
+    };
+    input.executeMergeTool = async () => {
+      mergeToolExecutions += 1;
+      throw new Error("cancelled lock acquisition must not execute the tool");
+    };
+
+    await expect(runStagedCardPipeline(input)).rejects.toMatchObject({
+      code: "STAGED_PIPELINE_ABORTED"
+    } satisfies Partial<StagedCardPipelineError>);
+    expect(mergeToolExecutions).toBe(0);
+    expect(await readFile(path.join(projectRoot, "reports", "[报告]角色卡.md"), "utf8")).toBe(initialReport);
+  });
+});

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { JsonObject } from "../toolDefinition";
 import { projectToolSchema } from "./toolSchemaProjection";
 
 describe("projectToolSchema", () => {
@@ -44,6 +45,40 @@ describe("projectToolSchema", () => {
       },
       additionalProperties: false,
     });
+  });
+
+  it("preserves mode-specific required tool parameters for OpenAI-compatible and Gemini projections", () => {
+    const conditionalSchema: JsonObject = {
+      type: "object",
+      properties: {
+        mergeMode: { type: "string", enum: ["whole_card", "field_batch"] },
+        batchId: { type: "string" },
+        allowedFieldIds: { type: "array", items: { type: "string" } }
+      },
+      oneOf: [
+        {
+          properties: { mergeMode: { const: "whole_card" } },
+          required: ["mergeMode"]
+        },
+        {
+          properties: {
+            mergeMode: { const: "field_batch" },
+            batchId: { type: "string" },
+            allowedFieldIds: { type: "array", items: { type: "string" } }
+          },
+          required: ["mergeMode", "batchId", "allowedFieldIds"]
+        }
+      ]
+    };
+
+    for (const target of ["openai", "gemini"] as const) {
+      expect(projectToolSchema(target, conditionalSchema)).toMatchObject({
+        oneOf: [
+          { required: ["mergeMode"] },
+          { required: ["mergeMode", "batchId", "allowedFieldIds"] }
+        ]
+      });
+    }
   });
 
   it("flattens top-level anyOf object variants for OpenAI-compatible tool parameters", () => {

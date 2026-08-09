@@ -5,6 +5,7 @@ import type { ChatCompletionMessage, ToolCallArguments, ToolDefinition } from "@
 import { formatBuildInfo, resolveBuildInfo, type BuildInfo } from "./buildInfo";
 import { redactSecrets } from "./credentials";
 import { summarizeTaskLogEntry } from "./taskProgressLog";
+import type { StagedContextManifest } from "./stagedCardPrompts";
 
 export interface TaskTextLogger {
   readonly absolutePath: string;
@@ -54,6 +55,14 @@ export interface ReplaceWindowTextReferencesForTaskLogInput {
   value: unknown;
   windowFileName: string;
   windowText: string;
+}
+
+export interface SerializeStagedModelRequestForTaskLogInput {
+  manifest: StagedContextManifest;
+  messages?: readonly ChatCompletionMessage[];
+  providerBody?: unknown;
+  includeDetailedBody?: boolean;
+  metadata?: Record<string, unknown>;
 }
 
 const systemClock: Pick<Clock, "now"> = {
@@ -189,6 +198,21 @@ export function replaceWindowTextReferencesForTaskLog(input: ReplaceWindowTextRe
     windowFileName: input.windowFileName,
     windowText: input.windowText
   });
+}
+
+export function serializeStagedModelRequestForTaskLog(
+  input: SerializeStagedModelRequestForTaskLogInput
+): Record<string, unknown> {
+  return {
+    ...(input.metadata ?? {}),
+    contextManifest: cloneLogValue(input.manifest),
+    ...(input.includeDetailedBody
+      ? {
+          ...(input.messages === undefined ? {} : { messages: cloneLogValue(input.messages) }),
+          ...(input.providerBody === undefined ? {} : { providerBody: cloneLogValue(input.providerBody) })
+        }
+      : {})
+  };
 }
 
 function serializeMessagesForTaskLog(input: {

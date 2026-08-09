@@ -233,12 +233,14 @@ describe("provider IPC handlers", () => {
       {
         id: "mimo-v2.5-pro",
         displayName: "MiMo V2.5 Pro",
+        contextWindow: 1048576,
         enabled: true,
         isDefault: false
       },
       {
         id: "mimo-v2.5",
         displayName: "MiMo V2.5",
+        contextWindow: 1048576,
         enabled: true,
         isDefault: true
       }
@@ -512,12 +514,14 @@ describe("provider IPC handlers", () => {
       {
         id: "mimo-v2.5-pro",
         displayName: "MiMo V2.5 Pro",
+        contextWindow: 1048576,
         enabled: true,
         isDefault: false
       },
       {
         id: "mimo-v2.5",
         displayName: "MiMo V2.5",
+        contextWindow: 1048576,
         enabled: true,
         isDefault: true
       }
@@ -596,12 +600,14 @@ describe("provider IPC handlers", () => {
       {
         id: "mimo-v2.5-pro",
         displayName: "MiMo V2.5 Pro",
+        contextWindow: 1048576,
         enabled: true,
         isDefault: false
       },
       {
         id: "mimo-v2.5",
         displayName: "MiMo V2.5",
+        contextWindow: 1048576,
         enabled: true,
         isDefault: true
       }

@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { applyReportFieldUpdates, readReportFieldBlocks, replaceReportFieldBlocks } from "./reportFieldBlocks";
+import {
+  applyReportFieldUpdates,
+  parseMarkdownCardBlocks,
+  parseMarkdownFieldBlocks,
+  readReportFieldBlocks,
+  replaceReportFieldBlocks
+} from "./reportFieldBlocks";
 import type { ReportFieldWriteResult } from "./reportFieldBlocks";
 
 if (false) {
@@ -33,6 +39,27 @@ function expectWriteOk(result: ReportFieldWriteResult): asserts result is Extrac
 }
 
 describe("reportFieldBlocks", () => {
+  it("exports the shared fenced-code-aware markdown coordinates for report-card consumers", () => {
+    const content = [
+      "### 韩立",
+      "- 核心性格：谨慎",
+      "~~~markdown",
+      "- 伪字段：不应解析",
+      "~~~",
+      "- 代表行为：观察",
+      "",
+      "### 三叔",
+      "- 核心性格：精明"
+    ].join("\n");
+
+    const cards = parseMarkdownCardBlocks(content);
+    const fields = parseMarkdownFieldBlocks(content, cards[0]!, "markdown-fields");
+
+    expect(cards.map((card) => card.name)).toEqual(["韩立", "三叔"]);
+    expect(fields.map((field) => field.name)).toEqual(["核心性格", "代表行为"]);
+    expect(content.slice(fields[0]!.range.start, fields[0]!.range.end)).toContain("~~~markdown");
+  });
+
   it("reads requested fields under card headings and keeps nested bullets inside the field", () => {
     const result = readReportFieldBlocks({
       outputFileName: "NPC性格与代表事件.md",

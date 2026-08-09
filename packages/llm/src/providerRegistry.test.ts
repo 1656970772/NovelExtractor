@@ -90,6 +90,34 @@ describe("LLM provider registry", () => {
     expect(() => registry.resolveModelRef("deepseek/unknown-model")).toThrow(/not configured/);
   });
 
+  it("preserves a configured context window for custom provider models", () => {
+    const customProvider: ProviderConfig = {
+      id: "custom-provider",
+      presetId: "custom-openai-compatible",
+      displayName: "Custom Provider",
+      kind: "openai-compatible",
+      baseUrl: "https://llm.example.test/v1",
+      apiKeyRef: { id: "key-custom", providerConfigId: "custom-provider" },
+      models: [
+        {
+          id: "custom-small",
+          displayName: "Custom Small",
+          enabled: true,
+          isDefault: true,
+          contextWindow: 32_768
+        }
+      ],
+      enabled: true
+    };
+
+    const resolved = createProviderRegistry({
+      presets: getProviderPresets(),
+      providerConfigs: [customProvider]
+    }).resolveModelRef("custom-provider/custom-small");
+
+    expect(resolved.provider.models[0]?.contextWindow).toBe(32_768);
+  });
+
   it("resolves P1 cc-switch providers with protocol and catalog metadata", () => {
     const registry = createProviderRegistry({ presets: getProviderPresets() });
 

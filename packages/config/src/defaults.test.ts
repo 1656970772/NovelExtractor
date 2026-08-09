@@ -160,6 +160,39 @@ describe("default config", () => {
     });
   });
 
+  it("provides staged-card flow defaults for the isolated card pipeline", () => {
+    const defaults = getDefaultConfig().stagedCardFlowDefaults;
+
+    expect(defaults).toMatchObject({
+      flowVersion: "staged-card-v1",
+      summaryTargetChars: 80,
+      summaryMaxChars: 99,
+      intermediateDirectoryName: "intermediate",
+      cardIndexRelativeDirectory: "metadata/card-index",
+      modelInteractionMaxChars: 500_000,
+      defaultCardBoundaryProfile: {
+        cardHeadingLevel: 3,
+        fieldStrategy: "markdown-fields"
+      },
+      cardBoundaryProfileOverrides: {
+        "[报告]角色修炼历程.md": {
+          cardHeadingLevel: 3,
+          fieldStrategy: "level-four-sections"
+        }
+      },
+      stageToolNames: {
+        extract: [],
+        index: [],
+        match: [],
+        merge: {
+          whole_card: ["apply_whole_card_changes", "skip_report_card_changes"],
+          field_batch: ["apply_field_batch_changes", "skip_report_card_changes"]
+        }
+      }
+    });
+    expect(defaults.maxStructuredCorrectionRounds).toBeGreaterThan(0);
+  });
+
   it("provides tool loop defaults for desktop window runs", () => {
     expect(getDefaultConfig().toolLoopDefaults).toEqual({
       enabledToolNames: [

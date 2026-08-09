@@ -130,7 +130,35 @@ const DEFAULT_CONFIG_SOURCE = defineNovelExtractorConfig({
     fileNamePrefix: "raw-window",
     displayNamePrefix: "原始窗口"
   },
-      toolLoopDefaults: {
+  stagedCardFlowDefaults: {
+    flowVersion: "staged-card-v1",
+    summaryTargetChars: 80,
+    summaryMaxChars: 99,
+    intermediateDirectoryName: "intermediate",
+    cardIndexRelativeDirectory: "metadata/card-index",
+    modelInteractionMaxChars: 500_000,
+    maxStructuredCorrectionRounds: 3,
+    defaultCardBoundaryProfile: {
+      cardHeadingLevel: 3,
+      fieldStrategy: "markdown-fields"
+    },
+    cardBoundaryProfileOverrides: {
+      "[报告]角色修炼历程.md": {
+        cardHeadingLevel: 3,
+        fieldStrategy: "level-four-sections"
+      }
+    },
+    stageToolNames: {
+      extract: [],
+      index: [],
+      match: [],
+      merge: {
+        whole_card: ["apply_whole_card_changes", "skip_report_card_changes"],
+        field_batch: ["apply_field_batch_changes", "skip_report_card_changes"]
+      }
+    }
+  },
+  toolLoopDefaults: {
     enabledToolNames: [
       "read_file",
       "grep",

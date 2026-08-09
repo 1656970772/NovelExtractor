@@ -5,7 +5,10 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { getDefaultConfig } from "@novel-extractor/config";
+import {
+  LEGACY_DIRECT_FLOW_VERSION,
+  getDefaultConfig
+} from "@novel-extractor/config";
 import type { ApiKeyRef, ProviderConfig } from "@novel-extractor/domain";
 import type { JobRuntimeState } from "@novel-extractor/jobs";
 import { reasonixToolOrder } from "@novel-extractor/tools";
@@ -394,6 +397,18 @@ describe("P0 desktop IPC handlers", () => {
   });
 
   function createHandlers(p0Options: Record<string, unknown> = {}) {
+    return {
+      ...createNotImplementedIpcHandlers(),
+      ...createP0IpcHandlers({
+        workspaceRoot: tempRoot,
+        clock: { now: () => fixedNow },
+        initialJobFlowVersion: LEGACY_DIRECT_FLOW_VERSION,
+        ...p0Options
+      } as Parameters<typeof createP0IpcHandlers>[0])
+    };
+  }
+
+  function createHandlersWithProductionFlow(p0Options: Record<string, unknown> = {}) {
     return {
       ...createNotImplementedIpcHandlers(),
       ...createP0IpcHandlers({
@@ -5549,6 +5564,36 @@ describe("P0 desktop IPC handlers", () => {
     });
   });
 
+  it("persists the staged-card flow version when creating a new job", async () => {
+    const contract = createIpcContract();
+    const runtimeStore = createProjectRuntimeStoreFixture();
+    const handlers = createHandlersWithProductionFlow({
+      projectRuntimeStoreFactory: () => runtimeStore
+    });
+    const novelPath = await writeTempNovel(tempRoot, "流程版本小说.txt", 1);
+    const book = await contract.invoke(handlers, "books:uploadTxt", {
+      projectId: "project-a",
+      filePath: novelPath,
+      displayName: "流程版本小说.txt"
+    });
+
+    await contract.invoke(handlers, "jobs:create", {
+      bookId: book.bookId,
+      templateIds: ["pill-analysis"],
+      providerConfigId: "provider-1",
+      modelId: "mock-model",
+      singleRunChapterCount: 1,
+      extractionChapterCount: 1,
+      overlapChapterCount: 0,
+      templateBatchSize: 1,
+      skipAlreadyExtracted: true
+    });
+
+    expect(runtimeStore.readState().jobs).toEqual([
+      expect.objectContaining({ flowVersion: "staged-card-v1" })
+    ]);
+  });
+
   it("updates completed window progress and usage cache hit text while jobs run", async () => {
     const mockServer = await startMockOpenAiServer({
       expectedApiKey: "sk-usage-cache",
@@ -9851,7 +9896,7 @@ describe("P0 desktop IPC handlers", () => {
     }
   });
 
-  it("fails write_file to a template output that was not selected for the current job", async () => {
+  it("redirects a mistaken write_file name to the only selected template output", async () => {
     const mockServer = await startMockOpenAiServer({
       respond: ({ requestIndex }) => {
         if (requestIndex !== 0) {
@@ -9909,19 +9954,22 @@ describe("P0 desktop IPC handlers", () => {
         skipAlreadyExtracted: true
       });
 
-      const failedJob = await startJobAndWaitForTerminal(contract, handlers, job.id);
+      const completedJob = await startJobAndWaitForTerminal(contract, handlers, job.id);
       const reports = await contract.invoke(handlers, "books:listReports", { bookId: book.bookId });
       const projectRoot = path.join(tempRoot, "projects", "project-a");
 
-      expect(mockServer.requests).toHaveLength(1);
-      expect(failedJob).toMatchObject({
+      expect(mockServer.requests).toHaveLength(2);
+      expect(JSON.stringify(mockServer.requests[1]?.body)).toContain("丹药分析.md");
+      expect(JSON.stringify(mockServer.requests[1]?.body)).not.toContain("材料分析.md");
+      expect(completedJob).toMatchObject({
         id: job.id,
-        status: "failed",
-        allowedActions: ["resume", "restart", "delete"]
+        status: "completed",
+        allowedActions: ["delete"]
       });
-      expect(failedJob?.failureReason).toContain("材料分析.md");
-      expect(failedJob?.failureReason).toContain("选中模板");
-      expect(reports).toEqual([]);
+      expect(reports).toEqual([expect.objectContaining({ fileName: "丹药分析.md" })]);
+      await expect(
+        fs.readFile(path.join(projectRoot, "assets", "books", book.bookId, "reports", "丹药分析.md"), "utf8")
+      ).resolves.toContain("未选模板不应写入");
       expect(
         existsSync(path.join(projectRoot, "assets", "books", book.bookId, "reports", "材料分析.md"))
       ).toBe(false);

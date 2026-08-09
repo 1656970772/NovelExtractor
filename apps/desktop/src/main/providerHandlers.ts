@@ -71,7 +71,8 @@ function createModelConfigs(input: SaveProviderDto): ProviderConfig["models"] {
           id,
           displayName,
           enabled: model.enabled,
-          isDefault: id === defaultModelId
+          isDefault: id === defaultModelId,
+          ...(model.contextWindow === undefined ? {} : { contextWindow: model.contextWindow })
         }
       ];
     }) ?? [];
@@ -86,7 +87,8 @@ function createModelConfigs(input: SaveProviderDto): ProviderConfig["models"] {
       id: model.id,
       displayName: model.displayName,
       enabled: input.enabled,
-      isDefault: model.id === defaultModelId
+      isDefault: model.id === defaultModelId,
+      ...(model.contextWindow === undefined ? {} : { contextWindow: model.contextWindow })
     }));
   }
 
@@ -111,7 +113,8 @@ function toProviderView(provider: ProviderConfig): ProviderViewDto {
       id: model.id,
       displayName: model.displayName,
       enabled: model.enabled,
-      isDefault: model.isDefault
+      isDefault: model.isDefault,
+      ...(model.contextWindow === undefined ? {} : { contextWindow: model.contextWindow })
     })),
     apiKeyRef: provider.apiKeyRef,
     enabled: provider.enabled

@@ -2,6 +2,8 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 
 const reasonixOrder = [
+  "apply_field_batch_changes",
+  "apply_whole_card_changes",
   "bash",
   "bash_output",
   "edit_file",
@@ -12,6 +14,7 @@ const reasonixOrder = [
   "multi_edit",
   "read_file",
   "read_report_excerpt",
+  "skip_report_card_changes",
   "upsert_report_section",
   "wait",
   "write_file"
@@ -36,12 +39,14 @@ describe("Reasonix workspace parity", () => {
     const { Workspace } = await import("./workspace");
     const workspace = new Workspace({ dir: path.resolve("C:\\tmp", "project") });
 
-    expect(workspace.tools(["wait", "bash", "read_file", "read_report_excerpt", "upsert_report_section", "todo_write", "grep", "kill_shell"]).map((tool: { name: string }) => tool.name)).toEqual([
+    expect(workspace.tools(["wait", "bash", "read_file", "read_report_excerpt", "apply_whole_card_changes", "skip_report_card_changes", "upsert_report_section", "todo_write", "grep", "kill_shell"]).map((tool: { name: string }) => tool.name)).toEqual([
+      "apply_whole_card_changes",
       "bash",
       "grep",
       "kill_shell",
       "read_file",
       "read_report_excerpt",
+      "skip_report_card_changes",
       "upsert_report_section",
       "wait"
     ]);
@@ -114,6 +119,9 @@ describe("Reasonix workspace parity", () => {
 
     expect(tools.read_file.readOnly()).toBe(true);
     expect(tools.read_report_excerpt.readOnly()).toBe(true);
+    expect(tools.apply_whole_card_changes.readOnly()).toBe(false);
+    expect(tools.apply_field_batch_changes.readOnly()).toBe(false);
+    expect(tools.skip_report_card_changes.readOnly()).toBe(false);
     expect(tools.upsert_report_section.readOnly()).toBe(false);
     expect(tools.write_file.readOnly()).toBe(false);
     expect(tools.grep.readOnly()).toBe(true);

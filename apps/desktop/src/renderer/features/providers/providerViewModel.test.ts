@@ -33,6 +33,7 @@ describe("providerViewModel", () => {
       deepSeekPreset?.models.map((model, index) => ({
         id: model.id,
         displayName: model.displayName,
+        contextWindow: model.contextWindow,
         enabled: true,
         isDefault: index === 0
       }))

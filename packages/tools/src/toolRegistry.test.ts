@@ -56,6 +56,9 @@ describe("P0 tool registry", () => {
       "wait",
       "mark_no_update",
       "read_report_excerpt",
+      "apply_whole_card_changes",
+      "apply_field_batch_changes",
+      "skip_report_card_changes",
       "upsert_report_section"
     ]);
 
@@ -165,6 +168,68 @@ describe("P0 tool registry", () => {
     expect(JSON.stringify(upsertTool?.parameters)).not.toContain("old_string");
     expect(JSON.stringify(upsertTool?.parameters)).not.toContain("sectionId");
     expect(JSON.stringify(upsertTool?.parameters)).not.toContain("writeMode");
+
+    const wholeCardTool = tools.find((tool) => tool.name === "apply_whole_card_changes");
+    expect(wholeCardTool?.parameters).toMatchObject({
+      type: "object",
+      properties: {
+        changes: {
+          type: "array",
+          minItems: 1,
+          items: {
+            type: "object",
+            required: ["targetCardId", "content", "summary"],
+            additionalProperties: false,
+            properties: {
+              targetCardId: { type: "string" },
+              content: { type: "string" },
+              summary: { type: "string" }
+            }
+          }
+        }
+      },
+      required: ["changes"],
+      additionalProperties: false
+    });
+    expect(JSON.stringify(wholeCardTool?.parameters)).not.toMatch(/Hash|candidateId|mergeMode|outputFileName/u);
+
+    const fieldBatchTool = tools.find((tool) => tool.name === "apply_field_batch_changes");
+    expect(fieldBatchTool?.parameters).toMatchObject({
+      type: "object",
+      properties: {
+        changes: {
+          type: "array",
+          minItems: 1,
+          items: {
+            type: "object",
+            required: ["targetCardId", "fieldId", "content"],
+            additionalProperties: false
+          }
+        },
+        cardChangeSummaries: {
+          type: "array",
+          minItems: 1,
+          items: {
+            type: "object",
+            required: ["targetCardId", "summary"],
+            additionalProperties: false
+          }
+        }
+      },
+      required: ["changes", "cardChangeSummaries"],
+      additionalProperties: false
+    });
+    expect(JSON.stringify(fieldBatchTool?.parameters)).not.toMatch(/Hash|operation|fieldName|allowedFieldIds/u);
+
+    const skipTool = tools.find((tool) => tool.name === "skip_report_card_changes");
+    expect(skipTool?.parameters).toEqual({
+      type: "object",
+      properties: {
+        reason: { type: "string", description: expect.any(String) }
+      },
+      required: ["reason"],
+      additionalProperties: false
+    });
   });
 
   it("describes read_report_excerpt as card field block reading", () => {

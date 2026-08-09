@@ -1,6 +1,8 @@
 export type ToolEffect = "read" | "write" | "state";
 
 const TOOL_EFFECTS = {
+  apply_field_batch_changes: "write",
+  apply_whole_card_changes: "write",
   read_file: "read",
   read_report_excerpt: "read",
   grep: "read",
@@ -12,10 +14,26 @@ const TOOL_EFFECTS = {
   edit_file: "write",
   multi_edit: "write",
   upsert_report_section: "write",
+  skip_report_card_changes: "state",
   bash: "write",
   kill_shell: "write",
   mark_no_update: "state"
 } as const;
+
+export const REPORT_CARD_MERGE_TOOL_NAMES = {
+  whole_card: ["apply_whole_card_changes", "skip_report_card_changes"],
+  field_batch: ["apply_field_batch_changes", "skip_report_card_changes"]
+} as const;
+
+export type ReportCardMergeToolName = (typeof REPORT_CARD_MERGE_TOOL_NAMES)[keyof typeof REPORT_CARD_MERGE_TOOL_NAMES][number];
+
+export function reportCardMergeToolNames(mode: "whole_card" | "field_batch"): readonly ReportCardMergeToolName[] {
+  return REPORT_CARD_MERGE_TOOL_NAMES[mode];
+}
+
+export function isReportCardMergeToolName(name: string): name is ReportCardMergeToolName {
+  return name === "apply_whole_card_changes" || name === "apply_field_batch_changes" || name === "skip_report_card_changes";
+}
 
 export type BuiltinToolName = keyof typeof TOOL_EFFECTS;
 

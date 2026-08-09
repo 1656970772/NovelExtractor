@@ -129,7 +129,7 @@ function createConfiguredModelDefinition(
     isDefault: modelConfig.isDefault,
     supportsTools: presetModel?.supportsTools ?? false,
     supportsReasoning: presetModel?.supportsReasoning ?? false,
-    contextWindow: presetModel?.contextWindow,
+    contextWindow: modelConfig.contextWindow ?? presetModel?.contextWindow,
     supportsParallelToolCalls: presetModel?.supportsParallelToolCalls,
     inputModalities: presetModel?.inputModalities ? [...presetModel.inputModalities] : undefined,
     baseInstructions: presetModel?.baseInstructions,

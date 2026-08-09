@@ -1,7 +1,14 @@
 import fs from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { classifyToolEffects, isWriteTool, type BuiltinToolName } from "./toolPolicy";
+import {
+  classifyToolEffects,
+  isReportCardMergeToolName,
+  isWriteTool,
+  reportCardMergeToolNames,
+  type BuiltinToolName,
+  type ReportCardMergeToolName
+} from "./toolPolicy";
 import { BashJobManager } from "./reasonix/bashJobs";
 import { PathResolver, resolveReadablePath } from "./reasonix/pathResolver";
 import type { ReasonixShellConfig } from "./reasonix/workspace";
@@ -19,6 +26,15 @@ import {
   createKillShellTool,
   createWaitTool
 } from "./reasonix/tools/bashTool";
+import {
+  applyReportCardChanges,
+  countUnicodeCodePoints,
+  parseReportCards,
+  type FieldBatchChange,
+  type ReportCardBoundaryProfile,
+  type ReportCardFieldManifestItem,
+  type WholeCardChange,
+} from "./reportCards";
 import {
   applyReportFieldUpdates,
   readReportFieldBlocks,
@@ -44,6 +60,46 @@ export interface ToolExecutionContext {
   bashTimeoutSeconds?: number;
   shell?: ReasonixShellConfig;
   allowedReportFileNames?: readonly string[];
+  reportCardChangeScope?: ReportCardChangeExecutionScope;
+  /**
+   * Write-ahead hook for the staged-card pipeline.  The report-card tool calls
+   * this only after it has derived and validated the deterministic result, but
+   * before it atomically replaces the formal report.  A host can durably save
+   * the result and later prove a write completed from `newReportHash` even if
+   * the process stops between the report replacement and the tool return.
+   */
+  onReportCardChangePrepared?: (result: ReportCardChangePreparedResult) => Promise<void> | void;
+}
+
+export interface ReportCardChangeExecutionScope {
+  outputFileName: string;
+  candidateId: string;
+  mergeMode: "whole_card" | "field_batch";
+  expectedReportHash: string;
+  matchedCardIds: readonly string[];
+  batchId?: string;
+  allowedFieldIds?: readonly string[];
+  fieldManifest?: readonly ReportCardFieldManifestItem[];
+  boundaryProfile?: ReportCardBoundaryProfile;
+  reportRelativePath?: string;
+  summaryMaxChars: number;
+}
+
+/**
+ * Internal write-ahead record supplied to a host persistence boundary.  This
+ * does not alter the model-facing merge-tool arguments or result protocol.
+ */
+export interface ReportCardChangePreparedResult {
+  outputFileName: string;
+  candidateId: string;
+  mergeMode: "whole_card" | "field_batch";
+  batchId?: string;
+  expectedReportHash: string;
+  changed: boolean;
+  newReportHash: string;
+  changedCardIds: string[];
+  changedFieldIds: string[];
+  summaries: Array<{ targetCardId: string; summary: string }>;
 }
 
 export class ToolExecutionError extends Error {
@@ -69,6 +125,7 @@ export class ToolExecutionError extends Error {
 
 const MARK_NO_UPDATE_TOOL_NAME = "mark_no_update";
 const DEFAULT_MAX_READ_BYTES = 1024 * 1024;
+const reportCardWriteLocks = new Map<string, Promise<void>>();
 
 export async function executeBuiltinFileTool(name: string, rawArguments: unknown, context: ToolExecutionContext): Promise<string> {
   try {
@@ -90,6 +147,10 @@ export async function executeBuiltinFileTool(name: string, rawArguments: unknown
       return executeUpsertReportSection(rawArguments, context);
     }
 
+    if (isReportCardMergeToolName(name)) {
+      return executeReportCardMergeTool(name, rawArguments, context);
+    }
+
     const workspace = createReasonixWorkspace(context);
     const tool = createReasonixTool(name as BuiltinToolName, workspace);
     const executionArguments = normalizeReasonixArguments(name, rawArguments, context);
@@ -103,6 +164,370 @@ export async function executeBuiltinFileTool(name: string, rawArguments: unknown
     });
   } catch (error) {
     throw toToolError(error, "IO_ERROR");
+  }
+}
+
+async function executeReportCardMergeTool(
+  name: ReportCardMergeToolName,
+  rawArguments: unknown,
+  context: ToolExecutionContext
+): Promise<string> {
+  const scope = context.reportCardChangeScope;
+  if (scope === undefined) {
+    throw new ToolExecutionError(`${name} requires a saved execution scope`, "INVALID_ARGUMENTS");
+  }
+  if (!reportCardMergeToolNames(scope.mergeMode).some((allowedName) => allowedName === name)) {
+    throw new ToolExecutionError(`${name} is not allowed for ${scope.mergeMode}`, "INVALID_ARGUMENTS");
+  }
+
+  const outputFileName = validateFlatReportFileName(scope.outputFileName);
+  if (context.allowedReportFileNames !== undefined && !context.allowedReportFileNames.includes(outputFileName)) {
+    throw new ToolExecutionError("Path is outside allowed root", "UNSAFE_PATH");
+  }
+  assertReportsRootInsideProject(context);
+  const reportPath = path.join(context.reportsRoot, outputFileName);
+  assertReportPathInsideReportsRoot(context.reportsRoot, reportPath);
+  await assertExistingReportFileIsSafe(reportPath);
+
+  const reportRelativePath = normalizeReportRelativePath(
+    scope.reportRelativePath ?? path.posix.join("reports", outputFileName)
+  );
+
+  return withReportCardWriteLock(reportPath, async () => {
+    const currentContent = await readReportFileIfExists(reportPath);
+    const common = {
+      content: currentContent,
+      reportRelativePath,
+      ...(scope.boundaryProfile === undefined ? {} : { boundaryProfile: scope.boundaryProfile }),
+      expectedReportHash: scope.expectedReportHash,
+      matchedCardIds: scope.matchedCardIds
+    };
+    const decision = normalizeReportCardMergeDecision(name, rawArguments, scope, currentContent, reportRelativePath);
+    const result = scope.mergeMode === "whole_card"
+      ? applyReportCardChanges({
+          ...common,
+          mergeMode: "whole_card",
+          changes: decision.wholeCardChanges
+        })
+      : applyReportCardChanges({
+          ...common,
+          mergeMode: "field_batch",
+          batchId: scope.batchId,
+          allowedFieldIds: scope.allowedFieldIds ?? [],
+          fieldManifest: scope.fieldManifest ?? [],
+          changes: decision.fieldBatchChanges
+        });
+
+    if (!result.ok) {
+      throw new ToolExecutionError(result.message, mapReportCardChangeErrorCode(result.code));
+    }
+
+    const summaries = scope.mergeMode === "whole_card"
+        ? decision.wholeCardChanges
+            .filter(
+              (change): change is Extract<WholeCardChange, { operation: "replace_card" }> =>
+                change.operation === "replace_card" && result.changedCardIds.includes(change.targetCardId)
+            )
+            .map((change) => ({ targetCardId: change.targetCardId, summary: change.summary ?? "" }))
+        : validateFieldBatchChangeSummaries({
+            summaries: decision.cardChangeSummaries,
+            changedCardIds: result.changedCardIds,
+            summaryMaxChars: scope.summaryMaxChars
+          });
+
+    const preparedResult: ReportCardChangePreparedResult = {
+      outputFileName,
+      candidateId: scope.candidateId,
+      mergeMode: scope.mergeMode,
+      ...(scope.batchId === undefined ? {} : { batchId: scope.batchId }),
+      expectedReportHash: scope.expectedReportHash,
+      changed: result.changed,
+      newReportHash: result.newReportHash,
+      changedCardIds: [...result.changedCardIds],
+      changedFieldIds: [...result.changedFieldIds],
+      summaries: summaries.map((summary) => ({ ...summary }))
+    };
+
+    // This is a write-ahead record rather than a post-write notification:
+    // persistence must complete before the formal report can be replaced.
+    // On restart the host compares `newReportHash` with the current report to
+    // distinguish a completed replacement from an interrupted pre-write.
+    await context.onReportCardChangePrepared?.({
+      ...preparedResult,
+      changedCardIds: [...preparedResult.changedCardIds],
+      changedFieldIds: [...preparedResult.changedFieldIds],
+      summaries: preparedResult.summaries.map((summary) => ({ ...summary }))
+    });
+
+    if (result.changed) {
+      await atomicWriteReportCardContent(reportPath, result.content);
+    }
+
+    return JSON.stringify({
+      ...preparedResult,
+      operations: result.operations,
+      ...(decision.noChangeReason === undefined ? {} : { reason: decision.noChangeReason }),
+      cardChangeSummaries: scope.mergeMode === "field_batch" ? summaries : undefined
+    });
+  });
+}
+
+interface NormalizedReportCardMergeDecision {
+  wholeCardChanges: WholeCardChange[];
+  fieldBatchChanges: FieldBatchChange[];
+  cardChangeSummaries: Array<{ targetCardId: string; summary: string }>;
+  noChangeReason?: string;
+}
+
+function normalizeReportCardMergeDecision(
+  name: ReportCardMergeToolName,
+  rawArguments: unknown,
+  scope: ReportCardChangeExecutionScope,
+  currentContent: string,
+  reportRelativePath: string
+): NormalizedReportCardMergeDecision {
+  if (name === "skip_report_card_changes") {
+    const args = parseToolObject(name, rawArguments, ["reason"]);
+    return {
+      wholeCardChanges: [],
+      fieldBatchChanges: [],
+      cardChangeSummaries: [],
+      noChangeReason: requiredNonEmptyString(args.reason, "reason")
+    };
+  }
+
+  if (name === "apply_whole_card_changes") {
+    const args = parseToolObject(name, rawArguments, ["changes"]);
+    const changes = requiredObjectArray(args.changes, "changes");
+    const cardsById = new Map(
+      parseReportCards({
+        content: currentContent,
+        reportRelativePath,
+        ...(scope.boundaryProfile === undefined ? {} : { boundaryProfile: scope.boundaryProfile })
+      }).cards.map((card) => [card.cardId, card])
+    );
+    const wholeCardChanges = changes.map((change) => {
+      assertOnlyKeys(name, change, ["targetCardId", "content", "summary"]);
+      const targetCardId = requiredNonEmptyString(change.targetCardId, "changes.targetCardId");
+      if (!scope.matchedCardIds.includes(targetCardId)) {
+        throw new ToolExecutionError("changes.targetCardId is outside the saved matched cards", "INVALID_ARGUMENTS");
+      }
+      const target = cardsById.get(targetCardId);
+      if (target === undefined) {
+        throw new ToolExecutionError(`matched card not found: ${targetCardId}`, "CARD_NOT_FOUND");
+      }
+      const content = requiredNonEmptyString(change.content, "changes.content", false);
+      const summary = requiredNonEmptyString(change.summary, "changes.summary");
+      validateSummaryLength(summary, scope.summaryMaxChars);
+      assertNoInternalReportMetadata(content);
+      return {
+        operation: "replace_card" as const,
+        targetCardId,
+        expectedCardHash: target.cardHash,
+        content,
+        summary
+      };
+    });
+    return { wholeCardChanges, fieldBatchChanges: [], cardChangeSummaries: [] };
+  }
+
+  if (scope.batchId === undefined || scope.allowedFieldIds === undefined || scope.fieldManifest === undefined) {
+    throw new ToolExecutionError("field_batch requires a complete saved execution scope", "INVALID_ARGUMENTS");
+  }
+  const args = parseToolObject(name, rawArguments, ["changes", "cardChangeSummaries"]);
+  const changes = requiredObjectArray(args.changes, "changes");
+  const fieldsById = new Map(scope.fieldManifest.map((field) => [field.fieldId, field]));
+  const allowedFieldIds = new Set(scope.allowedFieldIds);
+  const fieldBatchChanges = changes.map((change) => {
+    assertOnlyKeys(name, change, ["targetCardId", "fieldId", "content"]);
+    const targetCardId = requiredNonEmptyString(change.targetCardId, "changes.targetCardId");
+    const fieldId = requiredNonEmptyString(change.fieldId, "changes.fieldId");
+    if (!allowedFieldIds.has(fieldId)) {
+      throw new ToolExecutionError("changes.fieldId is outside the saved current field batch", "INVALID_ARGUMENTS");
+    }
+    const field = fieldsById.get(fieldId);
+    if (field === undefined) {
+      throw new ToolExecutionError(`saved field not found: ${fieldId}`, "FIELD_NOT_FOUND");
+    }
+    if (!field.targetCardIds.includes(targetCardId)) {
+      throw new ToolExecutionError("changes.targetCardId is not allowed for changes.fieldId", "INVALID_ARGUMENTS");
+    }
+    const content = requiredNonEmptyString(change.content, "changes.content", false);
+    assertNoInternalReportMetadata(content);
+    return field.source === "existing"
+      ? {
+          operation: "replace_field" as const,
+          targetCardId,
+          fieldId,
+          fieldName: field.fieldName,
+          expectedFieldHash: field.fieldHash,
+          content
+        }
+      : {
+          operation: "add_field" as const,
+          targetCardId,
+          fieldId,
+          fieldName: field.fieldName,
+          content
+        };
+  });
+  const cardChangeSummaries = requiredObjectArray(args.cardChangeSummaries, "cardChangeSummaries").map((item) => {
+    assertOnlyKeys(name, item, ["targetCardId", "summary"]);
+    return {
+      targetCardId: requiredNonEmptyString(item.targetCardId, "cardChangeSummaries.targetCardId"),
+      summary: requiredNonEmptyString(item.summary, "cardChangeSummaries.summary")
+    };
+  });
+  const summaryIds = cardChangeSummaries.map((item) => item.targetCardId);
+  if (new Set(summaryIds).size !== summaryIds.length) {
+    throw new ToolExecutionError("cardChangeSummaries contains duplicate targetCardId", "INVALID_ARGUMENTS");
+  }
+  return { wholeCardChanges: [], fieldBatchChanges, cardChangeSummaries };
+}
+
+function parseToolObject(
+  name: ReportCardMergeToolName,
+  rawArguments: unknown,
+  allowedKeys: readonly string[]
+): Record<string, unknown> {
+  const args = parseObjectArgument(rawArguments);
+  if (args === undefined) {
+    throw new ToolExecutionError("Tool arguments must be an object", "INVALID_ARGUMENTS");
+  }
+  assertOnlyKeys(name, args, allowedKeys);
+  return args;
+}
+
+function assertOnlyKeys(name: string, value: Record<string, unknown>, allowedKeys: readonly string[]): void {
+  const allowed = new Set(allowedKeys);
+  const extraKeys = Object.keys(value).filter((key) => !allowed.has(key));
+  if (extraKeys.length > 0) {
+    throw new ToolExecutionError(
+      `${name} received unsupported argument(s): ${extraKeys.join(", ")}`,
+      "INVALID_ARGUMENTS"
+    );
+  }
+}
+
+function requiredObjectArray(value: unknown, name: string): Array<Record<string, unknown>> {
+  const parsed = parseJsonArrayString(value) ?? value;
+  if (!Array.isArray(parsed) || parsed.length === 0 || parsed.some((item) => !isPlainRecord(item))) {
+    throw new ToolExecutionError(`${name} must be a non-empty object array`, "INVALID_ARGUMENTS");
+  }
+  return parsed as Array<Record<string, unknown>>;
+}
+
+function validateFieldBatchChangeSummaries(input: {
+  summaries: Array<{ targetCardId: string; summary: string }>;
+  changedCardIds: readonly string[];
+  summaryMaxChars: number;
+}): Array<{ targetCardId: string; summary: string }> {
+  for (const item of input.summaries) {
+    validateSummaryLength(item.summary, input.summaryMaxChars);
+  }
+  const summaryIds = input.summaries.map((item) => item.targetCardId).sort();
+  const changedIds = [...input.changedCardIds].sort();
+  if (!sameStringArray(summaryIds, changedIds)) {
+    throw new ToolExecutionError(
+      "cardChangeSummaries must cover exactly the cards actually changed by the current batch",
+      "INVALID_ARGUMENTS"
+    );
+  }
+  return input.summaries;
+}
+
+function requiredNonEmptyString(value: unknown, name: string, trim = true): string {
+  if (typeof value !== "string" || value.trim() === "") {
+    throw new ToolExecutionError(`${name} must be a non-empty string`, "INVALID_ARGUMENTS");
+  }
+  return trim ? value.trim() : value;
+}
+
+function sameStringArray(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+function validateSummaryLength(summary: string, maxChars: number): void {
+  if (!Number.isSafeInteger(maxChars) || maxChars <= 0 || countUnicodeCodePoints(summary) > maxChars) {
+    throw new ToolExecutionError(`summary must not exceed ${maxChars} Unicode characters`, "INVALID_ARGUMENTS");
+  }
+}
+
+function assertNoInternalReportMetadata(content: string): void {
+  const forbidden = [
+    /\bruns[\\/]+job-[^\s`]*/iu,
+    /\bassets[\\/]+books[\\/]/iu,
+    /[A-Za-z]:[\\/]/u,
+    /\bcandidate-\d{4,}\b/iu,
+    /\bbatch-\d{4,}\b/iu,
+    /\b(?:flowVersion|matchedCardIds|expectedReportHash)\b/u
+  ];
+  if (forbidden.some((pattern) => pattern.test(content))) {
+    throw new ToolExecutionError("report content must not contain internal runtime metadata", "INVALID_ARGUMENTS");
+  }
+}
+
+function normalizeReportRelativePath(value: string): string {
+  const normalized = value.replace(/\\/gu, "/").replace(/^(?:\.\/)+/u, "");
+  if (
+    normalized === "" ||
+    normalized.startsWith("../") ||
+    normalized.includes("/../") ||
+    path.posix.isAbsolute(normalized) ||
+    path.win32.isAbsolute(normalized)
+  ) {
+    throw new ToolExecutionError("reportRelativePath is unsafe", "UNSAFE_PATH");
+  }
+  return normalized;
+}
+
+function mapReportCardChangeErrorCode(code: string): ToolExecutionError["code"] {
+  switch (code) {
+    case "CARD_NOT_FOUND":
+      return "CARD_NOT_FOUND";
+    case "FIELD_NOT_FOUND":
+      return "FIELD_NOT_FOUND";
+    case "INVALID_FIELD_CONTENT":
+      return "INVALID_FIELD_CONTENT";
+    case "INVALID_CARD_CONTENT":
+    case "INVALID_CARD_TITLE":
+      return "INVALID_CARD_CONTENT";
+    default:
+      return "INVALID_ARGUMENTS";
+  }
+}
+
+async function withReportCardWriteLock<T>(reportPath: string, operation: () => Promise<T>): Promise<T> {
+  const previous = reportCardWriteLocks.get(reportPath) ?? Promise.resolve();
+  let releaseCurrent!: () => void;
+  const current = new Promise<void>((resolve) => {
+    releaseCurrent = resolve;
+  });
+  const queueTail = previous.catch(() => undefined).then(() => current);
+  reportCardWriteLocks.set(reportPath, queueTail);
+  await previous.catch(() => undefined);
+  try {
+    return await operation();
+  } finally {
+    releaseCurrent();
+    if (reportCardWriteLocks.get(reportPath) === queueTail) {
+      reportCardWriteLocks.delete(reportPath);
+    }
+  }
+}
+
+async function atomicWriteReportCardContent(reportPath: string, content: string): Promise<void> {
+  await mkdir(path.dirname(reportPath), { recursive: true });
+  const temporaryPath = path.join(
+    path.dirname(reportPath),
+    `.${path.basename(reportPath)}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`
+  );
+  try {
+    await writeFile(temporaryPath, content, { encoding: "utf8", flag: "wx" });
+    await fs.promises.rename(temporaryPath, reportPath);
+  } catch (error) {
+    await fs.promises.rm(temporaryPath, { force: true }).catch(() => undefined);
+    throw error;
   }
 }
 

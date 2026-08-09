@@ -6,6 +6,7 @@ import {
   getDefaultConfig,
   getTaskStatusConfig,
   type TaskAction,
+  type ExtractionFlowVersion,
   type TemplateGroupFallbackStrategy,
   type NovelExtractorConfig
 } from "@novel-extractor/config";
@@ -111,6 +112,12 @@ export interface P0IpcHandlersOptions {
   estimateRandom?: () => number;
   onJobUpdated?: (job: JobDto) => void;
   enabledToolNames?: readonly string[];
+  /**
+   * Construction-time compatibility seam for resuming/testing older jobs.
+   * IPC callers cannot select it; ordinary new jobs still snapshot the
+   * configured staged flow by default.
+   */
+  initialJobFlowVersion?: ExtractionFlowVersion;
   jobSchedulerDefaults?: Partial<NovelExtractorConfig["jobSchedulerDefaults"]>;
   failureRetryIntervalMs?: number;
   templateBatchFailureRetryIntervalMs?: number;
@@ -577,6 +584,8 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
   const createInitialWindowEstimateMs = () => createRandomInitialWindowEstimateMs(options.estimateRandom);
   const idGenerator = options.idGenerator ?? createSequentialIdGenerator();
   const defaultConfig = getDefaultConfig();
+  const initialJobFlowVersion =
+    options.initialJobFlowVersion ?? defaultConfig.stagedCardFlowDefaults.flowVersion;
   const workspaceRoot =
     options.workspaceRoot ??
     process.env.NOVEL_EXTRACTOR_E2E_DATA_DIR ??
@@ -2129,6 +2138,7 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
       const job: P0JobRecord = {
         id: await createUniqueJobId(project.rootPath),
         bookId: book.id,
+        flowVersion: initialJobFlowVersion,
         status: "created",
         progressText: `进度：0/${totalWindowCount} 模板窗口`,
         progress: {

@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   createTaskTextLogger,
   replaceWindowTextReferencesForTaskLog,
+  serializeStagedModelRequestForTaskLog,
   serializeModelRequestForTaskLog
 } from "./taskTextLogger";
 
@@ -29,6 +30,40 @@ describe("task text logger", () => {
 
   afterEach(async () => {
     await fs.rm(tempRoot, { force: true, recursive: true });
+  });
+
+  it("logs staged requests as a compact context manifest unless detailed logging is enabled", () => {
+    const manifest = {
+      stage: "merge" as const,
+      candidateId: "candidate-0001",
+      mergeMode: "field_batch" as const,
+      batchId: "batch-0002",
+      includedArtifacts: [
+        { name: "candidate", hash: "candidate-hash", charCount: 1200 },
+        { name: "fieldBatch:batch-0002", hash: "field-hash", charCount: 16000 }
+      ],
+      containsRawNovelText: false,
+      enabledTools: ["apply_whole_card_changes", "skip_report_card_changes"],
+      inputChars: 18000,
+      estimatedOutputChars: 16000,
+      interactionChars: 36000,
+      budgetChars: 20000,
+    };
+    const messages: ChatCompletionMessage[] = [{ role: "user", content: "VERY-LARGE-FIELD-BODY" }];
+    const providerBody = { messages: [{ content: "VERY-LARGE-FIELD-BODY" }] };
+
+    const compact = serializeStagedModelRequestForTaskLog({ manifest, messages, providerBody });
+    expect(compact).toEqual({ contextManifest: manifest });
+    expect(JSON.stringify(compact)).not.toContain("VERY-LARGE-FIELD-BODY");
+
+    const detailed = serializeStagedModelRequestForTaskLog({
+      manifest,
+      messages,
+      providerBody,
+      includeDetailedBody: true
+    });
+    expect(JSON.stringify(detailed)).toContain("VERY-LARGE-FIELD-BODY");
+    expect(detailed.contextManifest).toEqual(manifest);
   });
 
   it("writes timestamped plain-text entries with readable tags and redacted secrets", async () => {

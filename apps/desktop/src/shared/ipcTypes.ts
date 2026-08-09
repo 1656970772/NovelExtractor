@@ -83,6 +83,7 @@ export interface ProviderModelDto {
   displayName: string;
   enabled: boolean;
   isDefault: boolean;
+  contextWindow?: number;
 }
 
 export interface FetchProviderModelsDto {

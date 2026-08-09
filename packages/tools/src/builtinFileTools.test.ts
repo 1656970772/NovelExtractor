@@ -4,8 +4,14 @@ import path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   executeBuiltinFileTool,
+  type ReportCardChangePreparedResult,
   ToolExecutionError,
 } from "./builtinFileTools";
+import {
+  buildReportFieldManifest,
+  hashReportContent,
+  parseReportCards
+} from "./reportCards";
 
 const readFileMock = vi.hoisted(() => vi.fn());
 
@@ -60,6 +66,289 @@ function expectToolExecutionErrorCode(error: unknown, code: ToolExecutionError["
 describe("builtin file tools", () => {
   beforeEach(() => {
     readFileMock.mockClear();
+  });
+
+  it("applies whole-card changes only for the saved candidate and complete matched set", async () => {
+    const context = makeContext();
+    const outputFileName = "角色卡.md";
+    const reportPath = path.join(context.reportsRoot, outputFileName);
+    const original = "### 药老\n\n- 身份：旧身份\n\n### 萧炎\n\n- 身份：弟子\n";
+    fs.writeFileSync(reportPath, original, "utf8");
+    const cards = parseReportCards({ content: original, reportRelativePath: `reports/${outputFileName}` }).cards;
+    const target = cards[0]!;
+    const other = cards[1]!;
+    const scopedContext = {
+      ...context,
+      allowedReportFileNames: [outputFileName],
+      reportCardChangeScope: {
+        outputFileName,
+        candidateId: "candidate-0001",
+        mergeMode: "whole_card" as const,
+        expectedReportHash: hashReportContent(original),
+        matchedCardIds: [target.cardId, other.cardId],
+        summaryMaxChars: 80
+      }
+    };
+
+    const result = JSON.parse(
+      await executeBuiltinFileTool(
+        "apply_whole_card_changes",
+        {
+          changes: [
+            {
+              targetCardId: target.cardId,
+              content: "### 药老\n\n- 身份：炼药引路人\n",
+              summary: "萧炎的老师与炼药引路人。"
+            }
+          ]
+        },
+        scopedContext
+      )
+    ) as Record<string, unknown>;
+    expect(result).toMatchObject({ changed: true, changedCardIds: [target.cardId] });
+    expect(fs.readFileSync(reportPath, "utf8")).toContain("炼药引路人");
+
+    const unchangedContent = fs.readFileSync(reportPath, "utf8");
+    await expect(
+      executeBuiltinFileTool(
+        "skip_report_card_changes",
+        {
+          reason: "候选证据未改变任何已匹配卡片。"
+        },
+        {
+          ...scopedContext,
+          reportCardChangeScope: {
+            ...scopedContext.reportCardChangeScope,
+            expectedReportHash: String(result.newReportHash)
+          }
+        }
+      )
+    ).resolves.toContain('\"changed\":false');
+    expect(fs.readFileSync(reportPath, "utf8")).toBe(unchangedContent);
+
+    await expect(
+      executeBuiltinFileTool(
+        "skip_report_card_changes",
+        {},
+        {
+          ...scopedContext,
+          reportCardChangeScope: {
+            ...scopedContext.reportCardChangeScope,
+            expectedReportHash: String(result.newReportHash)
+          }
+        }
+      )
+    ).rejects.toMatchObject({ code: "INVALID_ARGUMENTS" });
+  });
+
+  it("prepares a verifiable merge result before atomically replacing the formal report", async () => {
+    const context = makeContext();
+    const outputFileName = "写前回执角色卡.md";
+    const reportPath = path.join(context.reportsRoot, outputFileName);
+    const original = "### 韩立\n\n- 身份：旧身份\n";
+    fs.writeFileSync(reportPath, original, "utf8");
+    const target = parseReportCards({
+      content: original,
+      reportRelativePath: `reports/${outputFileName}`
+    }).cards[0]!;
+    let prepared: ReportCardChangePreparedResult | undefined;
+
+    const result = JSON.parse(
+      await executeBuiltinFileTool(
+        "apply_whole_card_changes",
+        {
+          changes: [
+            {
+              targetCardId: target.cardId,
+              content: "### 韩立\n\n- 身份：新身份\n",
+              summary: "韩立的身份已更新。"
+            }
+          ]
+        },
+        {
+          ...context,
+          allowedReportFileNames: [outputFileName],
+          reportCardChangeScope: {
+            outputFileName,
+            candidateId: "candidate-prepare-0001",
+            mergeMode: "whole_card",
+            expectedReportHash: hashReportContent(original),
+            matchedCardIds: [target.cardId],
+            summaryMaxChars: 80
+          },
+          onReportCardChangePrepared: async (value) => {
+            // The callback is the WAL boundary: a process that stops after
+            // this point can compare value.newReportHash with the report.
+            expect(fs.readFileSync(reportPath, "utf8")).toBe(original);
+            prepared = value;
+          }
+        }
+      )
+    ) as Record<string, unknown>;
+
+    expect(prepared).toMatchObject({
+      outputFileName,
+      candidateId: "candidate-prepare-0001",
+      expectedReportHash: hashReportContent(original),
+      newReportHash: result.newReportHash,
+      changed: true,
+      changedCardIds: [target.cardId]
+    });
+    expect(fs.readFileSync(reportPath, "utf8")).toContain("- 身份：新身份");
+  });
+
+  it("enforces field-batch scope, per-card change summaries, hashes, and atomic writes", async () => {
+    const context = makeContext();
+    const outputFileName = "角色字段.md";
+    const reportPath = path.join(context.reportsRoot, outputFileName);
+    const original = "### 韩立\n\n- 身份：修炼者\n- 关系：独行\n";
+    fs.writeFileSync(reportPath, original, "utf8");
+    const card = parseReportCards({ content: original, reportRelativePath: `reports/${outputFileName}` }).cards[0]!;
+    const manifest = buildReportFieldManifest({
+      content: original,
+      reportRelativePath: `reports/${outputFileName}`,
+      matchedCardIds: [card.cardId]
+    }).fields;
+    const identity = manifest.find((field) => field.fieldName === "身份")!;
+    const relation = manifest.find((field) => field.fieldName === "关系")!;
+    const scopedContext = {
+      ...context,
+      allowedReportFileNames: [outputFileName],
+      reportCardChangeScope: {
+        outputFileName,
+        candidateId: "candidate-0002",
+        mergeMode: "field_batch" as const,
+        expectedReportHash: hashReportContent(original),
+        batchId: "batch-0001",
+        matchedCardIds: [card.cardId],
+        allowedFieldIds: [identity.fieldId],
+        fieldManifest: manifest,
+        summaryMaxChars: 80
+      }
+    };
+    const baseArguments = {
+      changes: [
+        {
+          targetCardId: card.cardId,
+          fieldId: identity.fieldId,
+          content: "- 身份：谨慎修炼者"
+        }
+      ],
+      cardChangeSummaries: [{ targetCardId: card.cardId, summary: "补充身份。" }]
+    };
+
+    const result = JSON.parse(
+      await executeBuiltinFileTool("apply_field_batch_changes", baseArguments, scopedContext)
+    ) as Record<string, unknown>;
+    expect(result).toMatchObject({
+      changed: true,
+      changedCardIds: [card.cardId],
+      changedFieldIds: [identity.fieldId]
+    });
+    expect(fs.readFileSync(reportPath, "utf8")).toContain("谨慎修炼者");
+    expect(fs.readFileSync(reportPath, "utf8")).toContain("- 关系：独行");
+
+    const afterSuccess = fs.readFileSync(reportPath, "utf8");
+    await expect(
+      executeBuiltinFileTool(
+        "skip_report_card_changes",
+        {
+          reason: "本批次没有需要更新的字段。"
+        },
+        {
+          ...scopedContext,
+          reportCardChangeScope: {
+            ...scopedContext.reportCardChangeScope,
+            expectedReportHash: String(result.newReportHash)
+          }
+        }
+      )
+    ).resolves.toContain('"changed":false');
+    expect(fs.readFileSync(reportPath, "utf8")).toBe(afterSuccess);
+
+    await expect(
+      executeBuiltinFileTool(
+        "apply_field_batch_changes",
+        {
+          changes: [
+            {
+              targetCardId: card.cardId,
+              fieldId: relation.fieldId,
+              content: "- 关系：越权修改"
+            }
+          ],
+          cardChangeSummaries: [{ targetCardId: card.cardId, summary: "越权修改。" }]
+        },
+        {
+          ...scopedContext,
+          reportCardChangeScope: {
+            ...scopedContext.reportCardChangeScope,
+            expectedReportHash: String(result.newReportHash)
+          }
+        }
+      )
+    ).rejects.toMatchObject({ code: "INVALID_ARGUMENTS" });
+    expect(fs.readFileSync(reportPath, "utf8")).toBe(afterSuccess);
+  });
+
+  it("rejects unsafe runtime metadata and missing or oversized reevaluated summaries", async () => {
+    const context = makeContext();
+    const outputFileName = "摘要保护.md";
+    const reportPath = path.join(context.reportsRoot, outputFileName);
+    const original = "### 韩立\n\n- 身份：修炼者\n";
+    fs.writeFileSync(reportPath, original, "utf8");
+    const card = parseReportCards({ content: original, reportRelativePath: `reports/${outputFileName}` }).cards[0]!;
+    const scopedContext = {
+      ...context,
+      allowedReportFileNames: [outputFileName],
+      reportCardChangeScope: {
+        outputFileName,
+        candidateId: "candidate-0003",
+        mergeMode: "whole_card" as const,
+        expectedReportHash: hashReportContent(original),
+        matchedCardIds: [card.cardId],
+        summaryMaxChars: 80
+      }
+    };
+    const argumentsWithoutSummary = {
+      changes: [
+        {
+          targetCardId: card.cardId,
+          content: "### 韩立\n\n- 身份：runs/job-1 内部状态\n"
+        }
+      ]
+    };
+
+    await expect(
+      executeBuiltinFileTool(
+        "apply_whole_card_changes",
+        {
+          ...argumentsWithoutSummary,
+          expectedReportHash: hashReportContent(original)
+        },
+        scopedContext
+      )
+    ).rejects.toMatchObject({ code: "INVALID_ARGUMENTS" });
+    await expect(
+      executeBuiltinFileTool("apply_whole_card_changes", argumentsWithoutSummary, scopedContext)
+    ).rejects.toMatchObject({ code: "INVALID_ARGUMENTS" });
+    await expect(
+      executeBuiltinFileTool(
+        "apply_whole_card_changes",
+        {
+          ...argumentsWithoutSummary,
+          changes: [
+            {
+              ...argumentsWithoutSummary.changes[0],
+              content: "### 韩立\n\n- 身份：修炼者\n",
+              summary: "摘".repeat(81)
+            }
+          ]
+        },
+        scopedContext
+      )
+    ).rejects.toMatchObject({ code: "INVALID_ARGUMENTS" });
+    expect(fs.readFileSync(reportPath, "utf8")).toBe(original);
   });
 
   it("lists, reads, and greps files under the project root", async () => {

@@ -1,6 +1,10 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { getDefaultConfig } from "@novel-extractor/config";
+import {
+  LEGACY_DIRECT_FLOW_VERSION,
+  getDefaultConfig,
+  type ExtractionFlowVersion
+} from "@novel-extractor/config";
 import type { Book, ReportAsset } from "@novel-extractor/domain";
 import type { JobStatus } from "@novel-extractor/domain/job";
 import type { BookUploadResultDto, CreateJobDto } from "../shared/ipcTypes";
@@ -38,6 +42,7 @@ export interface ProjectRuntimeJobTimingRecord {
 export interface ProjectRuntimeJobRecord {
   id: string;
   bookId: string;
+  flowVersion: ExtractionFlowVersion;
   status: JobStatus;
   progressText: string;
   progress?: ProjectRuntimeJobProgressRecord;
@@ -49,6 +54,10 @@ export interface ProjectRuntimeJobRecord {
   createdAt: string;
   updatedAt: string;
 }
+
+type PersistedProjectRuntimeJobRecord = Omit<ProjectRuntimeJobRecord, "flowVersion"> & {
+  flowVersion?: ExtractionFlowVersion;
+};
 
 export interface ProjectRuntimeState {
   schemaVersion: 1;
@@ -217,11 +226,16 @@ function isJobTiming(value: unknown): value is ProjectRuntimeJobTimingRecord {
   );
 }
 
-function isJob(value: unknown): value is ProjectRuntimeJobRecord {
+function isExtractionFlowVersion(value: unknown): value is ExtractionFlowVersion {
+  return value === "legacy-direct-v1" || value === "staged-card-v1";
+}
+
+function isJob(value: unknown): value is PersistedProjectRuntimeJobRecord {
   return (
     isPlainRecord(value) &&
     typeof value.id === "string" &&
     typeof value.bookId === "string" &&
+    (value.flowVersion === undefined || isExtractionFlowVersion(value.flowVersion)) &&
     isJobStatus(value.status) &&
     typeof value.progressText === "string" &&
     (value.progress === undefined || isJobProgress(value.progress)) &&
@@ -246,15 +260,14 @@ function isReport(value: unknown): value is ReportAsset {
   );
 }
 
-function normalizeInterruptedJob(job: ProjectRuntimeJobRecord): ProjectRuntimeJobRecord {
+function normalizeInterruptedJob(job: PersistedProjectRuntimeJobRecord): ProjectRuntimeJobRecord {
   const input = normalizeJobInput(job.input);
-  const baseJob =
-    input === job.input
-      ? job
-      : {
-          ...job,
-          input
-        };
+  const flowVersion = job.flowVersion ?? LEGACY_DIRECT_FLOW_VERSION;
+  const baseJob: ProjectRuntimeJobRecord = {
+    ...job,
+    flowVersion,
+    input
+  };
 
   if (baseJob.status !== "running" && baseJob.status !== "pause_requested") {
     return baseJob;
@@ -328,7 +341,8 @@ function normalizeState(value: unknown): { changed: boolean; state: ProjectRunti
           job.status !== sourceJob?.status ||
           job.input.modelSelectionMode !== sourceJob.input.modelSelectionMode ||
           job.input.autoRetryOnFailure !== sourceJob.input.autoRetryOnFailure ||
-          job.input.templateBatchSize !== sourceJob.input.templateBatchSize
+          job.input.templateBatchSize !== sourceJob.input.templateBatchSize ||
+          job.flowVersion !== sourceJob.flowVersion
         );
       }) ||
       Object.prototype.hasOwnProperty.call(value, "chaptersByBookId"),

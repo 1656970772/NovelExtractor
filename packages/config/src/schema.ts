@@ -118,6 +118,41 @@ export interface RawWindowReportDefaults {
   displayNamePrefix: string;
 }
 
+export const LEGACY_DIRECT_FLOW_VERSION = "legacy-direct-v1" as const;
+export const STAGED_CARD_FLOW_VERSION = "staged-card-v1" as const;
+
+export type ExtractionFlowVersion =
+  | typeof LEGACY_DIRECT_FLOW_VERSION
+  | typeof STAGED_CARD_FLOW_VERSION;
+
+export type StagedCardFieldStrategy = "markdown-fields" | "level-four-sections";
+
+export interface StagedCardBoundaryProfile {
+  cardHeadingLevel: 3;
+  fieldStrategy: StagedCardFieldStrategy;
+}
+
+export interface StagedCardFlowDefaults {
+  flowVersion: typeof STAGED_CARD_FLOW_VERSION;
+  summaryTargetChars: number;
+  summaryMaxChars: number;
+  intermediateDirectoryName: string;
+  cardIndexRelativeDirectory: string;
+  modelInteractionMaxChars: number;
+  maxStructuredCorrectionRounds: number;
+  defaultCardBoundaryProfile: StagedCardBoundaryProfile;
+  cardBoundaryProfileOverrides: Record<string, StagedCardBoundaryProfile>;
+  stageToolNames: {
+    extract: [];
+    index: [];
+    match: [];
+    merge: {
+      whole_card: ["apply_whole_card_changes", "skip_report_card_changes"];
+      field_batch: ["apply_field_batch_changes", "skip_report_card_changes"];
+    };
+  };
+}
+
 export type ToolLoopToolName =
   | "read_file"
   | "read_report_excerpt"
@@ -346,6 +381,7 @@ export interface NovelExtractorConfig {
   extractionParameterDefaults: ExtractionParameterDefaults;
   extractionRuleDefaults: ExtractionRuleDefaults;
   rawWindowReportDefaults: RawWindowReportDefaults;
+  stagedCardFlowDefaults: StagedCardFlowDefaults;
   toolLoopDefaults: ToolLoopDefaults;
   templatePromptProfileDefaults: TemplatePromptProfileDefaults;
   batchOutcomeDefaults: BatchOutcomeDefaults;

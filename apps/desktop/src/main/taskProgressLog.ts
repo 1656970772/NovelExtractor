@@ -464,6 +464,16 @@ function summarizeRetry(value: unknown): string {
   return appendContinuationReason(message, value);
 }
 
+function summarizeToolParameterError(toolName: string, value: unknown): string {
+  const error = stringField(value, "错误") ?? "参数不符合当前批次规则";
+  const attempt = stringField(value, "参数错误次数") ?? "?";
+  const maxAttempts = stringField(value, "最大尝试次数") ?? "?";
+  const willRetry = stringField(value, "将返回模型修正") === "true";
+  return willRetry
+    ? `工具参数错误：${toolName}，${error}；已把完整参数规则返回模型修正（${attempt}/${maxAttempts}）`
+    : `工具参数错误：${toolName}，${error}；参数修正次数已用尽（${attempt}/${maxAttempts}）`;
+}
+
 function summarizeBatchResult(value: unknown): string {
   const outcomes = arrayField(value, "处理结果") ?? [];
   const writtenCount = outcomes.filter((item) => {
@@ -482,6 +492,15 @@ function summarizeBatchResult(value: unknown): string {
 function summarizeCoverageUpdate(value: unknown): string {
   const windowText = stringField(value, "窗口") ?? stringField(value, "批次") ?? "?/?";
   return `更新覆盖索引：窗口 ${windowText} 已记录`;
+}
+
+function summarizeReportCardIndexChange(value: unknown): string {
+  const operation = stringField(value, "操作") === "新建" ? "新建" : "更新";
+  const outputFileName = stringField(value, "输出文件") ?? "未知报告";
+  const cardCount = numberField(value, "当前卡片数") ?? 0;
+  const reevaluatedCount = numberField(value, "本次新增或重评卡片数") ?? 0;
+  const changeSuffix = reevaluatedCount > 0 ? `，本次新增或重评 ${reevaluatedCount} 张` : "";
+  return `报告卡索引${operation}：${outputFileName}，当前 ${cardCount} 张卡片${changeSuffix}`;
 }
 
 function summarizeToolLoopReasonSummary(value: unknown): string {
@@ -705,6 +724,8 @@ export function summarizeTaskLogEntry(entry: TaskProgressLogEntry): string {
     message = summarizeModelRequest(entry.value);
   } else if (firstTag === "大模型返回") {
     message = summarizeModelResponse(entry.value);
+  } else if (firstTag === "工具参数错误" && secondTag) {
+    message = summarizeToolParameterError(secondTag, entry.value);
   } else if (firstTag === "工具调用" && secondTag) {
     message = summarizeToolCall(secondTag, entry.value);
   } else if (firstTag === "工具返回" && secondTag) {
@@ -715,6 +736,8 @@ export function summarizeTaskLogEntry(entry: TaskProgressLogEntry): string {
     message = summarizeBatchResult(entry.value);
   } else if (firstTag === "上下文" && secondTag === "覆盖索引更新") {
     message = summarizeCoverageUpdate(entry.value);
+  } else if (firstTag === "上下文" && secondTag === "报告卡索引变更") {
+    message = summarizeReportCardIndexChange(entry.value);
   } else if (firstTag === "上下文" && secondTag === "多轮原因汇总") {
     message = summarizeToolLoopReasonSummary(entry.value);
   } else if (firstTag === "错误" && secondTag === "窗口") {

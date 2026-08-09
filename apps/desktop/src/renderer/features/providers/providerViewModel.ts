@@ -83,7 +83,8 @@ function createPresetModelDtos(preset: ProviderPreset): ProviderModelDto[] {
     id: model.id,
     displayName: model.displayName,
     enabled: true,
-    isDefault: model.id === defaultModelName
+    isDefault: model.id === defaultModelName,
+    ...(model.contextWindow === undefined ? {} : { contextWindow: model.contextWindow })
   }));
 }
 
@@ -123,7 +124,8 @@ function normalizeProviderModels(
       id,
       displayName: model.displayName.trim() || id,
       enabled: model.enabled,
-      isDefault: model.isDefault
+      isDefault: model.isDefault,
+      ...(model.contextWindow === undefined ? {} : { contextWindow: model.contextWindow })
     });
   }
 

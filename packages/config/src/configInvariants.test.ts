@@ -376,6 +376,35 @@ describe("config invariants", () => {
     expectInvariantViolation(duplicateFields, /coverage index key fields/i);
   });
 
+  it("requires staged-card flow defaults to preserve the staged protocol boundaries", () => {
+    const missingDefaults = getDefaultConfig();
+    delete (missingDefaults as unknown as Record<string, unknown>).stagedCardFlowDefaults;
+    expectInvariantViolation(missingDefaults, /staged card flow defaults/i);
+
+    const invalidSummaryLimit = getDefaultConfig();
+    invalidSummaryLimit.stagedCardFlowDefaults.summaryMaxChars = 0;
+    expectInvariantViolation(invalidSummaryLimit, /staged card summary max chars/i);
+
+    const invalidSummaryTarget = getDefaultConfig();
+    invalidSummaryTarget.stagedCardFlowDefaults.summaryTargetChars =
+      invalidSummaryTarget.stagedCardFlowDefaults.summaryMaxChars + 1;
+    expectInvariantViolation(invalidSummaryTarget, /summary target chars must not exceed/i);
+
+    const invalidInteractionLimit = getDefaultConfig();
+    invalidInteractionLimit.stagedCardFlowDefaults.modelInteractionMaxChars = 0;
+    expectInvariantViolation(invalidInteractionLimit, /model interaction max chars/i);
+
+    const invalidTools = getDefaultConfig();
+    (invalidTools.stagedCardFlowDefaults.stageToolNames as {
+      merge: { whole_card: string[] };
+    }).merge.whole_card = ["apply_whole_card_changes", "write_file"];
+    expectInvariantViolation(invalidTools, /staged card merge tool names/i);
+
+    const invalidBoundaryProfile = getDefaultConfig();
+    invalidBoundaryProfile.stagedCardFlowDefaults.defaultCardBoundaryProfile.cardHeadingLevel = 4 as never;
+    expectInvariantViolation(invalidBoundaryProfile, /staged card default boundary profile heading level/i);
+  });
+
   it("requires report path policy, rule layers and quantity policy defaults", () => {
     const missingPathPolicy = getDefaultConfig();
     delete (missingPathPolicy as unknown as Record<string, unknown>).reportPathPolicyDefaults;

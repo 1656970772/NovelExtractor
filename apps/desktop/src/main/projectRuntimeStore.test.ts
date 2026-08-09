@@ -36,6 +36,7 @@ function createRunningJob(): ProjectRuntimeJobRecord {
   return {
     id: "job-1",
     bookId: "book-1",
+    flowVersion: "staged-card-v1",
     status: "running",
     progressText: "进度：1/4",
     tokenText: "Token 100 / 缓存命中率 75.00%",
@@ -193,6 +194,40 @@ describe("project runtime store", () => {
     });
     expect(state.jobs[0].progress).toBeUndefined();
     expect(state.jobs[0].timing).toBeUndefined();
+  });
+
+  it("normalizes legacy jobs without a flow version to the legacy direct flow", async () => {
+    const filePath = path.join(tempRoot, "state", "project-runtime.json");
+    const legacyJob = {
+      ...createRunningJob(),
+      status: "completed"
+    } as ProjectRuntimeJobRecord;
+    delete (legacyJob as Partial<ProjectRuntimeJobRecord>).flowVersion;
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    await fs.writeFile(
+      filePath,
+      `${JSON.stringify(
+        {
+          schemaVersion: 1,
+          books: [],
+          jobs: [legacyJob],
+          reports: [],
+          reportPathById: {}
+        },
+        null,
+        2
+      )}\n`,
+      "utf8"
+    );
+
+    const store = createFileProjectRuntimeStore({ projectRoot: tempRoot });
+    const state = await store.load();
+
+    expect(state.jobs[0].flowVersion).toBe("legacy-direct-v1");
+    const persisted = JSON.parse(await fs.readFile(filePath, "utf8")) as {
+      jobs: ProjectRuntimeJobRecord[];
+    };
+    expect(persisted.jobs[0].flowVersion).toBe("legacy-direct-v1");
   });
 
   it("normalizes legacy job model selection and retry policy fields", async () => {

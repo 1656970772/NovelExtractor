@@ -107,21 +107,27 @@ export type ReportFieldWriteResult =
       message: string;
     };
 
-interface TextRange {
+export interface MarkdownTextRange {
   start: number;
   end: number;
 }
 
-interface ParsedCard {
+export interface MarkdownCardBlock {
   name: string;
-  range: TextRange;
-  bodyRange: TextRange;
+  range: MarkdownTextRange;
+  bodyRange: MarkdownTextRange;
 }
 
-interface ParsedField {
+export interface MarkdownFieldBlock {
   name: string;
-  range: TextRange;
+  range: MarkdownTextRange;
 }
+
+export type MarkdownFieldStrategy = "markdown-fields" | "level-four-sections";
+
+type TextRange = MarkdownTextRange;
+type ParsedCard = MarkdownCardBlock;
+type ParsedField = MarkdownFieldBlock;
 
 const DEFAULT_MAX_CHARS = 8000;
 const MIN_MAX_CHARS = 500;
@@ -534,7 +540,7 @@ function reportTitleFromFileName(outputFileName: string): string {
   return extensionStart > 0 ? leafName.slice(0, extensionStart) : leafName;
 }
 
-function parseCards(content: string): ParsedCard[] {
+export function parseMarkdownCardBlocks(content: string): MarkdownCardBlock[] {
   const lines = splitLinesWithEndings(content);
   const headings: Array<{ level: number; name: string; start: number; end: number }> = [];
   let offset = 0;
@@ -574,7 +580,15 @@ function parseCards(content: string): ParsedCard[] {
   });
 }
 
-function parseFieldsInCard(content: string, card: ParsedCard): ParsedField[] {
+export function parseMarkdownFieldBlocks(
+  content: string,
+  card: MarkdownCardBlock,
+  strategy: MarkdownFieldStrategy = "markdown-fields"
+): MarkdownFieldBlock[] {
+  if (strategy === "level-four-sections") {
+    return parseLevelFourSectionBlocks(content, card);
+  }
+
   const body = content.slice(card.bodyRange.start, card.bodyRange.end);
   const lines = splitLinesWithEndings(body);
   const starts: Array<{ name: string; start: number }> = [];
@@ -591,6 +605,42 @@ function parseFieldsInCard(content: string, card: ParsedCard): ParsedField[] {
       const field = parseFieldLine(line);
       if (field !== undefined) {
         starts.push({ name: field.name, start: offset });
+      }
+    }
+    offset += lineWithEnding.length;
+  }
+
+  return starts.map((field, index) => ({
+    name: field.name,
+    range: { start: field.start, end: starts[index + 1]?.start ?? card.bodyRange.end }
+  }));
+}
+
+function parseCards(content: string): ParsedCard[] {
+  return parseMarkdownCardBlocks(content);
+}
+
+function parseFieldsInCard(content: string, card: ParsedCard): ParsedField[] {
+  return parseMarkdownFieldBlocks(content, card, "markdown-fields");
+}
+
+function parseLevelFourSectionBlocks(content: string, card: MarkdownCardBlock): MarkdownFieldBlock[] {
+  const body = content.slice(card.bodyRange.start, card.bodyRange.end);
+  const lines = splitLinesWithEndings(body);
+  const starts: Array<{ name: string; start: number }> = [];
+  let offset = card.bodyRange.start;
+  let insideFence = false;
+
+  for (const lineWithEnding of lines) {
+    const line = stripLineEnding(lineWithEnding);
+    const trimmed = line.trim();
+    if (/^(```|~~~)/u.test(trimmed)) {
+      insideFence = !insideFence;
+    }
+    if (!insideFence) {
+      const heading = /^(#{1,6})\s+(.+?)\s*#*\s*$/u.exec(line);
+      if (heading !== null && heading[1].length === 4) {
+        starts.push({ name: heading[2].trim(), start: offset });
       }
     }
     offset += lineWithEnding.length;

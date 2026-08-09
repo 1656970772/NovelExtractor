@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import type { ApiKeyRef, ProviderConfig } from "@novel-extractor/domain";
 import type { JobRuntime, JobRuntimeState } from "@novel-extractor/jobs";
-import { reasonixToolOrder } from "@novel-extractor/tools";
+import { hashReportContent, parseReportCards, reasonixToolOrder } from "@novel-extractor/tools";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMemoryCredentialStore } from "./credentials";
 import { createTaskTextLogger } from "./taskTextLogger";
@@ -13,6 +13,7 @@ import {
   createWindowRunService,
   interceptReportDiscoveryToolCall
 } from "./windowRunService";
+import { toReportCardIndexIdentity } from "./templateBatchArtifacts";
 
 const scratchDirs: string[] = [];
 const legacyDesktopToolNames = [...reasonixToolOrder, "mark_no_update"];
@@ -23,6 +24,13 @@ function createDeferred<T = void>() {
     resolve = promiseResolve;
   });
   return { promise, resolve };
+}
+
+function toReportCardIndexPath(projectRoot: string, outputFileName: string): string {
+  const normalizedOutputFileName = outputFileName.replace(/\\/gu, "/");
+  const reportRelativePath = `assets/books/book-1/reports/${normalizedOutputFileName}`;
+  const reportIdentity = toReportCardIndexIdentity(reportRelativePath, normalizedOutputFileName);
+  return path.join(projectRoot, "metadata", "card-index", "book-1", `${reportIdentity}.index.json`);
 }
 
 afterEach(async () => {
@@ -700,7 +708,7 @@ describe("window run coverage context", () => {
       providerConfigId: "provider-1",
       apiKey: "sk-sensitive-probe-529"
     });
-    const append = vi.fn(async () => {});
+    const append = vi.fn(async (_tags: readonly string[], _value: unknown) => {});
     let fullWindowSensitiveFailureCount = 0;
     let safeChapterProbeFailureCount = 0;
     const fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
@@ -1986,6 +1994,1132 @@ describe("window run parallel template batches", () => {
     const batchSimpleLog = await fs.readFile(path.join(batchLogDir, batchSimpleLogFile!), "utf8");
     expect(batchSimpleLog).toContain("请求模型：窗口 1/1，第 1 轮");
   }, 20000);
+
+  it("routes staged-card-v1 to the staged pipeline and records coverage only after its final consistency gate", async () => {
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-staged-runtime-route-"));
+    scratchDirs.push(projectRoot);
+    await writeSingleWindowText(projectRoot);
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+    const apiKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-1",
+      apiKey: "sk-test"
+    });
+    const stagedCalls: unknown[] = [];
+    const fetch = vi.fn(async () => {
+      throw new Error("legacy chat client must not be called for staged-card-v1");
+    });
+    const service = createWindowRunService({
+      clock: { now: () => "2026-08-08T00:00:00.000Z" },
+      credentialStore,
+      createRulesSemanticHash: () => "legacy-base-hash",
+      fetch,
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      onRuntimeState: async () => {},
+      providerStore: createProviderStore(createProviderConfig(apiKeyRef)),
+      registerReport: () => {},
+      taskLogger: { append: vi.fn(async () => {}), setSecrets: vi.fn() } as any,
+      runStagedCardPipeline: async (input) => {
+        stagedCalls.push(input);
+        return {
+          status: "completed",
+          coverageOutcome: "no_update",
+          reportIndexConsistent: true
+        };
+      }
+    });
+
+    const result = await service.runJobWindows({
+      artifacts: createWindowArtifacts({
+        projectRoot,
+        templates: [createTemplate({ id: "template-1", name: "人物", fileName: "人物.md" })]
+      }),
+      job: {
+        ...createWindowRunJob({ templateIds: ["template-1"] }),
+        flowVersion: "staged-card-v1"
+      }
+    });
+
+    expect(result.ok).toBe(true);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(stagedCalls).toHaveLength(1);
+    expect(stagedCalls[0]).toMatchObject({
+      jobId: "job-1",
+      bookId: "book-1",
+      window: expect.objectContaining({ windowId: "window-1" }),
+      template: expect.objectContaining({ templateId: "template-1", outputFileName: "人物.md" })
+    });
+
+    const coveragePath = path.join(projectRoot, "metadata", "coverage", "coverage-index.json");
+    const coverage = JSON.parse(await fs.readFile(coveragePath, "utf8")) as {
+      records: Array<{ rulesSemanticHash: string; status: string }>;
+    };
+    expect(coverage.records).toEqual([
+      expect.objectContaining({
+        status: "no_update",
+        rulesSemanticHash: expect.not.stringMatching(/^legacy-base-hash$/u)
+      })
+    ]);
+  });
+
+  it("forwards the staged merge write-ahead callback to the builtin report-card tool", async () => {
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-staged-runtime-wal-"));
+    scratchDirs.push(projectRoot);
+    await writeSingleWindowText(projectRoot);
+    const template = createTemplate({ id: "template-1", name: "人物", fileName: "人物.md" });
+    const reportPath = path.join(projectRoot, "assets", "books", "book-1", "reports", template.fileName);
+    const reportRelativePath = "assets/books/book-1/reports/人物.md";
+    const original = "# 人物\n\n### 韩立\n\n- 身份：旧身份\n";
+    await fs.mkdir(path.dirname(reportPath), { recursive: true });
+    await fs.writeFile(reportPath, original, "utf8");
+    const target = parseReportCards({ content: original, reportRelativePath }).cards[0]!;
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+    const apiKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-1",
+      apiKey: "sk-test"
+    });
+    const preparedResults: Array<{ newReportHash: string; changed: boolean }> = [];
+    const service = createWindowRunService({
+      clock: { now: () => "2026-08-08T00:00:00.000Z" },
+      credentialStore,
+      fetch: vi.fn(async () => {
+        throw new Error("this interface regression invokes only the builtin merge tool");
+      }),
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      onRuntimeState: async () => {},
+      providerStore: createProviderStore(createProviderConfig(apiKeyRef)),
+      registerReport: () => {},
+      taskLogger: { append: vi.fn(async () => {}), setSecrets: vi.fn() } as any,
+      runStagedCardPipeline: async (input) => {
+        if (!input.executeMergeTool) {
+          throw new Error("runtime did not provide the staged merge executor");
+        }
+        const raw = await input.executeMergeTool({
+          toolCall: {
+            id: "runtime-wal-merge",
+            name: "apply_whole_card_changes",
+            arguments: {
+              changes: [{
+                targetCardId: target.cardId,
+                content: "### 韩立\n\n- 身份：新身份\n",
+                summary: "韩立的运行时写前回执摘要。"
+              }]
+            }
+          },
+          scope: {
+            outputFileName: template.fileName,
+            candidateId: "candidate-0001",
+            mergeMode: "whole_card",
+            expectedReportHash: hashReportContent(original),
+            matchedCardIds: [target.cardId],
+            summaryMaxChars: 80
+          },
+          prepareReceipt: async (prepared) => {
+            // The executor must not defer this callback until after the tool
+            // returns: it is the persistence boundary before report mutation.
+            expect(await fs.readFile(reportPath, "utf8")).toBe(original);
+            preparedResults.push({
+              newReportHash: prepared.newReportHash,
+              changed: prepared.changed
+            });
+          }
+        });
+        expect(JSON.parse(String(raw))).toMatchObject({
+          changed: true,
+          newReportHash: preparedResults[0]?.newReportHash
+        });
+        return {
+          status: "completed",
+          coverageOutcome: "written",
+          reportIndexConsistent: true
+        };
+      }
+    });
+
+    await expect(
+      service.runJobWindows({
+        artifacts: createWindowArtifacts({ projectRoot, templates: [template] }),
+        job: {
+          ...createWindowRunJob({ templateIds: [template.id] }),
+          flowVersion: "staged-card-v1"
+        }
+      })
+    ).resolves.toMatchObject({ ok: true });
+
+    expect(preparedResults).toHaveLength(1);
+    expect(preparedResults[0]).toMatchObject({ changed: true, newReportHash: expect.any(String) });
+    await expect(fs.readFile(reportPath, "utf8")).resolves.toContain("- 身份：新身份");
+  });
+
+  it("processes an uncovered template when another template with the same output is already covered", async () => {
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-staged-coverage-template-id-"));
+    scratchDirs.push(projectRoot);
+    await writeSingleWindowText(projectRoot);
+    const templates = [
+      createTemplate({ id: "template-a", name: "人物", fileName: "同一报告.md" }),
+      createTemplate({ id: "template-b", name: "关系", fileName: "同一报告.md" })
+    ];
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+    const apiKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-1",
+      apiKey: "sk-test"
+    });
+    const stagedTemplateIds: string[] = [];
+    const service = createWindowRunService({
+      clock: { now: () => "2026-08-08T00:00:00.000Z" },
+      credentialStore,
+      fetch: vi.fn(async () => {
+        throw new Error("injected staged pipeline must not call the provider");
+      }),
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      onRuntimeState: async () => {},
+      providerStore: createProviderStore(createProviderConfig(apiKeyRef)),
+      registerReport: () => {},
+      taskLogger: { append: vi.fn(async () => {}), setSecrets: vi.fn() } as any,
+      runStagedCardPipeline: async (input) => {
+        stagedTemplateIds.push(input.template.templateId);
+        return {
+          status: "completed",
+          coverageOutcome: "no_update",
+          reportIndexConsistent: true
+        };
+      }
+    });
+
+    await expect(
+      service.runJobWindows({
+        artifacts: createWindowArtifacts({ projectRoot, templates: [templates[0]!] }),
+        job: {
+          ...createWindowRunJob({ templateIds: ["template-a"] }),
+          flowVersion: "staged-card-v1"
+        }
+      })
+    ).resolves.toMatchObject({ ok: true });
+    stagedTemplateIds.length = 0;
+
+    await expect(
+      service.runJobWindows({
+        artifacts: createWindowArtifacts({ projectRoot, templates }),
+        job: {
+          ...createWindowRunJob({
+            skipAlreadyExtracted: true,
+            templateBatchSize: 2,
+            templateIds: templates.map((template) => template.id)
+          }),
+          flowVersion: "staged-card-v1"
+        }
+      })
+    ).resolves.toMatchObject({ ok: true });
+
+    expect(stagedTemplateIds).toEqual(["template-b"]);
+    const coverage = JSON.parse(
+      await fs.readFile(path.join(projectRoot, "metadata", "coverage", "coverage-index.json"), "utf8")
+    ) as { records: Array<{ templateId: string }> };
+    expect(coverage.records.map((record) => record.templateId)).toEqual(
+      expect.arrayContaining(["template-a", "template-b"])
+    );
+  });
+
+  it("runs same-report extraction in parallel but serializes the following report/index transaction", async () => {
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-staged-shared-report-"));
+    scratchDirs.push(projectRoot);
+    await writeSingleWindowText(projectRoot);
+    const templates = [
+      createTemplate({ id: "template-z", name: "人物", fileName: "同一报告.md" }),
+      createTemplate({ id: "template-a", name: "关系", fileName: "同一报告.md" })
+    ];
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+    const apiKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-1",
+      apiKey: "sk-test"
+    });
+    const bothExtractionsEntered = createDeferred();
+    const releaseExtractions = createDeferred();
+    const firstMatchEntered = createDeferred();
+    const releaseFirstMatch = createDeferred();
+    let extractionRequestCount = 0;
+    let matchRequestCount = 0;
+    const fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      const system = String(messagesOf(body).find((message) => message.role === "system")?.content ?? "");
+      if (system.includes("独立中间卡片")) {
+        extractionRequestCount += 1;
+        if (extractionRequestCount === 2) {
+          bothExtractionsEntered.resolve();
+        }
+        await releaseExtractions.promise;
+        return new Response(
+          JSON.stringify(
+            createChatCompletionResponse({
+              content: JSON.stringify({
+                cards: [
+                  {
+                    cardName: "韩立",
+                    summary: "韩立整理旧资料。",
+                    cardMarkdown: "### 韩立\n\n- 行事：谨慎。",
+                    evidence: [{ chapterTitle: "第1章", excerpt: "主角整理旧资料。" }]
+                  }
+                ]
+              })
+            })
+          ),
+          { headers: { "Content-Type": "application/json" }, status: 200 }
+        );
+      }
+      if (system.includes("判断当前一张中间候选卡片")) {
+        matchRequestCount += 1;
+        if (matchRequestCount === 1) {
+          firstMatchEntered.resolve();
+          await releaseFirstMatch.promise;
+        }
+        return new Response(
+          JSON.stringify(
+            createChatCompletionResponse({
+              content: JSON.stringify({ result: "new", matchedCardIds: [], reason: "独立候选卡。" })
+            })
+          ),
+          { headers: { "Content-Type": "application/json" }, status: 200 }
+        );
+      }
+      if (system.includes("你负责为同一份正式报告中的旧卡片生成当前内容摘要")) {
+        const userContent = String(messagesOf(body).find((message) => message.role === "user")?.content ?? "{}");
+        const payload = JSON.parse(userContent) as { cards?: Array<{ cardHash: string; cardId: string }> };
+        return new Response(
+          JSON.stringify(
+            createChatCompletionResponse({
+              content: JSON.stringify({
+                summaries: (payload.cards ?? []).map((card) => ({
+                  cardHash: card.cardHash,
+                  cardId: card.cardId,
+                  summary: "韩立是谨慎整理旧资料的修士。"
+                }))
+              })
+            })
+          ),
+          { headers: { "Content-Type": "application/json" }, status: 200 }
+        );
+      }
+      throw new Error(`unexpected staged request: ${system}`);
+    });
+    const service = createWindowRunService({
+      clock: { now: () => "2026-08-08T00:00:00.000Z" },
+      credentialStore,
+      fetch,
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      onRuntimeState: async () => {},
+      providerStore: createProviderStore(createProviderConfig(apiKeyRef)),
+      registerReport: () => {},
+      taskLogger: { append: vi.fn(async () => {}), setSecrets: vi.fn() } as any
+    });
+
+    const runPromise = service.runJobWindows({
+      artifacts: createWindowArtifacts({ projectRoot, templates }),
+      job: {
+        ...createWindowRunJob({
+          templateBatchSize: 1,
+          templateIds: templates.map((template) => template.id)
+        }),
+        flowVersion: "staged-card-v1"
+      }
+    });
+
+    await bothExtractionsEntered.promise;
+    expect(extractionRequestCount).toBe(2);
+    expect(matchRequestCount).toBe(0);
+    releaseExtractions.resolve();
+    await firstMatchEntered.promise;
+    await new Promise<void>((resolve) => setTimeout(resolve, 25));
+    const matchRequestsBeforeFirstTransactionCompletes = matchRequestCount;
+    releaseFirstMatch.resolve();
+    await expect(runPromise).resolves.toMatchObject({ ok: true });
+
+    expect(extractionRequestCount).toBe(2);
+    expect(matchRequestsBeforeFirstTransactionCompletes).toBe(1);
+    const indexRoot = path.join(projectRoot, "metadata", "card-index", "book-1");
+    const reportIdentity = toReportCardIndexIdentity(
+      "assets/books/book-1/reports/同一报告.md",
+      "同一报告.md"
+    );
+    const index = JSON.parse(
+      await fs.readFile(path.join(indexRoot, `${reportIdentity}.index.json`), "utf8")
+    ) as { reportIdentity?: string };
+    expect(index.reportIdentity).toBe(reportIdentity);
+    await expect(fs.readdir(indexRoot)).resolves.toEqual([`${reportIdentity}.index.json`]);
+  }, 20000);
+
+  it("derives the same report-card index path when separate tasks select different templates for one report", async () => {
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-staged-report-identity-"));
+    scratchDirs.push(projectRoot);
+    await writeSingleWindowText(projectRoot);
+    const templateA = createTemplate({ id: "template-a", name: "人物", fileName: "同一报告.md" });
+    const templateB = createTemplate({ id: "template-b", name: "关系", fileName: "同一报告.md" });
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+    const apiKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-1",
+      apiKey: "sk-test"
+    });
+    const fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      const system = String(messagesOf(body).find((message) => message.role === "system")?.content ?? "");
+      if (!system.includes("独立中间卡片")) {
+        throw new Error(`unexpected staged request: ${system}`);
+      }
+      return new Response(
+        JSON.stringify(createChatCompletionResponse({ content: JSON.stringify({ cards: [] }) })),
+        { headers: { "Content-Type": "application/json" }, status: 200 }
+      );
+    });
+    const service = createWindowRunService({
+      clock: { now: () => "2026-08-08T00:00:00.000Z" },
+      credentialStore,
+      fetch,
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      onRuntimeState: async () => {},
+      providerStore: createProviderStore(createProviderConfig(apiKeyRef)),
+      registerReport: () => {},
+      taskLogger: { append: vi.fn(async () => {}), setSecrets: vi.fn() } as any
+    });
+
+    for (const template of [templateA, templateB]) {
+      await expect(
+        service.runJobWindows({
+          artifacts: createWindowArtifacts({ projectRoot, templates: [template] }),
+          job: {
+            ...createWindowRunJob({ templateIds: [template.id] }),
+            flowVersion: "staged-card-v1"
+          }
+        })
+      ).resolves.toMatchObject({ ok: true });
+    }
+
+    const reportIdentity = toReportCardIndexIdentity(
+      "assets/books/book-1/reports/同一报告.md",
+      "同一报告.md"
+    );
+    const indexRoot = path.join(projectRoot, "metadata", "card-index", "book-1");
+    await expect(fs.readdir(indexRoot)).resolves.toEqual([`${reportIdentity}.index.json`]);
+    const index = JSON.parse(
+      await fs.readFile(path.join(indexRoot, `${reportIdentity}.index.json`), "utf8")
+    ) as { reportIdentity?: string };
+    expect(index.reportIdentity).toBe(reportIdentity);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("uses the real staged runtime adapter for provider calls, report registration, and final coverage", async () => {
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-staged-runtime-adapter-"));
+    scratchDirs.push(projectRoot);
+    await writeSingleWindowText(projectRoot);
+    const template = createTemplate({ id: "template-1", name: "人物", fileName: "人物.md" });
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+    const apiKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-1",
+      apiKey: "sk-test"
+    });
+    const requestBodies: Record<string, unknown>[] = [];
+    const unexpectedSystems: string[] = [];
+    const registerReport = vi.fn(async () => {});
+    const append = vi.fn(async (_tags: readonly string[], _value: unknown) => {});
+    const fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      requestBodies.push(body);
+      const system = String(messagesOf(body).find((message) => message.role === "system")?.content ?? "");
+      if (system.includes("独立中间卡片")) {
+        return new Response(
+          JSON.stringify(
+            createChatCompletionResponse({
+              content: JSON.stringify({
+                cards: [
+                  {
+                    cardName: "韩立",
+                    summary: "韩立谨慎整理旧资料。",
+                    cardMarkdown: "### 韩立\n\n- 行事：谨慎。",
+                    evidence: [{ chapterTitle: "第1章", excerpt: "主角整理旧资料。" }]
+                  }
+                ]
+              })
+            })
+          ),
+          { headers: { "Content-Type": "application/json" }, status: 200 }
+        );
+      }
+      if (system.includes("判断当前一张中间候选卡片")) {
+        return new Response(
+          JSON.stringify(
+            createChatCompletionResponse({
+              content: JSON.stringify({ result: "new", matchedCardIds: [], reason: "报告中尚无此卡。" })
+            })
+          ),
+          { headers: { "Content-Type": "application/json" }, status: 200 }
+        );
+      }
+      unexpectedSystems.push(system);
+      return new Response(
+        JSON.stringify(createChatCompletionResponse({ content: JSON.stringify({ summaries: [] }) })),
+        { headers: { "Content-Type": "application/json" }, status: 200 }
+      );
+    });
+    const service = createWindowRunService({
+      clock: { now: () => "2026-08-08T00:00:00.000Z" },
+      credentialStore,
+      fetch,
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      onRuntimeState: async () => {},
+      providerStore: createProviderStore(createProviderConfig(apiKeyRef)),
+      registerReport,
+      taskLogger: { append, setSecrets: vi.fn() } as any
+    });
+
+    const result = await service.runJobWindows({
+      artifacts: createWindowArtifacts({ projectRoot, templates: [template] }),
+      job: {
+        ...createWindowRunJob({ templateIds: [template.id] }),
+        flowVersion: "staged-card-v1"
+      }
+    });
+
+    expect(result.ok).toBe(true);
+    expect(unexpectedSystems).toEqual([]);
+    expect(requestBodies).toHaveLength(2);
+    expect(JSON.stringify(messagesOf(requestBodies[0]!))).toContain("主角整理旧资料");
+    expect(JSON.stringify(messagesOf(requestBodies[1]!))).not.toContain("主角整理旧资料");
+    expect(requestBodies.every((body) => body.tools === undefined || JSON.stringify(body.tools) === "[]")).toBe(true);
+    await expect(
+      fs.readFile(path.join(projectRoot, "assets", "books", "book-1", "reports", template.fileName), "utf8")
+    ).resolves.toContain("### 韩立");
+    expect(registerReport).toHaveBeenCalledTimes(1);
+    const coverage = JSON.parse(
+      await fs.readFile(path.join(projectRoot, "metadata", "coverage", "coverage-index.json"), "utf8")
+    ) as { records: Array<{ status: string }> };
+    expect(coverage.records).toEqual([expect.objectContaining({ status: "written" })]);
+    const stagedManifests = append.mock.calls
+      .map(([, value]) => value as { contextManifest?: { containsRawNovelText?: boolean; stage?: string } })
+      .filter((value) => value.contextManifest !== undefined);
+    expect(stagedManifests.some((value) => value.contextManifest?.stage === "extract" && value.contextManifest.containsRawNovelText)).toBe(true);
+    expect(stagedManifests.some((value) => value.contextManifest?.stage === "match" && value.contextManifest.containsRawNovelText)).toBe(false);
+  });
+
+  it("rechecks a staged merge budget before retrying the same request on a smaller fallback model", async () => {
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-staged-fallback-budget-"));
+    scratchDirs.push(projectRoot);
+    await writeSingleWindowText(projectRoot);
+    const reportsRoot = path.join(projectRoot, "assets", "books", "book-1", "reports");
+    await fs.mkdir(reportsRoot, { recursive: true });
+    await fs.writeFile(path.join(reportsRoot, "人物.md"), "# 人物\n\n### 韩立\n\n- 身份：旧身份\n", "utf8");
+
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => `api-key-${Math.random()}` });
+    const largeKeyRef = credentialStore.saveApiKey({ providerConfigId: "large-provider", apiKey: "sk-large" });
+    const smallKeyRef = credentialStore.saveApiKey({ providerConfigId: "small-provider", apiKey: "sk-small" });
+    const providers = [
+      createProviderConfig(largeKeyRef, {
+        id: "large-provider",
+        baseUrl: "https://large.local/v1",
+        modelId: "large-model",
+        displayName: "Large",
+        contextWindow: 1_000_000
+      }),
+      createProviderConfig(smallKeyRef, {
+        id: "small-provider",
+        baseUrl: "https://small.local/v1",
+        modelId: "small-model",
+        displayName: "Small",
+        contextWindow: 1
+      })
+    ];
+    const requestUrls: string[] = [];
+    const append = vi.fn(async () => {});
+    const fetch = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      requestUrls.push(String(url));
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      const system = String(messagesOf(body).find((message) => message.role === "system")?.content ?? "");
+      const user = String(messagesOf(body).find((message) => message.role === "user")?.content ?? "{}");
+      if (system.includes("独立中间卡片")) {
+        return new Response(
+          JSON.stringify(
+            createChatCompletionResponse({
+              content: JSON.stringify({
+                cards: [
+                  {
+                    cardName: "韩立",
+                    summary: "韩立获得了新身份。",
+                    cardMarkdown: "### 韩立\n\n- 身份：新身份\n",
+                    evidence: [{ chapterTitle: "第一章", excerpt: "主角整理旧资料。" }]
+                  }
+                ]
+              })
+            })
+          ),
+          { headers: { "Content-Type": "application/json" }, status: 200 }
+        );
+      }
+      if (system.includes("同一份正式报告中的旧卡片生成当前内容摘要")) {
+        const payload = JSON.parse(user) as { cards?: Array<{ cardId: string }> };
+        return new Response(
+          JSON.stringify(
+            createChatCompletionResponse({
+              content: JSON.stringify({
+                summaries: (payload.cards ?? []).map((card) => ({ cardId: card.cardId, summary: "韩立的旧摘要。" }))
+              })
+            })
+          ),
+          { headers: { "Content-Type": "application/json" }, status: 200 }
+        );
+      }
+      if (system.includes("判断当前一张中间候选卡片")) {
+        const payload = JSON.parse(user) as { indexCards: Array<{ cardId: string }> };
+        return new Response(
+          JSON.stringify(
+            createChatCompletionResponse({
+              content: JSON.stringify({
+                result: "matched",
+                matchedCardIds: [payload.indexCards[0]!.cardId],
+                reason: "同一人物"
+              })
+            })
+          ),
+          { headers: { "Content-Type": "application/json" }, status: 200 }
+        );
+      }
+      if (system.includes("当前模式：")) {
+        return new Response(JSON.stringify({ error: { message: "rate limit exceeded" } }), {
+          headers: { "Content-Type": "application/json" },
+          status: 429
+        });
+      }
+      throw new Error(`unexpected staged request: ${system}`);
+    });
+    const service = createWindowRunService({
+      clock: { now: () => "2026-08-09T00:00:00.000Z" },
+      credentialStore,
+      fetch,
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      onRuntimeState: async () => {},
+      providerStore: createProviderStore(providers),
+      registerReport: () => {},
+      taskLogger: { append, setSecrets: vi.fn() } as any,
+      templateBatchFailureRetryIntervalMs: 1
+    });
+
+    const result = await service.runJobWindows({
+      artifacts: createWindowArtifacts({
+        projectRoot,
+        templates: [createTemplate({ id: "template-1", name: "人物", fileName: "人物.md" })]
+      }),
+      job: {
+        ...createWindowRunJob({
+          modelId: "large-model",
+          modelSelectionMode: "auto",
+          providerConfigId: "large-provider",
+          templateIds: ["template-1"]
+        }),
+        flowVersion: "staged-card-v1"
+      }
+    });
+
+    expect(result.ok).toBe(false);
+    expect(requestUrls.filter((url) => url.includes("large.local"))).toHaveLength(4);
+    expect(requestUrls.some((url) => url.includes("small.local"))).toBe(false);
+    expect(append).toHaveBeenCalledWith(
+      ["上下文", "模型切换"],
+      expect.objectContaining({ 从: expect.stringContaining("Large"), 到: expect.stringContaining("Small") })
+    );
+  }, 20000);
+
+  it("keeps the legacy coverage semantic hash byte-compatible when a job has no flowVersion", async () => {
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-legacy-runtime-hash-"));
+    scratchDirs.push(projectRoot);
+    await writeSingleWindowText(projectRoot);
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+    const apiKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-1",
+      apiKey: "sk-test"
+    });
+    const service = createWindowRunService({
+      clock: { now: () => "2026-08-08T00:00:00.000Z" },
+      credentialStore,
+      createRulesSemanticHash: () => "legacy-base-hash",
+      fetch: vi.fn(async () =>
+        new Response(JSON.stringify(createChatCompletionResponse({ content: "NO_UPDATE" })), {
+          headers: { "Content-Type": "application/json" },
+          status: 200
+        })
+      ),
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      onRuntimeState: async () => {},
+      providerStore: createProviderStore(createProviderConfig(apiKeyRef)),
+      registerReport: () => {},
+      taskLogger: { append: vi.fn(async () => {}), setSecrets: vi.fn() } as any
+    });
+
+    await expect(
+      service.runJobWindows({
+        artifacts: createWindowArtifacts({
+          projectRoot,
+          templates: [createTemplate({ id: "template-1", name: "人物", fileName: "人物.md" })]
+        }),
+        job: createWindowRunJob({ templateIds: ["template-1"] })
+      })
+    ).resolves.toMatchObject({ ok: true });
+
+    const coverage = JSON.parse(
+      await fs.readFile(path.join(projectRoot, "metadata", "coverage", "coverage-index.json"), "utf8")
+    ) as { records: Array<{ rulesSemanticHash: string }> };
+    expect(coverage.records[0]?.rulesSemanticHash).toBe("legacy-base-hash");
+  });
+
+  it("bootstraps a legacy report card index without sending window raw text or changing covered work", async () => {
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-legacy-index-bootstrap-"));
+    scratchDirs.push(projectRoot);
+    await writeSingleWindowText(projectRoot);
+    const template = createTemplate({ id: "template-1", name: "人物", fileName: "人物.md" });
+    const artifacts = createWindowArtifacts({ projectRoot, templates: [template] });
+    const reportContent = "### 韩立\n\n- 身份：修士\n";
+    const reportPath = path.join(projectRoot, "assets", "books", "book-1", "reports", template.fileName);
+    await fs.mkdir(path.dirname(reportPath), { recursive: true });
+    await fs.writeFile(reportPath, reportContent, "utf8");
+    await writeCoverageIndexForArtifacts({
+      artifacts,
+      projectRoot,
+      semanticHashForTemplate: () => "legacy-base-hash"
+    });
+    const coveragePath = path.join(projectRoot, "metadata", "coverage", "coverage-index.json");
+    const coverageBefore = await fs.readFile(coveragePath, "utf8");
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+    const apiKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-1",
+      apiKey: "sk-test"
+    });
+    const requestBodies: Record<string, unknown>[] = [];
+    const fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      requestBodies.push(body);
+      expect(body.tools ?? []).toEqual([]);
+      const userContent = String(messagesOf(body).find((message) => message.role === "user")?.content ?? "");
+      expect(userContent).not.toContain("主角整理旧资料");
+      const payload = JSON.parse(userContent) as {
+        cards: Array<{ cardId: string; cardHash: string }>;
+      };
+      return new Response(
+        JSON.stringify(
+          createChatCompletionResponse({
+            content: JSON.stringify({
+              summaries: payload.cards.map((card) => ({
+                cardId: card.cardId,
+                cardHash: card.cardHash,
+                summary: "韩立是谨慎行事的修士。"
+              }))
+            })
+          })
+        ),
+        { headers: { "Content-Type": "application/json" }, status: 200 }
+      );
+    });
+    const service = createWindowRunService({
+      clock: { now: () => "2026-08-08T00:00:00.000Z" },
+      credentialStore,
+      createRulesSemanticHash: () => "legacy-base-hash",
+      fetch,
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      onRuntimeState: async () => {},
+      providerStore: createProviderStore(createProviderConfig(apiKeyRef)),
+      registerReport: () => {},
+      taskLogger: { append: vi.fn(async () => {}), setSecrets: vi.fn() } as any
+    });
+    const legacyJob = createWindowRunJob({
+      skipAlreadyExtracted: true,
+      templateIds: [template.id]
+    });
+
+    await expect(service.runJobWindows({ artifacts, job: legacyJob })).resolves.toMatchObject({ ok: true });
+
+    expect(requestBodies).toHaveLength(1);
+    expect((legacyJob as { flowVersion?: unknown }).flowVersion).toBeUndefined();
+    await expect(fs.readFile(reportPath, "utf8")).resolves.toBe(reportContent);
+    await expect(fs.readFile(coveragePath, "utf8")).resolves.toBe(coverageBefore);
+    const index = JSON.parse(
+      await fs.readFile(toReportCardIndexPath(projectRoot, template.fileName), "utf8")
+    ) as { cards: Array<{ cardName: string; summary: string }> };
+    expect(index.cards).toEqual([
+      expect.objectContaining({ cardName: "韩立", summary: "韩立是谨慎行事的修士。" })
+    ]);
+  });
+
+  it("reuses legacy coverage after an explicit staged migration, bootstraps the index, and runs only pending windows", async () => {
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-staged-migration-coverage-"));
+    scratchDirs.push(projectRoot);
+    await writeSingleWindowText(projectRoot);
+    await fs.writeFile(
+      path.join(projectRoot, "runs", "job-1", "windows", "window-0002.txt"),
+      "第11章\n\n主角整理迁移后的新资料。",
+      "utf8"
+    );
+    const template = createTemplate({ id: "template-1", name: "人物", fileName: "人物.md" });
+    const artifacts = createWindowArtifacts({ projectRoot, templates: [template], windowCount: 2 });
+    const reportContent = "### 韩立\n\n- 身份：修士\n";
+    const reportPath = path.join(projectRoot, "assets", "books", "book-1", "reports", template.fileName);
+    await fs.mkdir(path.dirname(reportPath), { recursive: true });
+    await fs.writeFile(reportPath, reportContent, "utf8");
+    await writeCoverageIndexForArtifacts({
+      artifacts,
+      coveredWindowIds: ["window-1"],
+      projectRoot,
+      semanticHashForTemplate: () => "legacy-base-hash"
+    });
+    const coveragePath = path.join(projectRoot, "metadata", "coverage", "coverage-index.json");
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+    const apiKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-1",
+      apiKey: "sk-test"
+    });
+    const requestStages: string[] = [];
+    const fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      expect(body.tools ?? []).toEqual([]);
+      const userContent = String(messagesOf(body).find((message) => message.role === "user")?.content ?? "");
+      expect(userContent).not.toContain("主角整理旧资料");
+      const payload = JSON.parse(userContent) as {
+        cards: Array<{ cardId: string; cardHash: string }>;
+      };
+      requestStages.push("index");
+      return new Response(
+        JSON.stringify(
+          createChatCompletionResponse({
+            content: JSON.stringify({
+              summaries: payload.cards.map((card) => ({
+                cardId: card.cardId,
+                cardHash: card.cardHash,
+                summary: "韩立是谨慎行事的修士。"
+              }))
+            })
+          })
+        ),
+        { headers: { "Content-Type": "application/json" }, status: 200 }
+      );
+    });
+    const stagedCalls: unknown[] = [];
+    const service = createWindowRunService({
+      clock: { now: () => "2026-08-08T00:00:00.000Z" },
+      credentialStore,
+      createRulesSemanticHash: () => "legacy-base-hash",
+      fetch,
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      onRuntimeState: async () => {},
+      providerStore: createProviderStore(createProviderConfig(apiKeyRef)),
+      registerReport: () => {},
+      taskLogger: { append: vi.fn(async () => {}), setSecrets: vi.fn() } as any,
+      runStagedCardPipeline: async (input) => {
+        stagedCalls.push(input);
+        return { status: "completed", coverageOutcome: "no_update", reportIndexConsistent: true };
+      }
+    });
+
+    const result = await service.runJobWindows({
+      artifacts,
+      job: {
+        ...createWindowRunJob({ skipAlreadyExtracted: true, templateIds: [template.id] }),
+        flowVersion: "staged-card-v1"
+      }
+    });
+
+    expect(result).toMatchObject({ ok: true });
+    expect(requestStages).toEqual(["index"]);
+    expect(stagedCalls).toHaveLength(1);
+    expect(stagedCalls[0]).toMatchObject({
+      window: expect.objectContaining({ windowId: "window-2" })
+    });
+    await expect(fs.readFile(reportPath, "utf8")).resolves.toBe(reportContent);
+    const coverage = JSON.parse(await fs.readFile(coveragePath, "utf8")) as {
+      records: Array<{ rulesSemanticHash: string; submittedChapterRange: string }>;
+    };
+    expect(coverage.records).toHaveLength(2);
+    expect(coverage.records).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ rulesSemanticHash: "legacy-base-hash", submittedChapterRange: "1" }),
+        expect.objectContaining({
+          rulesSemanticHash: expect.not.stringMatching(/^legacy-base-hash$/u),
+          submittedChapterRange: "2"
+        })
+      ])
+    );
+    const index = JSON.parse(
+      await fs.readFile(toReportCardIndexPath(projectRoot, template.fileName), "utf8")
+    ) as { cards: Array<{ cardName: string; summary: string }> };
+    expect(index.cards).toEqual([
+      expect.objectContaining({ cardName: "韩立", summary: "韩立是谨慎行事的修士。" })
+    ]);
+  });
+
+  it("builds a legacy report card index after mixed covered and pending windows finish", async () => {
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-legacy-index-mixed-"));
+    scratchDirs.push(projectRoot);
+    await writeSingleWindowText(projectRoot);
+    const secondWindowTextPath = path.join(projectRoot, "runs", "job-1", "windows", "window-0002.txt");
+    await fs.writeFile(secondWindowTextPath, "第2章\n\n主角整理旧资料 2。", "utf8");
+    const template = createTemplate({ id: "template-1", name: "人物", fileName: "人物.md" });
+    const artifacts = createWindowArtifacts({ projectRoot, templates: [template], windowCount: 2 });
+    const reportContent = "### 韩立\n\n- 身份：修士\n";
+    const reportPath = path.join(projectRoot, "assets", "books", "book-1", "reports", template.fileName);
+    await fs.mkdir(path.dirname(reportPath), { recursive: true });
+    await fs.writeFile(reportPath, reportContent, "utf8");
+    await writeCoverageIndexForArtifacts({
+      artifacts,
+      coveredWindowIds: ["window-1"],
+      projectRoot,
+      semanticHashForTemplate: () => "legacy-base-hash"
+    });
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+    const apiKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-1",
+      apiKey: "sk-test"
+    });
+    const requestKinds: string[] = [];
+    const fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      if (!Array.isArray(body.tools) || body.tools.length === 0) {
+        requestKinds.push("index");
+        const userContent = String(messagesOf(body).find((message) => message.role === "user")?.content ?? "");
+        const payload = JSON.parse(userContent) as {
+          cards: Array<{ cardId: string; cardHash: string }>;
+        };
+        return new Response(
+          JSON.stringify(
+            createChatCompletionResponse({
+              content: JSON.stringify({
+                summaries: payload.cards.map((card) => ({
+                  cardId: card.cardId,
+                  cardHash: card.cardHash,
+                  summary: "韩立是谨慎行事的修士。"
+                }))
+              })
+            })
+          ),
+          { headers: { "Content-Type": "application/json" }, status: 200 }
+        );
+      }
+
+      requestKinds.push("window");
+      return new Response(JSON.stringify(createChatCompletionResponse({ content: "NO_UPDATE" })), {
+        headers: { "Content-Type": "application/json" },
+        status: 200
+      });
+    });
+    const service = createWindowRunService({
+      clock: { now: () => "2026-08-08T00:00:00.000Z" },
+      credentialStore,
+      createRulesSemanticHash: () => "legacy-base-hash",
+      fetch,
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      onRuntimeState: async () => {},
+      providerStore: createProviderStore(createProviderConfig(apiKeyRef)),
+      registerReport: () => {},
+      taskLogger: { append: vi.fn(async () => {}), setSecrets: vi.fn() } as any
+    });
+
+    const result = await service.runJobWindows({
+      artifacts,
+      job: createWindowRunJob({ skipAlreadyExtracted: true, templateIds: [template.id] })
+    });
+
+    expect(result).toMatchObject({ ok: true });
+
+    expect(requestKinds).toEqual(["window", "index"]);
+    await expect(fs.readFile(reportPath, "utf8")).resolves.toBe(reportContent);
+    const index = JSON.parse(
+      await fs.readFile(toReportCardIndexPath(projectRoot, template.fileName), "utf8")
+    ) as { cards: Array<{ cardName: string; summary: string }> };
+    expect(index.cards).toEqual([
+      expect.objectContaining({ cardName: "韩立", summary: "韩立是谨慎行事的修士。" })
+    ]);
+    const coverage = JSON.parse(
+      await fs.readFile(path.join(projectRoot, "metadata", "coverage", "coverage-index.json"), "utf8")
+    ) as { records: Array<{ windowHash: string }> };
+    expect(coverage.records).toHaveLength(2);
+  });
+
+  it("stops a legacy job after index bootstrap failure without starting a window pipeline or changing report coverage", async () => {
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-legacy-index-bootstrap-failure-"));
+    scratchDirs.push(projectRoot);
+    await writeSingleWindowText(projectRoot);
+    const template = createTemplate({ id: "template-1", name: "人物", fileName: "人物.md" });
+    const artifacts = createWindowArtifacts({ projectRoot, templates: [template] });
+    const reportContent = "### 韩立\n\n- 身份：修士\n";
+    const reportPath = path.join(projectRoot, "assets", "books", "book-1", "reports", template.fileName);
+    await fs.mkdir(path.dirname(reportPath), { recursive: true });
+    await fs.writeFile(reportPath, reportContent, "utf8");
+    await writeCoverageIndexForArtifacts({
+      artifacts,
+      projectRoot,
+      semanticHashForTemplate: () => "legacy-base-hash"
+    });
+    const coveragePath = path.join(projectRoot, "metadata", "coverage", "coverage-index.json");
+    const coverageBefore = await fs.readFile(coveragePath, "utf8");
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+    const apiKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-1",
+      apiKey: "sk-test"
+    });
+    const requestBodies: Record<string, unknown>[] = [];
+    const fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      requestBodies.push(body);
+      expect(body.tools ?? []).toEqual([]);
+      const serializedMessages = JSON.stringify(messagesOf(body));
+      expect(serializedMessages).not.toContain("主角整理旧资料");
+      return new Response(
+        JSON.stringify(createChatCompletionResponse({ content: "not-valid-json" })),
+        { headers: { "Content-Type": "application/json" }, status: 200 }
+      );
+    });
+    const service = createWindowRunService({
+      clock: { now: () => "2026-08-08T00:00:00.000Z" },
+      credentialStore,
+      createRulesSemanticHash: () => "legacy-base-hash",
+      fetch,
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      onRuntimeState: async () => {},
+      providerStore: createProviderStore(createProviderConfig(apiKeyRef)),
+      registerReport: () => {},
+      taskLogger: { append: vi.fn(async () => {}), setSecrets: vi.fn() } as any
+    });
+
+    const result = await service.runJobWindows({
+      artifacts,
+      job: createWindowRunJob({ skipAlreadyExtracted: true, templateIds: [template.id] })
+    });
+
+    expect(result.ok).toBe(false);
+    expect(requestBodies.length).toBeGreaterThan(0);
+    expect(requestBodies.every((body) => JSON.stringify(messagesOf(body)).includes("当前窗口小说证据"))).toBe(false);
+    await expect(fs.readFile(reportPath, "utf8")).resolves.toBe(reportContent);
+    await expect(fs.readFile(coveragePath, "utf8")).resolves.toBe(coverageBefore);
+    const index = JSON.parse(
+      await fs.readFile(toReportCardIndexPath(projectRoot, template.fileName), "utf8")
+    ) as { bootstrapFailure?: { code?: string } };
+    expect(index.bootstrapFailure?.code).toBe("INDEX_BOOTSTRAP_FAILED");
+  });
+
+  it("does not advance staged coverage when the pipeline has not completed with a consistent report index", async () => {
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-staged-runtime-gate-"));
+    scratchDirs.push(projectRoot);
+    await writeSingleWindowText(projectRoot);
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+    const apiKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-1",
+      apiKey: "sk-test"
+    });
+    const service = createWindowRunService({
+      clock: { now: () => "2026-08-08T00:00:00.000Z" },
+      credentialStore,
+      fetch: vi.fn(async () => {
+        throw new Error("legacy chat client must not be called for staged-card-v1");
+      }),
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      onRuntimeState: async () => {},
+      providerStore: createProviderStore(createProviderConfig(apiKeyRef)),
+      registerReport: () => {},
+      taskLogger: { append: vi.fn(async () => {}), setSecrets: vi.fn() } as any,
+      runStagedCardPipeline: async () => ({
+        status: "completed",
+        coverageOutcome: "no_update",
+        reportIndexConsistent: false
+      })
+    });
+
+    const result = await service.runJobWindows({
+      artifacts: createWindowArtifacts({
+        projectRoot,
+        templates: [createTemplate({ id: "template-1", name: "人物", fileName: "人物.md" })]
+      }),
+      job: {
+        ...createWindowRunJob({ templateIds: ["template-1"] }),
+        flowVersion: "staged-card-v1"
+      }
+    });
+
+    expect(result.ok).toBe(false);
+    await expect(
+      fs.readFile(path.join(projectRoot, "metadata", "coverage", "coverage-index.json"), "utf8")
+    ).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("keeps staged writes for the same book and report file serial while template batches run in parallel", async () => {
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-staged-runtime-lock-"));
+    scratchDirs.push(projectRoot);
+    await writeSingleWindowText(projectRoot);
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+    const apiKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-1",
+      apiKey: "sk-test"
+    });
+    const firstLockEntered = createDeferred();
+    const releaseWrites = createDeferred();
+    let runnerStarted = 0;
+    let activeWriteCount = 0;
+    let maxActiveWriteCount = 0;
+    const service = createWindowRunService({
+      clock: { now: () => "2026-08-08T00:00:00.000Z" },
+      credentialStore,
+      fetch: vi.fn(async () => {
+        throw new Error("legacy chat client must not be called for staged-card-v1");
+      }),
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      onRuntimeState: async () => {},
+      providerStore: createProviderStore(createProviderConfig(apiKeyRef)),
+      registerReport: () => {},
+      taskLogger: { append: vi.fn(async () => {}), setSecrets: vi.fn() } as any,
+      runStagedCardPipeline: async (input) => {
+        runnerStarted += 1;
+        await input.withReportLock!(async () => {
+          activeWriteCount += 1;
+          maxActiveWriteCount = Math.max(maxActiveWriteCount, activeWriteCount);
+          firstLockEntered.resolve();
+          await releaseWrites.promise;
+          activeWriteCount -= 1;
+        });
+        return {
+          status: "completed",
+          coverageOutcome: "no_update",
+          reportIndexConsistent: true
+        };
+      }
+    });
+
+    const runPromise = service.runJobWindows({
+      artifacts: createWindowArtifacts({
+        projectRoot,
+        templates: [
+          createTemplate({ id: "template-1", name: "人物", fileName: "同一报告.md" }),
+          createTemplate({ id: "template-2", name: "关系", fileName: "同一报告.md" })
+        ]
+      }),
+      job: {
+        ...createWindowRunJob({
+          templateBatchSize: 1,
+          templateIds: ["template-1", "template-2"]
+        }),
+        flowVersion: "staged-card-v1"
+      }
+    });
+
+    await firstLockEntered.promise;
+    await vi.waitFor(() => expect(runnerStarted).toBe(2));
+    expect(maxActiveWriteCount).toBe(1);
+    releaseWrites.resolve();
+    await expect(runPromise).resolves.toMatchObject({ ok: true });
+    expect(maxActiveWriteCount).toBe(1);
+  });
 });
 
 describe("window run Runtime facade controls", () => {
@@ -5291,6 +6425,7 @@ function createProviderConfig(
   apiKeyRef: ApiKeyRef,
   input: {
     baseUrl?: string;
+    contextWindow?: number;
     displayName?: string;
     id?: string;
     modelId?: string;
@@ -5305,7 +6440,15 @@ function createProviderConfig(
     kind: "openai-compatible" as const,
     baseUrl: input.baseUrl ?? "https://mock.local/v1",
     apiKeyRef,
-    models: [{ id: modelId, displayName: modelId, enabled: true, isDefault: true }],
+    models: [
+      {
+        id: modelId,
+        displayName: modelId,
+        enabled: true,
+        isDefault: true,
+        ...(input.contextWindow === undefined ? {} : { contextWindow: input.contextWindow })
+      }
+    ],
     enabled: true
   };
 }
@@ -5541,22 +6684,28 @@ async function runWindowWithMockToolCall(input: {
 
 async function writeCoverageIndexForArtifacts(input: {
   artifacts: ReturnType<typeof createWindowArtifacts>;
+  coveredWindowIds?: readonly string[];
   projectRoot: string;
   semanticHashForTemplate(templateId: string): string;
 }): Promise<void> {
-  const records = input.artifacts.runtimeWindowManifest.windows.flatMap((window) =>
-    input.artifacts.templates.map((template) => ({
-      bookId: input.artifacts.book.id,
-      templateId: template.id,
-      outputFileName: template.fileName,
-      templateHash: createTemplatePromptHashForTest(template),
-      windowHash: window.windowHash,
-      rulesSemanticHash: input.semanticHashForTemplate(template.id),
-      submittedChapterRange: window.submittedChapterRange,
-      status: "written" as const,
-      updatedAt: "2026-07-01T00:00:00.000Z"
-    }))
+  const coveredWindowIds = new Set(
+    input.coveredWindowIds ?? input.artifacts.runtimeWindowManifest.windows.map((window) => window.windowId)
   );
+  const records = input.artifacts.runtimeWindowManifest.windows
+    .filter((window) => coveredWindowIds.has(window.windowId))
+    .flatMap((window) =>
+      input.artifacts.templates.map((template) => ({
+        bookId: input.artifacts.book.id,
+        templateId: template.id,
+        outputFileName: template.fileName,
+        templateHash: createTemplatePromptHashForTest(template),
+        windowHash: window.windowHash,
+        rulesSemanticHash: input.semanticHashForTemplate(template.id),
+        submittedChapterRange: window.submittedChapterRange,
+        status: "written" as const,
+        updatedAt: "2026-07-01T00:00:00.000Z"
+      }))
+    );
   const indexPath = path.join(input.projectRoot, "metadata", "coverage", "coverage-index.json");
   await fs.mkdir(path.dirname(indexPath), { recursive: true });
   await fs.writeFile(indexPath, `${JSON.stringify({ version: 1, records }, null, 2)}\n`, "utf8");

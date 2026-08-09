@@ -2,7 +2,15 @@ import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { getDefaultConfig, getProviderPresets } from "@novel-extractor/config";
+import {
+  LEGACY_DIRECT_FLOW_VERSION,
+  STAGED_CARD_FLOW_VERSION,
+  getDefaultConfig,
+  getProviderPresets,
+  type ExtractionFlowVersion,
+  type StagedCardBoundaryProfile,
+  type StagedCardFlowDefaults
+} from "@novel-extractor/config";
 import type { Book, Clock, IdGenerator, Project, ReportAsset } from "@novel-extractor/domain";
 import {
   buildTemplatePromptProfile,
@@ -44,9 +52,11 @@ import {
   getEnabledToolDefinitions,
   normalizeToolArgumentsForSchema,
   parseConcatenatedJsonObjectString,
+  reportCardMergeToolNames,
   ToolExecutionError,
   validateToolArguments,
-  type BashTeardownResult
+  type BashTeardownResult,
+  type ReportCardChangeExecutionScope
 } from "@novel-extractor/tools";
 import type { TemplateDto } from "../shared/ipcTypes";
 import { createBatchOutcomeTracker, type BatchOutcome, type BatchOutcomeTracker } from "./batchOutcomeTracker";
@@ -62,6 +72,7 @@ import type {
 import type { MainProviderStore } from "./providerStore";
 import {
   loadReportCoverageIndex,
+  type CoverageOutcomeStatus,
   type ReportCoverageIndexStore,
   type ReportCoverageTarget
 } from "./reportCoverageIndex";
@@ -85,8 +96,23 @@ import {
   createTaskTextLogger,
   replaceWindowTextReferencesForTaskLog,
   serializeModelRequestForTaskLog,
+  serializeStagedModelRequestForTaskLog,
   type TaskTextLogger
 } from "./taskTextLogger";
+import type { StagedContextManifest } from "./stagedCardPrompts";
+import {
+  calculateStagedModelInputBudgetChars,
+  ensureStagedCardReportIndex,
+  extractStagedCardArtifact,
+  runStagedCardPipeline as runStagedCardPipelineDefault,
+  StagedCardPipelineError,
+  type StagedCardMergeToolExecutionInput,
+  type StagedCardPipelineInput,
+  type StagedCardPipelineModelRequest,
+  type StagedCardPipelineModelResponse,
+  type StagedCardPipelineResult,
+  type StagedCardReportIndexChangeEvent
+} from "./stagedCardPipeline";
 import {
   BASH_TOOL_SCOPE_DENIED_MESSAGE,
   classifyToolLoopRoundReason,
@@ -101,6 +127,11 @@ import {
 interface WindowRunJobInput {
   id: string;
   bookId: string;
+  /**
+   * Older persisted jobs predate the flow snapshot.  Keep this optional at
+   * the service boundary so they continue through the legacy path.
+   */
+  flowVersion?: ExtractionFlowVersion;
   input: {
     modelId: string;
     modelSelectionMode?: "explicit" | "auto";
@@ -121,11 +152,38 @@ export interface WindowRunArtifacts {
   templates: TemplateDto[];
 }
 
+/**
+ * Runtime-owned adapter boundary for the staged pipeline.  Keeping the UI
+ * runtime concerns here makes the pipeline independently testable, while the
+ * runtime remains responsible for provider usage, task control and report
+ * registration.
+ */
+export type StagedCardPipelineRuntimeInput = StagedCardPipelineInput;
+
+/**
+ * Keep injection tests focused on the runtime-owned completion gate.  The
+ * concrete pipeline returns a richer object which is structurally compatible;
+ * the broader consistency flag lets tests prove that an unsafe result is not
+ * allowed to create coverage.
+ */
+export interface StagedCardPipelineRuntimeResult {
+  status: StagedCardPipelineResult["status"];
+  coverageOutcome: StagedCardPipelineResult["coverageOutcome"];
+  reportIndexConsistent: boolean;
+}
+
+export type StagedCardPipelineRunner = (
+  input: StagedCardPipelineRuntimeInput
+) => Promise<StagedCardPipelineRuntimeResult>;
+
 export interface WindowRunServiceOptions {
   clock: Clock;
   monotonicNow?: () => number;
   credentialStore: MemoryCredentialStore;
-  createRulesSemanticHash?: (templates: readonly TemplateDto[]) => string;
+  createRulesSemanticHash?: (
+    templates: readonly TemplateDto[],
+    flowVersion?: ExtractionFlowVersion
+  ) => string;
   fetch?: FetchLike;
   findExistingReport(input: { bookId: string; fileName: string }): ReportAsset | undefined;
   idGenerator: IdGenerator;
@@ -137,6 +195,10 @@ export interface WindowRunServiceOptions {
   onRuntimeState(state: JobRuntimeState): Promise<void> | void;
   providerStore: MainProviderStore;
   registerReport(input: { path: string; report: ReportAsset }): Promise<void> | void;
+  /** Allows a runtime integration test to replace the pure staged coordinator. */
+  runStagedCardPipeline?: StagedCardPipelineRunner;
+  /** Includes staged messages/provider bodies in task logs; compact manifests remain the default. */
+  includeDetailedStagedRequestBody?: boolean;
   taskLogger?: TaskTextLogger;
   enabledToolNames?: readonly string[];
   templateBatchFailureRetryIntervalMs?: number;
@@ -213,6 +275,7 @@ const REPORT_CONTENT_INTERNAL_METADATA_PATTERNS: ReadonlyArray<{
 ];
 const REPORT_CONTENT_WINDOW_FILE_IDENTIFIER_PATTERN = /\bwindow-\d{4}\b/iu;
 const REPORT_CONTENT_DRAFT_OR_TEMPLATE_STATUS_PATTERN = /状态：\s*(?:草案|模板)/u;
+const stagedReportLocksByKey = new Map<string, Promise<void>>();
 
 interface BashSandbox {
   env: NodeJS.ProcessEnv;
@@ -241,6 +304,7 @@ type WindowRunJobContext = {
   batchCoverageIndex?: ReportCoverageIndexStore;
   batchCoverageRelativePath?: string;
   rulesSemanticHashByTemplateId: Map<string, string>;
+  legacyRulesSemanticHashByTemplateId?: Map<string, string>;
   coverageSummary: {
     skippedWindowCount: number;
     processedWindowCount: number;
@@ -283,11 +347,13 @@ interface RuntimeChatClient {
   chatCompletion(input: {
     messages: ChatCompletionMessage[];
     tools: ToolDefinition[];
+    beforeCandidateAttempt?: () => void | Promise<void>;
     onRequestPrepared?: (snapshot: PreparedChatCompletionRequest) => void | Promise<void>;
     onTokenPlanWait?: (delayMs: number) => void | Promise<void>;
     waitForTokenPlan?: (delayMs: number) => Promise<void>;
   }): Promise<ChatCompletionResult>;
   currentCandidate(): ModelFallbackCandidate;
+  contextWindowTokens(): number | undefined;
   resolveTokenPlanRetryDelay(error: unknown): Promise<number | undefined>;
 }
 
@@ -410,6 +476,143 @@ function createRulesSemanticHash(templates: readonly TemplateDto[]): string {
       templateHash: createTemplatePromptHash(template)
     }))
   });
+}
+
+const STAGED_MERGE_TOOL_SCHEMA_CHARS = Math.max(
+  ...Object.values(DEFAULT_CONFIG.stagedCardFlowDefaults.stageToolNames.merge).map((names) =>
+    Array.from(JSON.stringify(getEnabledToolDefinitions([...names]).map(toLlmToolDefinition))).length
+  )
+);
+
+/** Historical v3 coverage payload. Do not treat this as the active capacity policy. */
+const STAGED_CARD_COVERAGE_HASH_COMPATIBILITY_PROMPT_CONTRACT = {
+  version: 3,
+  extract: ["current-window-evidence-only", "json-candidate-cards", "no-tools"],
+  index: ["report-cards-only", "truncate-oversized-single-field-to-budget", "no-raw-novel-text", "no-tools"],
+  match: ["one-candidate-plus-complete-index", "no-raw-novel-text", "no-tools"],
+  merge: ["one-candidate", "matched-cards-or-current-fields-only", "card-write-tool-only"],
+  repair: ["structured-output-only", "aggregate-all-validation-errors", "no-raw-novel-text"]
+} as const;
+
+/**
+ * Coverage hashes are durable resume identities, not capacity settings. Keep
+ * the v3 payload byte-compatible so changing the operational interaction cap
+ * does not make an existing job restart from its first window.
+ */
+const STAGED_CARD_COVERAGE_HASH_COMPATIBILITY_DEFAULTS = {
+  summaryTargetChars: 80,
+  summaryMaxChars: 99,
+  extractionPromptBudgetChars: 48_000,
+  indexPromptBudgetChars: 50_000,
+  indexFieldTruncationThresholdChars: 50_000,
+  matchPromptBudgetChars: 48_000,
+  mergePromptBudgetChars: 64_000,
+  responseReserveChars: 8_000,
+  wholeCardMergeMaxChars: 40_000,
+  fieldBatchTargetChars: 16_000,
+  fieldBatchMaxChars: 20_000,
+  mergeContextMaxInputRatio: 0.6,
+  maxStructuredCorrectionRounds: 3,
+  mergeContextOverflowStrategy: "field-batches",
+  oversizedSingleFieldStrategy: "fail-field",
+  defaultCardBoundaryProfile: {
+    cardHeadingLevel: 3,
+    fieldStrategy: "markdown-fields"
+  },
+  cardBoundaryProfileOverrides: {
+    "[报告]角色修炼历程.md": {
+      cardHeadingLevel: 3,
+      fieldStrategy: "level-four-sections"
+    }
+  },
+  stageToolNames: {
+    extract: [],
+    index: [],
+    match: [],
+    merge: ["apply_report_card_changes"]
+  }
+} as const;
+
+function resolveFlowVersion(job: WindowRunJobInput): ExtractionFlowVersion {
+  return job.flowVersion ?? LEGACY_DIRECT_FLOW_VERSION;
+}
+
+function createStagedRulesSemanticHash(baseHash: string): string {
+  return sha256Json({
+    baseHash,
+    flowVersion: STAGED_CARD_FLOW_VERSION,
+    stagePromptRules: STAGED_CARD_COVERAGE_HASH_COMPATIBILITY_PROMPT_CONTRACT,
+    stagedCardFlowDefaults: STAGED_CARD_COVERAGE_HASH_COMPATIBILITY_DEFAULTS
+  });
+}
+
+function createRulesSemanticHashForFlow(input: {
+  createBaseHash: (templates: readonly TemplateDto[], flowVersion?: ExtractionFlowVersion) => string;
+  flowVersion: ExtractionFlowVersion;
+  templates: readonly TemplateDto[];
+}): string {
+  const baseHash = input.createBaseHash(input.templates, input.flowVersion);
+  return input.flowVersion === STAGED_CARD_FLOW_VERSION
+    ? createStagedRulesSemanticHash(baseHash)
+    : baseHash;
+}
+
+type StagedContextBudget = {
+  contextWindowTokens: number;
+  estimatedCharsPerToken: number;
+  budgetSource: "model_context_window" | "configured_model_interaction_limit_fallback";
+};
+
+function resolveStagedContextBudget(contextWindowTokens: number | undefined): StagedContextBudget {
+  if (
+    typeof contextWindowTokens === "number" &&
+    Number.isSafeInteger(contextWindowTokens) &&
+    contextWindowTokens > 0
+  ) {
+    return {
+      contextWindowTokens,
+      estimatedCharsPerToken: 1.5,
+      budgetSource: "model_context_window"
+    };
+  }
+
+  const staged = DEFAULT_CONFIG.stagedCardFlowDefaults;
+  return {
+    contextWindowTokens: Math.max(1, Math.ceil(staged.modelInteractionMaxChars / (1.5 * 0.6))),
+    estimatedCharsPerToken: 1.5,
+    budgetSource: "configured_model_interaction_limit_fallback"
+  };
+}
+
+function resolveStagedBoundaryProfile(outputFileName: string): StagedCardBoundaryProfile {
+  const staged = DEFAULT_CONFIG.stagedCardFlowDefaults;
+  const configured = staged.cardBoundaryProfileOverrides[outputFileName] ?? staged.defaultCardBoundaryProfile;
+  return {
+    cardHeadingLevel: configured.cardHeadingLevel,
+    fieldStrategy: configured.fieldStrategy
+  };
+}
+
+async function withStagedReportWriteLock<T>(
+  key: string,
+  action: () => Promise<T>
+): Promise<T> {
+  const previous = stagedReportLocksByKey.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  stagedReportLocksByKey.set(key, current);
+
+  try {
+    await previous.catch(() => undefined);
+    return await action();
+  } finally {
+    release();
+    if (stagedReportLocksByKey.get(key) === current) {
+      stagedReportLocksByKey.delete(key);
+    }
+  }
 }
 
 function createCoverageTarget(input: {
@@ -626,6 +829,26 @@ function createWindowCoverageTargets(input: {
         template
       })
     };
+  });
+}
+
+function isCoveredWithLegacyFlowFallback(input: {
+  coverageIndex: ReportCoverageIndexStore;
+  legacyRulesSemanticHash?: string;
+  target: ReportCoverageTarget;
+}): boolean {
+  if (input.coverageIndex.isCovered(input.target)) {
+    return true;
+  }
+  if (
+    !input.legacyRulesSemanticHash ||
+    input.legacyRulesSemanticHash === input.target.rulesSemanticHash
+  ) {
+    return false;
+  }
+  return input.coverageIndex.isCovered({
+    ...input.target,
+    rulesSemanticHash: input.legacyRulesSemanticHash
   });
 }
 
@@ -2841,6 +3064,237 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
     return report;
   }
 
+  function getStagedToolDefinitions(request: StagedCardPipelineModelRequest): ToolDefinition[] {
+    const configuredToolNames =
+      request.stage === "repair"
+        ? []
+        : request.stage === "merge"
+          ? [...DEFAULT_CONFIG.stagedCardFlowDefaults.stageToolNames.merge[request.context.manifest.mergeMode!]]
+          : [...DEFAULT_CONFIG.stagedCardFlowDefaults.stageToolNames[request.stage]];
+    if (
+      request.toolNames.length !== configuredToolNames.length ||
+      request.toolNames.some((name, index) => name !== configuredToolNames[index])
+    ) {
+      throw new Error(
+        `staged ${request.stage} stage received a tool list outside the configured whitelist`
+      );
+    }
+    return getEnabledToolDefinitions([...request.toolNames]).map(toLlmToolDefinition);
+  }
+
+  async function appendStagedContextManifest(input: {
+    batch: TemplateBatchRuntimeBatch;
+    batchLogger: TaskTextLogger;
+    contextBudget: StagedContextBudget;
+    flowVersion: ExtractionFlowVersion;
+    manifest: StagedContextManifest;
+    outputFileName: string;
+  }): Promise<void> {
+    await input.batchLogger.append(
+      ["大模型请求", "上下文清单"],
+      serializeStagedModelRequestForTaskLog({
+        manifest: input.manifest,
+        metadata: {
+          流程版本: input.flowVersion,
+          批次ID: input.batch.batchId,
+          阶段: input.manifest.stage,
+          窗口ID: input.manifest.windowId,
+          模板ID: input.manifest.templateId,
+          输出文件: input.outputFileName,
+          上下文预算来源: input.contextBudget.budgetSource
+        }
+      })
+    );
+  }
+
+  async function appendReportCardIndexChangeLog(input: {
+    batchLogger: TaskTextLogger;
+    event: StagedCardReportIndexChangeEvent;
+  }): Promise<void> {
+    await input.batchLogger.append(["上下文", "报告卡索引变更"], {
+      操作: input.event.changeKind === "created" ? "新建" : "更新",
+      模板ID: input.event.templateId,
+      输出文件: input.event.outputFileName,
+      当前卡片数: input.event.cardCount,
+      本次新增或重评卡片数: input.event.summaryReevaluatedCardIds.length,
+      索引状态: input.event.status
+    });
+  }
+
+  function createStagedRuntimeModelAdapter(input: {
+    batch: TemplateBatchRuntimeBatch;
+    batchLogger: TaskTextLogger;
+    chatClient: RuntimeChatClient;
+    contextBudget: StagedContextBudget;
+    flowVersion: ExtractionFlowVersion;
+    job: WindowRunJobInput;
+    windowId: string;
+    windowLabel: string;
+    waitForRequestRetry?(delayMs: number): Promise<void>;
+  }): {
+    getUsage(): TokenUsage;
+    model: StagedCardPipelineInput["model"];
+  } {
+    let usage = { ...EMPTY_USAGE };
+
+    return {
+      getUsage() {
+        return { ...usage };
+      },
+      model: {
+        async complete(request): Promise<StagedCardPipelineModelResponse> {
+          const toolDefinitions = getStagedToolDefinitions(request);
+          const requestCandidate = input.chatClient.currentCandidate();
+          const secrets = await getReportRedactionSecrets(requestCandidate.providerConfigId);
+          input.batchLogger.setSecrets(secrets);
+          const completion = await input.chatClient.chatCompletion({
+            messages: request.context.messages,
+            tools: toolDefinitions,
+            beforeCandidateAttempt: () => {
+              const currentBudget = resolveStagedContextBudget(input.chatClient.contextWindowTokens());
+              const toolSchemaChars = toolDefinitions.length === 0
+                ? 0
+                : Array.from(JSON.stringify(toolDefinitions)).length;
+              const budgetChars = calculateStagedModelInputBudgetChars({
+                defaults: DEFAULT_CONFIG.stagedCardFlowDefaults,
+                contextBudget: {
+                  contextWindowTokens: currentBudget.contextWindowTokens,
+                  estimatedCharsPerToken: currentBudget.estimatedCharsPerToken,
+                  toolSchemaChars
+                },
+                estimatedOutputChars: request.context.manifest.estimatedOutputChars,
+                toolSchemaChars
+              });
+              if (request.context.manifest.inputChars > budgetChars) {
+                throw new StagedCardPipelineError(
+                  "MODEL_INTERACTION_CONTEXT_BUDGET_EXCEEDED",
+                  "staged request no longer fits the active fallback model or unified interaction limit"
+                );
+              }
+            },
+            onTokenPlanWait: async (nextRetryDelayMs) => {
+              await input.batchLogger.append(["错误", "批次重试"], {
+                批次ID: input.batch.batchId,
+                窗口ID: input.windowId,
+                窗口: input.windowLabel,
+                阶段: request.stage,
+                错误: "MiniMax Token Plan 额度已用尽，等待额度窗口重置",
+                下次重试延迟毫秒: nextRetryDelayMs,
+                上下文字符数: request.context.manifest.inputChars
+              });
+            },
+            onRequestPrepared: async (snapshot) => {
+              const preparedCandidate = input.chatClient.currentCandidate();
+              const preparedBudget = resolveStagedContextBudget(input.chatClient.contextWindowTokens());
+              await input.batchLogger.append(
+                ["大模型请求", "ProviderBody"],
+                serializeStagedModelRequestForTaskLog({
+                  manifest: request.context.manifest,
+                  metadata: {
+                    流程版本: input.flowVersion,
+                    批次ID: input.batch.batchId,
+                    阶段: request.stage,
+                    供应商: preparedCandidate.providerDisplayName,
+                    模型: preparedCandidate.modelId,
+                    协议: snapshot.apiFormat,
+                    请求URL: snapshot.url,
+                    窗口ID: input.windowId,
+                    窗口: input.windowLabel,
+                    上下文预算来源: preparedBudget.budgetSource
+                  },
+                  messages: request.context.messages,
+                  providerBody: snapshot.body,
+                  includeDetailedBody: options.includeDetailedStagedRequestBody === true
+                })
+              );
+            },
+            waitForTokenPlan: (delayMs) =>
+              waitForTokenPlanReset(input.job.id, delayMs, input.waitForRequestRetry)
+          });
+          const usageDelta = mapUsage(completion.normalizedUsage);
+          usage = addUsage(usage, usageDelta);
+          await input.batchLogger.append(["大模型返回"], {
+            阶段: request.stage,
+            正文: redactSecrets(completion.content, secrets),
+            工具调用: redactJsonValue(completion.toolCalls, secrets),
+            Token使用: usageDelta
+          });
+          return {
+            content: completion.content,
+            toolCalls: completion.toolCalls.map((toolCall, index) => ({
+              id: toolCall.id || `staged-${request.stage}-${index + 1}`,
+              name: toolCall.name,
+              arguments: toolCall.arguments
+            })),
+            usage: {
+              promptTokens: usageDelta.inputTokens,
+              completionTokens: usageDelta.outputTokens,
+              totalTokens: usageDelta.totalTokens
+            }
+          };
+        }
+      }
+    };
+  }
+
+  function createStagedMergeToolExecutor(input: {
+    artifacts: WindowRunArtifacts;
+    batchLogger: TaskTextLogger;
+    chatClient: RuntimeChatClient;
+    reportRelativePath: string;
+    template: TemplateDto;
+  }): StagedCardPipelineInput["executeMergeTool"] {
+    return async ({ toolCall, scope, prepareReceipt }: StagedCardMergeToolExecutionInput) => {
+      const requestCandidate = input.chatClient.currentCandidate();
+      const secrets = await getReportRedactionSecrets(requestCandidate.providerConfigId);
+      input.batchLogger.setSecrets(secrets);
+      await input.batchLogger.append(["工具调用", toolCall.name], {
+        候选卡片ID: scope.candidateId,
+        合并模式: scope.mergeMode,
+        ...(scope.batchId === undefined ? {} : { 字段批次ID: scope.batchId }),
+        工具调用ID: toolCall.id,
+        模型原始输入: redactJsonValue(toolCall.arguments, secrets)
+      });
+
+      if (!reportCardMergeToolNames(scope.mergeMode).some((name) => name === toolCall.name)) {
+        throw new ToolExecutionError(
+          `staged merge does not permit ${toolCall.name} for ${scope.mergeMode}`,
+          "UNKNOWN_TOOL"
+        );
+      }
+
+      const reportCardChangeScope: ReportCardChangeExecutionScope = {
+        ...scope,
+        reportRelativePath: input.reportRelativePath
+      };
+      try {
+        const result = await executeBuiltinFileTool(toolCall.name, toolCall.arguments, {
+          projectRoot: input.artifacts.project.rootPath,
+          reportsRoot: toReportsRoot(input.artifacts),
+          allowedReportFileNames: [input.template.fileName],
+          reportCardChangeScope,
+          onReportCardChangePrepared: prepareReceipt
+        });
+        await input.batchLogger.append(["工具返回", toolCall.name], {
+          候选卡片ID: scope.candidateId,
+          合并模式: scope.mergeMode,
+          ...(scope.batchId === undefined ? {} : { 字段批次ID: scope.batchId }),
+          返回: redactSecrets(result, secrets)
+        });
+        return result;
+      } catch (error) {
+        await input.batchLogger.append(["工具返回", toolCall.name], {
+          候选卡片ID: scope.candidateId,
+          合并模式: scope.mergeMode,
+          ...(scope.batchId === undefined ? {} : { 字段批次ID: scope.batchId }),
+          错误: toSafeErrorMessage(error, secrets),
+          错误代码: error instanceof ToolExecutionError ? error.code : undefined
+        });
+        throw error;
+      }
+    };
+  }
+
   async function executeWindowToolLoop(input: {
     artifacts: WindowRunArtifacts;
     batchIndex: number;
@@ -3567,6 +4021,12 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
       currentCandidate() {
         return currentCandidate;
       },
+      contextWindowTokens() {
+        const { provider } = registry.resolveModelRef(
+          `${currentCandidate.providerConfigId}/${currentCandidate.modelId}`
+        );
+        return provider.models.find((model) => model.id === currentCandidate.modelId)?.contextWindow;
+      },
       async resolveTokenPlanRetryDelay(error) {
         return options.tokenPlanWaitGate?.recordFailure(
           currentTokenPlanWaitContext(),
@@ -3588,6 +4048,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
             }
             continue;
           }
+          await chatInput.beforeCandidateAttempt?.();
           try {
             return await client.chatCompletion({
               providerId: currentCandidate.providerConfigId,
@@ -3657,9 +4118,30 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
       corruptionStrategy: COVERAGE_INDEX_DEFAULTS.corruptionStrategy
     });
     const createRulesHash = options.createRulesSemanticHash ?? createRulesSemanticHash;
+    const flowVersion = resolveFlowVersion(input.job);
     const rulesSemanticHashByTemplateId = new Map(
-      input.artifacts.templates.map((template) => [template.id, createRulesHash([template])])
+      input.artifacts.templates.map((template) => [
+        template.id,
+        createRulesSemanticHashForFlow({
+          createBaseHash: createRulesHash,
+          flowVersion,
+          templates: [template]
+        })
+      ])
     );
+    const legacyRulesSemanticHashByTemplateId =
+      flowVersion === STAGED_CARD_FLOW_VERSION
+        ? new Map(
+            input.artifacts.templates.map((template) => [
+              template.id,
+              createRulesSemanticHashForFlow({
+                createBaseHash: createRulesHash,
+                flowVersion: LEGACY_DIRECT_FLOW_VERSION,
+                templates: [template]
+              })
+            ])
+          )
+        : undefined;
     const coveragePlanByWindowId = new Map<string, WindowCoveragePlan>();
     let skippedWindowCount = 0;
     let skippedTemplateTargetCount = 0;
@@ -3673,13 +4155,17 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         rulesSemanticHashByTemplateId
       });
       const skippedCoverageTargets = input.job.input.skipAlreadyExtracted
-        ? coverageTargets.filter(({ target }) => globalCoverageIndex.isCovered(target))
+        ? coverageTargets.filter(({ template, target }) =>
+            isCoveredWithLegacyFlowFallback({
+              coverageIndex: globalCoverageIndex,
+              legacyRulesSemanticHash: legacyRulesSemanticHashByTemplateId?.get(template.id),
+              target
+            })
+          )
         : [];
-      const skippedOutputFileNames = new Set(
-        skippedCoverageTargets.map(({ template }) => template.fileName)
-      );
+      const skippedTemplateIds = new Set(skippedCoverageTargets.map(({ template }) => template.id));
       const templatesToProcess = input.artifacts.templates.filter(
-        (template) => !skippedOutputFileNames.has(template.fileName)
+        (template) => !skippedTemplateIds.has(template.id)
       );
 
       coveragePlanByWindowId.set(manifestWindow.windowId, {
@@ -3699,6 +4185,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
     return {
       globalCoverageIndex,
       rulesSemanticHashByTemplateId,
+      legacyRulesSemanticHashByTemplateId,
       coverageSummary: {
         skippedWindowCount,
         processedWindowCount: input.totalWindowCount - skippedWindowCount,
@@ -3715,6 +4202,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
     batchCoverageRelativePath: string;
     globalCoverageIndex: ReportCoverageIndexStore;
     job: WindowRunJobInput;
+    legacyRulesSemanticHashByTemplateId?: Map<string, string>;
     rulesSemanticHashByTemplateId: Map<string, string>;
     totalWindowCount: number;
   }): Promise<BatchWindowRunJobContext> {
@@ -3736,11 +4224,17 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         rulesSemanticHashByTemplateId: input.rulesSemanticHashByTemplateId
       });
       const skippedCoverageTargets = input.job.input.skipAlreadyExtracted
-        ? coverageTargets.filter(({ target }) => input.globalCoverageIndex.isCovered(target))
+        ? coverageTargets.filter(({ template, target }) =>
+            isCoveredWithLegacyFlowFallback({
+              coverageIndex: input.globalCoverageIndex,
+              legacyRulesSemanticHash: input.legacyRulesSemanticHashByTemplateId?.get(template.id),
+              target
+            })
+          )
         : [];
-      const skippedOutputFileNames = new Set(skippedCoverageTargets.map(({ template }) => template.fileName));
+      const skippedTemplateIds = new Set(skippedCoverageTargets.map(({ template }) => template.id));
       const templatesToProcess = input.artifacts.templates.filter(
-        (template) => !skippedOutputFileNames.has(template.fileName)
+        (template) => !skippedTemplateIds.has(template.id)
       );
 
       coveragePlanByWindowId.set(manifestWindow.windowId, {
@@ -3762,6 +4256,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
       batchCoverageIndex,
       batchCoverageRelativePath: input.batchCoverageRelativePath,
       rulesSemanticHashByTemplateId: input.rulesSemanticHashByTemplateId,
+      legacyRulesSemanticHashByTemplateId: input.legacyRulesSemanticHashByTemplateId,
       coverageSummary: {
         skippedWindowCount,
         processedWindowCount: input.totalWindowCount - skippedWindowCount,
@@ -3813,12 +4308,15 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
     batchLogger: TaskTextLogger;
     manifestWindow: RuntimeWindowManifestWindow;
     outcome: BatchOutcome;
+    templateId?: string;
   }): Promise<boolean> {
     if (input.outcome.status !== "written" && input.outcome.status !== "no_update") {
       return false;
     }
 
-    const template = input.artifacts.templates.find((candidate) => candidate.fileName === input.outcome.outputFileName);
+    const template = input.templateId
+      ? input.artifacts.templates.find((candidate) => candidate.id === input.templateId)
+      : input.artifacts.templates.find((candidate) => candidate.fileName === input.outcome.outputFileName);
     if (!template) {
       return false;
     }
@@ -3860,6 +4358,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
     waitForInWindowRetry(ms: number): Promise<void>;
     waitForRunPermission(): Promise<void>;
     shouldAbort(): TemplateBatchPipelineAbortError | null;
+    recordAuxiliaryUsage(usage: TokenUsage): Promise<void>;
     recordProgress(progress: TemplateBatchPipelineProcessResult): Promise<void>;
     rememberFatalStop(error: unknown): void;
     wakeAllWaiters(): void;
@@ -4229,6 +4728,13 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
       waitForInWindowRetry,
       waitForRunPermission,
       shouldAbort,
+      async recordAuxiliaryUsage(auxiliaryUsage) {
+        if (!state) {
+          return;
+        }
+        state.usage = addUsage(state.usage, auxiliaryUsage);
+        await saveState();
+      },
       async recordProgress(progress) {
         if (!state) {
           return;
@@ -4661,6 +5167,256 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
     }
   }
 
+  async function runStagedManifestWindowTemplateBatch(input: {
+    artifacts: WindowRunArtifacts;
+    batch: TemplateBatchRuntimeBatch;
+    batchContext: BatchWindowRunJobContext;
+    batchLogger: TaskTextLogger;
+    chatClient: RuntimeChatClient;
+    job: WindowRunJobInput;
+    manifestWindow: RuntimeWindowManifestWindow;
+    shouldAbort(): unknown;
+    totalWindowCount: number;
+    waitForRequestRetry?(delayMs: number): Promise<void>;
+    waitForRunPermission(): Promise<void>;
+  }): Promise<TemplateBatchPipelineProcessResult> {
+    const coveragePlan = input.batchContext.coveragePlanByWindowId.get(input.manifestWindow.windowId);
+    if (!coveragePlan) {
+      throw new Error(`Missing coverage plan for window ${input.manifestWindow.windowId}`);
+    }
+
+    if (coveragePlan.templatesToProcess.length === 0) {
+      await input.batchLogger.append(["上下文", "覆盖索引跳过窗口"], {
+        批次ID: input.batch.batchId,
+        窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
+        窗口文件: input.manifestWindow.fileName,
+        流程版本: STAGED_CARD_FLOW_VERSION
+      });
+      return {
+        completedTemplateTargetCount: input.batch.templates.length,
+        skippedTemplateTargetCount: input.batch.templates.length,
+        executedTemplateTargetCount: 0,
+        usage: { ...EMPTY_USAGE }
+      };
+    }
+
+    await options.taskLogger?.append(
+      ["简要流程", "执行中"],
+      createBatchBriefLogValue({
+        batch: input.batch,
+        manifestWindow: input.manifestWindow,
+        templates: coveragePlan.templatesToProcess,
+        totalWindowCount: input.totalWindowCount
+      })
+    );
+
+    const rawNovelText = await readWindowText(input.artifacts.project, input.manifestWindow);
+    const contextBudget = resolveStagedContextBudget(input.chatClient.contextWindowTokens());
+    const reportRelativeRoot = toReportsRoot(input.artifacts);
+    let usage = { ...EMPTY_USAGE };
+    let coverageRecordCount = 0;
+
+    for (const template of coveragePlan.templatesToProcess) {
+      await input.waitForRunPermission();
+      const abort = input.shouldAbort();
+      if (abort) {
+        throw abort;
+      }
+
+      const promptProfile = buildTemplatePromptProfile({
+        defaults: TEMPLATE_PROMPT_PROFILE_DEFAULTS,
+        template: {
+          id: template.id,
+          name: template.name,
+          fileName: template.fileName,
+          body: template.body
+        },
+        templateHash: createTemplatePromptHash(template)
+      });
+      const reportPath = path.join(reportRelativeRoot, template.fileName);
+      const reportRelativePath = path.relative(input.artifacts.project.rootPath, reportPath).replace(/\\/gu, "/");
+      const rulesSemanticHash = input.batchContext.rulesSemanticHashByTemplateId.get(template.id);
+      if (!rulesSemanticHash) {
+        throw new Error(`Missing rules semantic hash for staged template ${template.id}`);
+      }
+      const modelAdapter = createStagedRuntimeModelAdapter({
+        batch: input.batch,
+        batchLogger: input.batchLogger,
+        chatClient: input.chatClient,
+        contextBudget,
+        flowVersion: STAGED_CARD_FLOW_VERSION,
+        job: input.job,
+        windowId: input.manifestWindow.windowId,
+        windowLabel: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
+        waitForRequestRetry: input.waitForRequestRetry
+      });
+      let didRegisterReport = false;
+      const reportLockKey = `${input.artifacts.book.id}\u001f${template.fileName}`;
+      const pipelineInput: StagedCardPipelineInput = {
+        projectRoot: input.artifacts.project.rootPath,
+        jobId: input.job.id,
+        bookId: input.artifacts.book.id,
+        window: {
+          windowId: input.manifestWindow.windowId,
+          windowHash: input.manifestWindow.windowHash,
+          chapterRange: input.manifestWindow.submittedChapterRange,
+          chapterTitles: [...input.manifestWindow.submittedChapterTitles],
+          rawNovelText
+        },
+        template: {
+          templateId: template.id,
+          templateHash: createTemplatePromptHash(template),
+          outputFileName: template.fileName,
+          promptProfile: renderTemplatePromptProfileCard(promptProfile),
+          mergeRules: promptProfile.body,
+          boundaryProfile: resolveStagedBoundaryProfile(template.fileName)
+        },
+        reportRelativePath,
+        defaults: DEFAULT_CONFIG.stagedCardFlowDefaults,
+        rulesSemanticHash,
+        model: modelAdapter.model,
+        contextWindowTokens: contextBudget.contextWindowTokens,
+        estimatedCharsPerToken: contextBudget.estimatedCharsPerToken,
+        toolSchemaChars: STAGED_MERGE_TOOL_SCHEMA_CHARS,
+        resolveContextBudget: () => {
+          const current = resolveStagedContextBudget(input.chatClient.contextWindowTokens());
+          return {
+            contextWindowTokens: current.contextWindowTokens,
+            estimatedCharsPerToken: current.estimatedCharsPerToken,
+            toolSchemaChars: STAGED_MERGE_TOOL_SCHEMA_CHARS
+          };
+        },
+        now: () => options.clock.now(),
+        shouldAbort: input.shouldAbort,
+        waitForRunPermission: input.waitForRunPermission,
+        withReportLock: (action) => withStagedReportWriteLock(reportLockKey, action),
+        onContextManifest: async (manifest) => {
+          await appendStagedContextManifest({
+            batch: input.batch,
+            batchLogger: input.batchLogger,
+            contextBudget: resolveStagedContextBudget(input.chatClient.contextWindowTokens()),
+            flowVersion: STAGED_CARD_FLOW_VERSION,
+            manifest,
+            outputFileName: template.fileName
+          });
+        },
+        onReportCardIndexChanged: (event) =>
+          appendReportCardIndexChangeLog({
+            batchLogger: input.batchLogger,
+            event
+          }),
+        onMergeToolParameterError: async (event) => {
+          const tags = ["工具参数错误", event.toolName] as const;
+          const value = {
+            候选卡片ID: event.candidateId,
+            合并模式: event.mergeMode,
+            ...(event.batchId === undefined ? {} : { 字段批次ID: event.batchId }),
+            参数错误次数: event.correctionRound,
+            最大尝试次数: event.maxCorrectionRounds,
+            将返回模型修正: event.willRetry,
+            错误代码: event.errorCode,
+            错误: event.errorMessage,
+            正确参数规则: event.parameterRules
+          };
+          await input.batchLogger.append(tags, value);
+          if (options.taskLogger && options.taskLogger.absolutePath !== input.batchLogger.absolutePath) {
+            await options.taskLogger.append(tags, value);
+          }
+        },
+        executeMergeTool: createStagedMergeToolExecutor({
+          artifacts: input.artifacts,
+          batchLogger: input.batchLogger,
+          chatClient: input.chatClient,
+          reportRelativePath,
+          template
+        }),
+        onReportWritten: async () => {
+          await registerTemplateOutputReport({
+            artifacts: input.artifacts,
+            reportFileName: template.fileName
+          });
+          didRegisterReport = true;
+        }
+      };
+      const result = options.runStagedCardPipeline
+        ? await options.runStagedCardPipeline(pipelineInput)
+        : await (async () => {
+            // Candidate extraction is report-independent and can proceed in parallel
+            // for different templates. Once its reusable artifact is persisted, the
+            // report/index transaction runs under one shared formal-report lock.
+            await extractStagedCardArtifact(pipelineInput);
+            return withStagedReportWriteLock(reportLockKey, () =>
+              runStagedCardPipelineDefault({
+                ...pipelineInput,
+                // The runtime lock encloses every report/index operation. Avoid
+                // recursively waiting on that same lock for individual mutations.
+                withReportLock: async (action) => action()
+              })
+            );
+          })();
+
+      usage = addUsage(usage, modelAdapter.getUsage());
+      if (
+        result.status !== "completed" ||
+        result.reportIndexConsistent !== true ||
+        result.coverageOutcome === undefined
+      ) {
+        throw new Error(
+          `staged-card-v1 did not reach a coverage-safe terminal state for ${template.fileName}`
+        );
+      }
+
+      if (result.coverageOutcome === "written" && !didRegisterReport) {
+        await registerTemplateOutputReport({
+          artifacts: input.artifacts,
+          reportFileName: template.fileName
+        });
+      }
+
+      const recorded = await recordBatchCoverageOutcome({
+        artifacts: input.artifacts,
+        batchContext: input.batchContext,
+          batchLogger: input.batchLogger,
+          manifestWindow: input.manifestWindow,
+          templateId: template.id,
+          outcome: {
+          outputFileName: template.fileName,
+          status: result.coverageOutcome
+        }
+      });
+      coverageRecordCount += recorded ? 1 : 0;
+    }
+
+    if (coverageRecordCount > 0) {
+      await input.batchContext.globalCoverageIndex.save();
+      await input.batchContext.batchCoverageIndex.save();
+      await input.batchLogger.append(["上下文", "覆盖索引更新"], {
+        批次ID: input.batch.batchId,
+        全局索引路径: COVERAGE_INDEX_DEFAULTS.relativePath,
+        批次索引路径: input.batchContext.batchCoverageRelativePath,
+        窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
+        新增或更新记录数: coverageRecordCount,
+        流程版本: STAGED_CARD_FLOW_VERSION
+      });
+    }
+
+    await options.taskLogger?.append(
+      ["简要流程", "执行成功"],
+      createBatchBriefLogValue({
+        batch: input.batch,
+        manifestWindow: input.manifestWindow,
+        templates: coveragePlan.templatesToProcess,
+        totalWindowCount: input.totalWindowCount
+      })
+    );
+    return {
+      completedTemplateTargetCount: input.batch.templates.length,
+      skippedTemplateTargetCount: input.batch.templates.length - coveragePlan.templatesToProcess.length,
+      executedTemplateTargetCount: coveragePlan.templatesToProcess.length,
+      usage
+    };
+  }
+
   return {
     async runJobWindows({ artifacts, job }) {
       const reportArtifacts: WindowRunArtifacts = {
@@ -4691,6 +5447,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
       const batchLoggerById = new Map<string, TaskTextLogger>();
       const batchContextById = new Map<string, BatchWindowRunJobContext>();
       const batchChatClientById = new Map<string, RuntimeChatClient>();
+      const batchByTemplateId = new Map<string, TemplateBatchRuntimeBatch>();
       const sensitiveRecoveryByWindowKey = new Map<string, Promise<SensitiveWindowRecoveryResult>>();
 
       const recoverSensitiveWindow = async (input: {
@@ -4923,6 +5680,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
           batchCoverageRelativePath,
           globalCoverageIndex: context.globalCoverageIndex,
           job,
+          legacyRulesSemanticHashByTemplateId: context.legacyRulesSemanticHashByTemplateId,
           rulesSemanticHashByTemplateId: context.rulesSemanticHashByTemplateId,
           totalWindowCount: reportArtifacts.runtimeWindowManifest.windows.length
         });
@@ -4936,6 +5694,9 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         batchLoggerById.set(batch.batchId, batchLogger);
         batchContextById.set(batch.batchId, batchContext);
         batchChatClientById.set(batch.batchId, batchChatClient);
+        for (const template of batch.templates) {
+          batchByTemplateId.set(template.id, batch);
+        }
       }
 
       const firstBatch = templateBatches[0];
@@ -4955,10 +5716,174 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         options.templateBatchFailureRetryIntervalMs ??
         DEFAULT_CONFIG.extractionRuleDefaults.templateBatching.failureRetryIntervalMs;
       let runtimeControls: ReturnType<typeof createParallelTemplateBatchRuntimeFacade>;
+
+      async function bootstrapLegacyReportIndexes(input: {
+        phase: "preflight" | "postflight";
+      }): Promise<void> {
+        const flowVersion = resolveFlowVersion(job);
+        const isLegacyFlow = flowVersion === LEGACY_DIRECT_FLOW_VERSION;
+        const isStagedFlow = flowVersion === STAGED_CARD_FLOW_VERSION;
+        const allTargetsAreAlreadyCovered = context.coverageSummary.processedTemplateTargetCount === 0;
+        const hasMixedCoveredAndPendingTargets =
+          job.input.skipAlreadyExtracted &&
+          context.coverageSummary.skippedTemplateTargetCount > 0 &&
+          context.coverageSummary.processedTemplateTargetCount > 0;
+        const shouldBootstrapLegacy =
+          input.phase === "preflight" ? allTargetsAreAlreadyCovered : hasMixedCoveredAndPendingTargets;
+        const shouldBootstrapStaged =
+          input.phase === "preflight" &&
+          job.input.skipAlreadyExtracted &&
+          context.coverageSummary.skippedTemplateTargetCount > 0;
+
+        if (
+          (!isLegacyFlow || !shouldBootstrapLegacy) &&
+          (!isStagedFlow || !shouldBootstrapStaged)
+        ) {
+          return;
+        }
+
+        let bootstrapUsage = { ...EMPTY_USAGE };
+        try {
+          for (const template of reportArtifacts.templates) {
+            await runtimeControls.waitForRunPermission();
+            const abort = runtimeControls.shouldAbort();
+            if (abort) {
+              throw abort;
+            }
+
+            const batch = requireBatchValue(batchByTemplateId, template.id, "template batch");
+            const batchArtifacts = requireBatchValue(batchArtifactsById, batch.batchId, "artifacts");
+            const batchLogger = requireBatchValue(batchLoggerById, batch.batchId, "logger");
+            const batchContext = requireBatchValue(batchContextById, batch.batchId, "context");
+            const chatClient = requireBatchValue(batchChatClientById, batch.batchId, "chat client");
+            const rulesSemanticHash = batchContext.rulesSemanticHashByTemplateId.get(template.id);
+            if (!rulesSemanticHash) {
+              throw new Error(`Missing rules semantic hash for template ${template.id}`);
+            }
+            const promptProfile = buildTemplatePromptProfile({
+              defaults: TEMPLATE_PROMPT_PROFILE_DEFAULTS,
+              template: {
+                id: template.id,
+                name: template.name,
+                fileName: template.fileName,
+                body: template.body
+              },
+              templateHash: createTemplatePromptHash(template)
+            });
+            const reportPath = path.join(toReportsRoot(batchArtifacts), template.fileName);
+            const reportRelativePath = path
+              .relative(batchArtifacts.project.rootPath, reportPath)
+              .replace(/\\/gu, "/");
+            const contextBudget = resolveStagedContextBudget(chatClient.contextWindowTokens());
+            const bootstrapWindowId = `${isLegacyFlow ? "legacy" : "staged"}-index-bootstrap-${template.id}`;
+            const modelAdapter = createStagedRuntimeModelAdapter({
+              batch,
+              batchLogger,
+              chatClient,
+              contextBudget,
+              flowVersion,
+              job,
+              windowId: bootstrapWindowId,
+              windowLabel: "旧报告索引补建",
+              waitForRequestRetry: runtimeControls.waitForInWindowRetry
+            });
+            try {
+              const result = await ensureStagedCardReportIndex({
+                projectRoot: batchArtifacts.project.rootPath,
+                jobId: job.id,
+                bookId: batchArtifacts.book.id,
+                window: {
+                  windowId: bootstrapWindowId,
+                  windowHash: sha256Json({
+                    flowVersion,
+                    purpose: "report-card-index-bootstrap",
+                    templateId: template.id
+                  }),
+                  chapterRange: "旧报告索引补建",
+                  chapterTitles: [],
+                  rawNovelText: ""
+                },
+                template: {
+                  templateId: template.id,
+                  templateHash: createTemplatePromptHash(template),
+                  outputFileName: template.fileName,
+                  promptProfile: renderTemplatePromptProfileCard(promptProfile),
+                  mergeRules: promptProfile.body,
+                  boundaryProfile: resolveStagedBoundaryProfile(template.fileName)
+                },
+                reportRelativePath,
+                defaults: DEFAULT_CONFIG.stagedCardFlowDefaults,
+                rulesSemanticHash,
+                model: modelAdapter.model,
+                contextWindowTokens: contextBudget.contextWindowTokens,
+                estimatedCharsPerToken: contextBudget.estimatedCharsPerToken,
+                toolSchemaChars: STAGED_MERGE_TOOL_SCHEMA_CHARS,
+                resolveContextBudget: () => {
+                  const current = resolveStagedContextBudget(chatClient.contextWindowTokens());
+                  return {
+                    contextWindowTokens: current.contextWindowTokens,
+                    estimatedCharsPerToken: current.estimatedCharsPerToken,
+                    toolSchemaChars: STAGED_MERGE_TOOL_SCHEMA_CHARS
+                  };
+                },
+                now: () => options.clock.now(),
+                shouldAbort: runtimeControls.shouldAbort,
+                waitForRunPermission: runtimeControls.waitForRunPermission,
+                onContextManifest: (manifest) =>
+                  appendStagedContextManifest({
+                    batch,
+                    batchLogger,
+                    contextBudget: resolveStagedContextBudget(chatClient.contextWindowTokens()),
+                    flowVersion,
+                    manifest,
+                    outputFileName: template.fileName
+                  }),
+                onReportCardIndexChanged: (event) =>
+                  appendReportCardIndexChangeLog({
+                    batchLogger,
+                    event
+                  })
+              });
+              if (result.changeKind === "none") {
+                await batchLogger.append(
+                  ["上下文", isLegacyFlow ? "旧任务报告卡索引补建" : "迁移任务报告卡索引补建"],
+                  {
+                    模板ID: template.id,
+                    输出文件: template.fileName,
+                    状态: result.status,
+                    流程版本: flowVersion
+                  }
+                );
+              }
+            } catch (error) {
+              if (
+                error instanceof StagedCardPipelineError &&
+                error.code === "REPORT_CARD_INDEX_BOOTSTRAP_FAILED"
+              ) {
+                await batchLogger.append(["错误", "报告卡索引补建失败"], {
+                  代码: "INDEX_BOOTSTRAP_FAILED",
+                  模板ID: template.id,
+                  输出文件: template.fileName,
+                  错误: toSafeErrorMessage(error),
+                  流程版本: flowVersion
+                });
+                throw error;
+              }
+              throw error;
+            } finally {
+              bootstrapUsage = addUsage(bootstrapUsage, modelAdapter.getUsage());
+            }
+          }
+        } finally {
+          await runtimeControls.recordAuxiliaryUsage(bootstrapUsage);
+        }
+      }
+
       runtimeControls = createParallelTemplateBatchRuntimeFacade({
         job,
         totalTemplateTargetCount: runtimeInput.windows.length * reportArtifacts.templates.length,
         async runPipelines() {
+          await bootstrapLegacyReportIndexes({ phase: "preflight" });
           await runTemplateBatchPipelines({
             batches: templateBatches,
             windows: pipelineWindows,
@@ -4981,32 +5906,47 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
 
               runtimeControls.beginWindow();
               try {
-                const result = await runManifestWindowTemplateBatch({
-                  artifacts: batchArtifacts,
-                  batch,
-                  batchContext,
-                  batchLogger,
-                  batchTotal: templateBatches.length,
-                  chatClient: batchChatClient,
-                  job,
-                  manifestWindow,
-                  onRequestRetry({ error, nextRetryDelayMs }) {
-                    return options.taskLogger?.append(
-                      ["简要流程", isRateLimitError(error) ? "限流" : "执行失败"],
-                      createBatchBriefLogValue({
+                const result =
+                  resolveFlowVersion(job) === STAGED_CARD_FLOW_VERSION
+                    ? await runStagedManifestWindowTemplateBatch({
+                        artifacts: batchArtifacts,
                         batch,
-                        error,
+                        batchContext,
+                        batchLogger,
+                        chatClient: batchChatClient,
+                        job,
                         manifestWindow,
-                        nextRetryDelayMs,
-                        templates: batch.templates,
-                        totalWindowCount: runtimeInput.windows.length
+                        shouldAbort: runtimeControls.shouldAbort,
+                        totalWindowCount: runtimeInput.windows.length,
+                        waitForRequestRetry: runtimeControls.waitForInWindowRetry,
+                        waitForRunPermission: runtimeControls.waitForRunPermission
                       })
-                    );
-                  },
-                  recoverSensitiveWindow,
-                  totalWindowCount: runtimeInput.windows.length,
-                  waitForRequestRetry: runtimeControls.waitForInWindowRetry
-                });
+                    : await runManifestWindowTemplateBatch({
+                        artifacts: batchArtifacts,
+                        batch,
+                        batchContext,
+                        batchLogger,
+                        batchTotal: templateBatches.length,
+                        chatClient: batchChatClient,
+                        job,
+                        manifestWindow,
+                        onRequestRetry({ error, nextRetryDelayMs }) {
+                          return options.taskLogger?.append(
+                            ["简要流程", isRateLimitError(error) ? "限流" : "执行失败"],
+                            createBatchBriefLogValue({
+                              batch,
+                              error,
+                              manifestWindow,
+                              nextRetryDelayMs,
+                              templates: batch.templates,
+                              totalWindowCount: runtimeInput.windows.length
+                            })
+                          );
+                        },
+                        recoverSensitiveWindow,
+                        totalWindowCount: runtimeInput.windows.length,
+                        waitForRequestRetry: runtimeControls.waitForInWindowRetry
+                      });
                 const windowEndedAt = monotonicNow();
                 const tokenPlanWaitElapsedDuringWindow = Math.max(
                   0,
@@ -5084,6 +6024,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
               );
             }
           });
+          await bootstrapLegacyReportIndexes({ phase: "postflight" });
         }
       });
 

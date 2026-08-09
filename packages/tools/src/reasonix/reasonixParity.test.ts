@@ -21,6 +21,8 @@ import {
 } from "./index";
 
 const reasonixToolNames = [
+  "apply_field_batch_changes",
+  "apply_whole_card_changes",
   "bash",
   "bash_output",
   "edit_file",
@@ -31,12 +33,15 @@ const reasonixToolNames = [
   "multi_edit",
   "read_file",
   "read_report_excerpt",
+  "skip_report_card_changes",
   "upsert_report_section",
   "wait",
   "write_file"
 ] as const;
 
 const requiredByTool = {
+  apply_field_batch_changes: ["changes", "cardChangeSummaries"],
+  apply_whole_card_changes: ["changes"],
   bash: ["command"],
   bash_output: ["job_id"],
   edit_file: ["path", "old_string", "new_string"],
@@ -47,12 +52,15 @@ const requiredByTool = {
   multi_edit: ["path", "edits"],
   read_file: ["path"],
   read_report_excerpt: ["outputFileName", "queries"],
+  skip_report_card_changes: ["reason"],
   upsert_report_section: ["outputFileName", "updates"],
   wait: undefined,
   write_file: ["path", "content"]
 } as const;
 
 const readOnlyByTool = {
+  apply_field_batch_changes: false,
+  apply_whole_card_changes: false,
   bash: false,
   bash_output: true,
   edit_file: false,
@@ -63,12 +71,15 @@ const readOnlyByTool = {
   multi_edit: false,
   read_file: true,
   read_report_excerpt: true,
+  skip_report_card_changes: false,
   upsert_report_section: false,
   wait: true,
   write_file: false
 } as const;
 
 const protocolDescriptionSnippets = {
+  apply_field_batch_changes: ["staged-card-v1", "宿主已绑定", "fieldId"],
+  apply_whole_card_changes: ["staged-card-v1", "宿主已绑定", "cardId"],
   bash: ["Execute a command", "return combined stdout/stderr"],
   bash_output: ["Read new output", "running/done/failed/killed"],
   edit_file: ["Replace an exact string", "old_string must occur exactly once"],
@@ -79,6 +90,7 @@ const protocolDescriptionSnippets = {
   multi_edit: ["Apply a list of edits", "atomically"],
   read_file: ["Read a text file", "pagination hints"],
   read_report_excerpt: ["卡片字段块", "cardName", "fields"],
+  skip_report_card_changes: ["staged-card-v1", "无需修改", "原因"],
   upsert_report_section: ["字段块", "cardName", "fieldName"],
   wait: ["Block until background jobs finish", "Omit job_ids"],
   write_file: ["Write content to a file", "overwriting existing content"]
@@ -122,10 +134,11 @@ describe("Reasonix full tool parity lock", () => {
     for (const tool of new Workspace({}).tools()) {
       registry.add(tool);
     }
+    const providerToolNames = [...reasonixToolNames].sort();
 
     expect(registry.names()).toEqual(reasonixToolNames);
-    expect(registry.schemas().map((schema) => schema.name)).toEqual(reasonixToolNames);
-    expect(JSON.parse(registry.schemasJSON()).map((schema: { name: string }) => schema.name)).toEqual(reasonixToolNames);
+    expect(registry.schemas().map((schema) => schema.name)).toEqual(providerToolNames);
+    expect(JSON.parse(registry.schemasJSON()).map((schema: { name: string }) => schema.name)).toEqual(providerToolNames);
   });
 
   it("keeps bash_output, wait, kill_shell, and the background job manager wired together", async () => {

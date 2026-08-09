@@ -1,0 +1,972 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import {
+  normalizeStagedCardFile,
+  STAGED_CARD_FILE_VERSION,
+  STAGED_CARD_FLOW_VERSION as EXTRACTION_STAGED_CARD_FLOW_VERSION,
+  type StagedCardCandidate,
+  type StagedCardEvidence,
+  type StagedCardFile
+} from "@novel-extractor/extraction";
+import {
+  toStagedCardIntermediateRelativePath,
+  toStagedCardStateRelativePath
+} from "./templateBatchArtifacts";
+
+export const STAGED_CARD_ARTIFACT_VERSION = STAGED_CARD_FILE_VERSION;
+export const STAGED_CARD_FLOW_VERSION = EXTRACTION_STAGED_CARD_FLOW_VERSION;
+
+export type StagedCardArtifactErrorCode =
+  | "STAGED_CARD_ARTIFACT_CORRUPTED"
+  | "STAGED_CARD_ARTIFACT_PATH_UNSAFE"
+  | "STAGED_CARD_ARTIFACT_IMMUTABLE"
+  | "STAGED_CARD_STATE_TRANSITION_INVALID";
+
+export class StagedCardArtifactError extends Error {
+  readonly code: StagedCardArtifactErrorCode;
+
+  constructor(code: StagedCardArtifactErrorCode, message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "StagedCardArtifactError";
+    this.code = code;
+  }
+}
+
+export type { StagedCardCandidate, StagedCardEvidence };
+
+/** The immutable Stage 1 protocol comes from the extraction package. */
+export type StagedCardArtifact = StagedCardFile;
+
+export interface StagedCardArtifactKey {
+  jobId: string;
+  windowId: string;
+  templateId: string;
+  /** Never used as a path segment; retained for callers that carry the report target with the key. */
+  outputFileName?: string;
+}
+
+export interface StagedCardArtifactPaths {
+  cardsPath: string;
+  statePath: string;
+  cardsRelativePath: string;
+  stateRelativePath: string;
+}
+
+export type StagedCardCandidateStatus =
+  | "pending_match"
+  | "matched_new"
+  | "written_new"
+  | "matched_existing"
+  | "merge_pending"
+  | "merging_whole_card"
+  | "batching_fields"
+  | "merging_field_batch"
+  | "finalizing_index"
+  | "merged"
+  | "failed";
+
+export type StagedCardMergeMode = "whole_card" | "field_batch";
+
+export interface StagedCardFieldManifestEntry {
+  fieldId: string;
+  fieldName: string;
+  source: "existing" | "incoming_only";
+  charCount: number;
+  fieldHash: string;
+  matchedCardIds?: string[];
+}
+
+export interface StagedCardFieldBatchPlan {
+  batchId: string;
+  ordinal: number;
+  allowedFieldIds: string[];
+}
+
+export interface StagedCardFieldBatchProgress extends StagedCardFieldBatchPlan {
+  inputFieldHashes: Record<string, string>;
+  status: "pending" | "completed";
+  changedFieldIds?: string[];
+  cardChangeSummaries?: StagedCardCardChangeSummary[];
+  resultingReportHash?: string;
+}
+
+export interface StagedCardCardChangeSummary {
+  targetCardId: string;
+  summary: string;
+}
+
+export interface StagedCardProcessingFailure {
+  code: string;
+  message: string;
+  occurredAt: string;
+}
+
+export interface StagedCardCandidateProcessingState {
+  candidateId: string;
+  ordinal: number;
+  status: StagedCardCandidateStatus;
+  lastSuccessfulStage?: Exclude<StagedCardCandidateStatus, "failed">;
+  resumeStatus?: Exclude<StagedCardCandidateStatus, "failed">;
+  matchedCardIds?: string[];
+  mergeMode?: StagedCardMergeMode;
+  fieldManifest?: StagedCardFieldManifestEntry[];
+  fieldBatchPlan?: StagedCardFieldBatchPlan[];
+  fieldBatches?: StagedCardFieldBatchProgress[];
+  resultingReportHash?: string;
+  failure?: StagedCardProcessingFailure;
+}
+
+export interface StagedCardProcessingState {
+  version: 1;
+  flowVersion: "staged-card-v1";
+  jobId: string;
+  bookId: string;
+  windowId: string;
+  templateId: string;
+  outputFileName: string;
+  createdAt: string;
+  updatedAt: string;
+  candidates: StagedCardCandidateProcessingState[];
+}
+
+/**
+ * A write-ahead record saved before a report-card merge tool atomically
+ * replaces the formal report. `newReportHash` is the durable proof used to
+ * recognize a completed replacement after an abrupt process stop.
+ */
+export interface StagedCardMergeReceipt {
+  version: 1;
+  jobId: string;
+  windowId: string;
+  templateId: string;
+  candidateId: string;
+  mergeMode: StagedCardMergeMode;
+  batchId?: string;
+  expectedReportHash: string;
+  newReportHash: string;
+  changed: boolean;
+  changedCardIds: string[];
+  changedFieldIds: string[];
+  summaries: StagedCardCardChangeSummary[];
+  createdAt: string;
+}
+
+export interface StagedCardCandidateTransition {
+  status: StagedCardCandidateStatus;
+  matchedCardIds?: string[];
+  mergeMode?: StagedCardMergeMode;
+  fieldManifest?: StagedCardFieldManifestEntry[];
+  fieldBatchPlan?: StagedCardFieldBatchPlan[];
+  batchId?: string;
+  changedFieldIds?: string[];
+  cardChangeSummaries?: StagedCardCardChangeSummary[];
+  resultingReportHash?: string;
+  failure?: Omit<StagedCardProcessingFailure, "occurredAt"> & { occurredAt?: string };
+  updatedAt?: string;
+}
+
+interface StagedCardArtifactFileSystem {
+  mkdir(directoryPath: string): Promise<void>;
+  readFile(filePath: string): Promise<string>;
+  writeFile(filePath: string, content: string): Promise<void>;
+  rename(oldPath: string, newPath: string): Promise<void>;
+  unlink(filePath: string): Promise<void>;
+}
+
+export interface CreateStagedCardArtifactStoreOptions {
+  projectRoot: string;
+  intermediateDirectoryName?: string;
+  summaryMaxChars?: number;
+  fileSystem?: Partial<StagedCardArtifactFileSystem>;
+}
+
+export interface StagedCardArtifactStore {
+  getPaths(key: StagedCardArtifactKey): StagedCardArtifactPaths;
+  loadIntermediate(key: StagedCardArtifactKey): Promise<StagedCardArtifact | undefined>;
+  saveIntermediate(artifact: StagedCardArtifact): Promise<void>;
+  loadState(key: StagedCardArtifactKey): Promise<StagedCardProcessingState | undefined>;
+  saveState(state: StagedCardProcessingState): Promise<void>;
+  loadMergeReceipt(key: StagedCardArtifactKey): Promise<StagedCardMergeReceipt | undefined>;
+  saveMergeReceipt(receipt: StagedCardMergeReceipt): Promise<void>;
+  deleteMergeReceipt(key: StagedCardArtifactKey): Promise<void>;
+}
+
+const saveLocksByPath = new Map<string, Promise<void>>();
+
+const defaultFileSystem: StagedCardArtifactFileSystem = {
+  async mkdir(directoryPath) {
+    await fs.mkdir(directoryPath, { recursive: true });
+  },
+  readFile: (filePath) => fs.readFile(filePath, "utf8"),
+  async writeFile(filePath, content) {
+    await fs.writeFile(filePath, content, "utf8");
+  },
+  rename: (oldPath, newPath) => fs.rename(oldPath, newPath),
+  unlink: (filePath) => fs.unlink(filePath)
+};
+
+const validStatuses = new Set<StagedCardCandidateStatus>([
+  "pending_match",
+  "matched_new",
+  "written_new",
+  "matched_existing",
+  "merge_pending",
+  "merging_whole_card",
+  "batching_fields",
+  "merging_field_batch",
+  "finalizing_index",
+  "merged",
+  "failed"
+]);
+
+const allowedTransitions: Readonly<Record<StagedCardCandidateStatus, readonly StagedCardCandidateStatus[]>> = {
+  pending_match: ["matched_new", "matched_existing", "failed"],
+  matched_new: ["written_new", "failed"],
+  written_new: ["failed"],
+  matched_existing: ["merge_pending", "failed"],
+  merge_pending: ["merging_whole_card", "batching_fields", "failed"],
+  merging_whole_card: ["merged", "failed"],
+  batching_fields: ["merging_field_batch", "failed"],
+  merging_field_batch: ["merging_field_batch", "finalizing_index", "failed"],
+  finalizing_index: ["merged", "failed"],
+  merged: ["failed"],
+  failed: []
+};
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+function asArtifactError(error: unknown, fallbackMessage: string): StagedCardArtifactError {
+  if (error instanceof StagedCardArtifactError) {
+    return error;
+  }
+  return new StagedCardArtifactError("STAGED_CARD_ARTIFACT_CORRUPTED", fallbackMessage, {
+    cause: error
+  });
+}
+
+function normalizeArtifact(value: unknown, summaryMaxChars = 80): StagedCardArtifact {
+  try {
+    return normalizeStagedCardFile(value, { summaryMaxChars });
+  } catch (error) {
+    throw new StagedCardArtifactError(
+      "STAGED_CARD_ARTIFACT_CORRUPTED",
+      "staged card artifact does not satisfy the extraction protocol",
+      { cause: error }
+    );
+  }
+}
+
+function assertState(value: unknown): asserts value is StagedCardProcessingState {
+  if (!isPlainRecord(value) || value.version !== STAGED_CARD_ARTIFACT_VERSION) {
+    throw new StagedCardArtifactError(
+      "STAGED_CARD_ARTIFACT_CORRUPTED",
+      "staged card state has an invalid version"
+    );
+  }
+  if (
+    value.flowVersion !== STAGED_CARD_FLOW_VERSION ||
+    !isNonEmptyString(value.jobId) ||
+    !isNonEmptyString(value.bookId) ||
+    !isNonEmptyString(value.windowId) ||
+    !isNonEmptyString(value.templateId) ||
+    !isNonEmptyString(value.outputFileName) ||
+    !isNonEmptyString(value.createdAt) ||
+    !isNonEmptyString(value.updatedAt) ||
+    !Array.isArray(value.candidates)
+  ) {
+    throw new StagedCardArtifactError(
+      "STAGED_CARD_ARTIFACT_CORRUPTED",
+      "staged card state is missing required fields"
+    );
+  }
+
+  const candidateIds = new Set<string>();
+  const ordinals = new Set<number>();
+  for (const candidate of value.candidates) {
+    if (
+      !isPlainRecord(candidate) ||
+      !isNonEmptyString(candidate.candidateId) ||
+      typeof candidate.ordinal !== "number" ||
+      !Number.isSafeInteger(candidate.ordinal) ||
+      !validStatuses.has(candidate.status as StagedCardCandidateStatus) ||
+      candidateIds.has(candidate.candidateId) ||
+      ordinals.has(candidate.ordinal)
+    ) {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_ARTIFACT_CORRUPTED",
+        "staged card state contains an invalid candidate"
+      );
+    }
+    candidateIds.add(candidate.candidateId);
+    ordinals.add(candidate.ordinal);
+  }
+}
+
+function assertMergeReceipt(value: unknown): asserts value is StagedCardMergeReceipt {
+  if (
+    !isPlainRecord(value) ||
+    value.version !== STAGED_CARD_ARTIFACT_VERSION ||
+    !isNonEmptyString(value.jobId) ||
+    !isNonEmptyString(value.windowId) ||
+    !isNonEmptyString(value.templateId) ||
+    !isNonEmptyString(value.candidateId) ||
+    (value.mergeMode !== "whole_card" && value.mergeMode !== "field_batch") ||
+    (value.batchId !== undefined && !isNonEmptyString(value.batchId)) ||
+    !isNonEmptyString(value.expectedReportHash) ||
+    !isNonEmptyString(value.newReportHash) ||
+    typeof value.changed !== "boolean" ||
+    !Array.isArray(value.changedCardIds) ||
+    !Array.isArray(value.changedFieldIds) ||
+    !Array.isArray(value.summaries) ||
+    !isNonEmptyString(value.createdAt)
+  ) {
+    throw new StagedCardArtifactError(
+      "STAGED_CARD_ARTIFACT_CORRUPTED",
+      "staged-card merge receipt is malformed"
+    );
+  }
+  assertDistinctNonEmptyStrings(value.changedCardIds, "merge receipt card IDs must be unique");
+  assertDistinctNonEmptyStrings(value.changedFieldIds, "merge receipt field IDs must be unique");
+  normalizeCardChangeSummaries(value.summaries, value.changedCardIds, false);
+}
+
+function clone<T>(value: T): T {
+  return structuredClone(value);
+}
+
+function arraysEqual(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+function assertDistinctNonEmptyStrings(values: readonly string[], message: string): void {
+  if (!values.every(isNonEmptyString) || new Set(values).size !== values.length) {
+    throw new StagedCardArtifactError("STAGED_CARD_STATE_TRANSITION_INVALID", message);
+  }
+}
+
+function assertMatchingSet(
+  candidate: StagedCardCandidateProcessingState,
+  submittedMatchingSet: readonly string[] | undefined
+): void {
+  if (submittedMatchingSet === undefined || candidate.matchedCardIds === undefined) {
+    return;
+  }
+  if (!arraysEqual(candidate.matchedCardIds, submittedMatchingSet)) {
+    throw new StagedCardArtifactError(
+      "STAGED_CARD_STATE_TRANSITION_INVALID",
+      "the saved matching set cannot be changed"
+    );
+  }
+}
+
+function assertTransition(
+  current: StagedCardCandidateStatus,
+  next: StagedCardCandidateStatus
+): void {
+  if (!allowedTransitions[current].includes(next)) {
+    throw new StagedCardArtifactError(
+      "STAGED_CARD_STATE_TRANSITION_INVALID",
+      `invalid staged-card state transition: ${current} -> ${next}`
+    );
+  }
+}
+
+function requireMergeMode(value: StagedCardMergeMode | undefined): StagedCardMergeMode {
+  if (value !== "whole_card" && value !== "field_batch") {
+    throw new StagedCardArtifactError(
+      "STAGED_CARD_STATE_TRANSITION_INVALID",
+      "a merge mode is required before merging a matched candidate"
+    );
+  }
+  return value;
+}
+
+function normalizeFieldManifest(
+  fields: StagedCardFieldManifestEntry[] | undefined
+): StagedCardFieldManifestEntry[] {
+  if (!fields || fields.length === 0) {
+    throw new StagedCardArtifactError(
+      "STAGED_CARD_STATE_TRANSITION_INVALID",
+      "a non-empty field manifest is required for field batching"
+    );
+  }
+  const ids = new Set<string>();
+  for (const field of fields) {
+    if (
+      !isNonEmptyString(field.fieldId) ||
+      !isNonEmptyString(field.fieldName) ||
+      (field.source !== "existing" && field.source !== "incoming_only") ||
+      !Number.isSafeInteger(field.charCount) ||
+      field.charCount < 0 ||
+      !isNonEmptyString(field.fieldHash) ||
+      ids.has(field.fieldId)
+    ) {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_STATE_TRANSITION_INVALID",
+        "the field manifest is invalid"
+      );
+    }
+    ids.add(field.fieldId);
+  }
+  return clone(fields);
+}
+
+function normalizeFieldBatchPlan(
+  fieldManifest: readonly StagedCardFieldManifestEntry[],
+  batches: StagedCardFieldBatchPlan[] | undefined
+): StagedCardFieldBatchPlan[] {
+  if (!batches || batches.length === 0) {
+    throw new StagedCardArtifactError(
+      "STAGED_CARD_STATE_TRANSITION_INVALID",
+      "a non-empty field batch plan is required for field batching"
+    );
+  }
+  const manifestIds = new Set(fieldManifest.map((field) => field.fieldId));
+  const batchIds = new Set<string>();
+  const plannedFieldIds = new Set<string>();
+  for (const [index, batch] of batches.entries()) {
+    if (
+      !isNonEmptyString(batch.batchId) ||
+      batch.ordinal !== index ||
+      batchIds.has(batch.batchId) ||
+      batch.allowedFieldIds.length === 0
+    ) {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_STATE_TRANSITION_INVALID",
+        "the field batch plan is invalid"
+      );
+    }
+    assertDistinctNonEmptyStrings(batch.allowedFieldIds, "field IDs in a batch must be unique");
+    for (const fieldId of batch.allowedFieldIds) {
+      if (!manifestIds.has(fieldId) || plannedFieldIds.has(fieldId)) {
+        throw new StagedCardArtifactError(
+          "STAGED_CARD_STATE_TRANSITION_INVALID",
+          "the field batch plan must cover each manifest field exactly once"
+        );
+      }
+      plannedFieldIds.add(fieldId);
+    }
+    batchIds.add(batch.batchId);
+  }
+  if (plannedFieldIds.size !== manifestIds.size) {
+    throw new StagedCardArtifactError(
+      "STAGED_CARD_STATE_TRANSITION_INVALID",
+      "the field batch plan must cover each manifest field exactly once"
+    );
+  }
+  return clone(batches);
+}
+
+function normalizeCardChangeSummaries(
+  values: StagedCardCardChangeSummary[] | undefined,
+  matchedCardIds: readonly string[],
+  requiresSummary: boolean
+): StagedCardCardChangeSummary[] | undefined {
+  if (!values || values.length === 0) {
+    if (requiresSummary) {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_STATE_TRANSITION_INVALID",
+        "each changed field batch requires card change summaries"
+      );
+    }
+    return undefined;
+  }
+  const targetCardIds = new Set<string>();
+  for (const value of values) {
+    if (
+      !isNonEmptyString(value.targetCardId) ||
+      !isNonEmptyString(value.summary) ||
+      !matchedCardIds.includes(value.targetCardId) ||
+      targetCardIds.has(value.targetCardId)
+    ) {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_STATE_TRANSITION_INVALID",
+        "card change summaries must be unique and target saved matched cards"
+      );
+    }
+    targetCardIds.add(value.targetCardId);
+  }
+  return clone(values);
+}
+
+function toFieldBatches(
+  fieldManifest: readonly StagedCardFieldManifestEntry[],
+  fieldBatchPlan: readonly StagedCardFieldBatchPlan[]
+): StagedCardFieldBatchProgress[] {
+  const hashByFieldId = new Map(fieldManifest.map((field) => [field.fieldId, field.fieldHash]));
+  return fieldBatchPlan.map((batch) => ({
+    ...clone(batch),
+    inputFieldHashes: Object.fromEntries(
+      batch.allowedFieldIds.map((fieldId) => [fieldId, hashByFieldId.get(fieldId)!])
+    ),
+    status: "pending"
+  }));
+}
+
+function resolveProjectPath(projectRoot: string, relativePath: string): string {
+  const root = path.resolve(projectRoot);
+  const absolutePath = path.resolve(root, ...relativePath.split("/"));
+  const relative = path.relative(root, absolutePath);
+  if (relative === "" || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    throw new StagedCardArtifactError(
+      "STAGED_CARD_ARTIFACT_PATH_UNSAFE",
+      "staged-card artifact path resolves outside the project root"
+    );
+  }
+  return absolutePath;
+}
+
+async function runWithPathLock(filePath: string, action: () => Promise<void>): Promise<void> {
+  const previous = saveLocksByPath.get(filePath) ?? Promise.resolve();
+  const current = previous.catch(() => undefined).then(action);
+  saveLocksByPath.set(filePath, current);
+  try {
+    await current;
+  } finally {
+    if (saveLocksByPath.get(filePath) === current) {
+      saveLocksByPath.delete(filePath);
+    }
+  }
+}
+
+async function writeJsonAtomicallyUnlocked(
+  filePath: string,
+  value: unknown,
+  fileSystem: StagedCardArtifactFileSystem
+): Promise<void> {
+  const tempPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`;
+  let tempWriteAttempted = false;
+  try {
+    await fileSystem.mkdir(path.dirname(filePath));
+    tempWriteAttempted = true;
+    await fileSystem.writeFile(tempPath, `${JSON.stringify(value, null, 2)}\n`);
+    await fileSystem.rename(tempPath, filePath);
+  } catch (error) {
+    if (tempWriteAttempted) {
+      try {
+        await fileSystem.unlink(tempPath);
+      } catch {
+        // A failed best-effort cleanup must not conceal the original failed write.
+      }
+    }
+    throw error;
+  }
+}
+
+async function writeJsonAtomically(
+  filePath: string,
+  value: unknown,
+  fileSystem: StagedCardArtifactFileSystem
+): Promise<void> {
+  await runWithPathLock(filePath, () => writeJsonAtomicallyUnlocked(filePath, value, fileSystem));
+}
+
+async function readJson(
+  filePath: string,
+  fileSystem: StagedCardArtifactFileSystem
+): Promise<unknown | undefined> {
+  let raw: string;
+  try {
+    raw = await fileSystem.readFile(filePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return undefined;
+    }
+    throw asArtifactError(error, "failed to read staged-card artifact");
+  }
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch (error) {
+    throw new StagedCardArtifactError(
+      "STAGED_CARD_ARTIFACT_CORRUPTED",
+      "staged-card artifact contains invalid JSON",
+      { cause: error }
+    );
+  }
+}
+
+export function createInitialStagedCardProcessingState(
+  artifact: StagedCardArtifact,
+  now = new Date().toISOString()
+): StagedCardProcessingState {
+  const normalizedArtifact = normalizeArtifact(artifact);
+  return {
+    version: STAGED_CARD_ARTIFACT_VERSION,
+    flowVersion: STAGED_CARD_FLOW_VERSION,
+    jobId: normalizedArtifact.jobId,
+    bookId: normalizedArtifact.bookId,
+    windowId: normalizedArtifact.windowId,
+    templateId: normalizedArtifact.templateId,
+    outputFileName: normalizedArtifact.outputFileName,
+    createdAt: now,
+    updatedAt: now,
+    candidates: normalizedArtifact.cards
+      .slice()
+      .sort((left, right) => left.ordinal - right.ordinal)
+      .map((card) => ({
+        candidateId: card.candidateId,
+        ordinal: card.ordinal,
+        status: "pending_match"
+      }))
+  };
+}
+
+export function transitionStagedCardCandidate(
+  state: StagedCardProcessingState,
+  candidateId: string,
+  transition: StagedCardCandidateTransition
+): StagedCardProcessingState {
+  assertState(state);
+  const next = clone(state);
+  const candidate = next.candidates.find((item) => item.candidateId === candidateId);
+  if (!candidate) {
+    throw new StagedCardArtifactError(
+      "STAGED_CARD_STATE_TRANSITION_INVALID",
+      `candidate ${candidateId} does not exist in the staged-card state`
+    );
+  }
+
+  assertMatchingSet(candidate, transition.matchedCardIds);
+  assertTransition(candidate.status, transition.status);
+
+  if (transition.status === "matched_new") {
+    if (transition.matchedCardIds && transition.matchedCardIds.length > 0) {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_STATE_TRANSITION_INVALID",
+        "a new candidate must not have matched card IDs"
+      );
+    }
+    candidate.matchedCardIds = [];
+  }
+
+  if (transition.status === "matched_existing") {
+    if (!transition.matchedCardIds || transition.matchedCardIds.length === 0) {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_STATE_TRANSITION_INVALID",
+        "an existing match requires at least one card ID"
+      );
+    }
+    assertDistinctNonEmptyStrings(
+      transition.matchedCardIds,
+      "matched card IDs must be non-empty and unique"
+    );
+    candidate.matchedCardIds = [...transition.matchedCardIds];
+  }
+
+  if (transition.status === "merge_pending") {
+    if (!candidate.matchedCardIds?.length) {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_STATE_TRANSITION_INVALID",
+        "only a saved existing match can enter merge pending"
+      );
+    }
+    candidate.mergeMode = requireMergeMode(transition.mergeMode);
+  }
+
+  if (transition.status === "merging_whole_card") {
+    if (candidate.mergeMode !== "whole_card") {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_STATE_TRANSITION_INVALID",
+        "whole-card merging requires the saved whole_card merge mode"
+      );
+    }
+  }
+
+  if (transition.status === "batching_fields") {
+    if (candidate.mergeMode !== "field_batch") {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_STATE_TRANSITION_INVALID",
+        "field batching requires the saved field_batch merge mode"
+      );
+    }
+    const fieldManifest = normalizeFieldManifest(transition.fieldManifest);
+    const fieldBatchPlan = normalizeFieldBatchPlan(fieldManifest, transition.fieldBatchPlan);
+    candidate.fieldManifest = fieldManifest;
+    candidate.fieldBatchPlan = fieldBatchPlan;
+    candidate.fieldBatches = toFieldBatches(fieldManifest, fieldBatchPlan);
+  }
+
+  if (transition.status === "merging_field_batch") {
+    if (!transition.batchId || !candidate.fieldBatches) {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_STATE_TRANSITION_INVALID",
+        "a saved pending field batch is required before field merging"
+      );
+    }
+    const batch = candidate.fieldBatches.find((item) => item.batchId === transition.batchId);
+    const firstPendingBatch = candidate.fieldBatches
+      .filter((item) => item.status === "pending")
+      .sort((left, right) => left.ordinal - right.ordinal)[0];
+    if (!batch || batch.status !== "pending" || firstPendingBatch?.batchId !== batch.batchId) {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_STATE_TRANSITION_INVALID",
+        "field batches can only be completed once and in the saved plan"
+      );
+    }
+    if (!isNonEmptyString(transition.resultingReportHash)) {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_STATE_TRANSITION_INVALID",
+        "a completed field batch requires the resulting report hash"
+      );
+    }
+    const changedFieldIds = transition.changedFieldIds ?? [];
+    assertDistinctNonEmptyStrings(changedFieldIds, "changed field IDs must be unique");
+    if (!changedFieldIds.every((fieldId) => batch.allowedFieldIds.includes(fieldId))) {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_STATE_TRANSITION_INVALID",
+        "a field batch cannot record changes outside its allowed field IDs"
+      );
+    }
+    batch.status = "completed";
+    batch.changedFieldIds = [...changedFieldIds];
+    batch.cardChangeSummaries = normalizeCardChangeSummaries(
+      transition.cardChangeSummaries,
+      candidate.matchedCardIds ?? [],
+      changedFieldIds.length > 0
+    );
+    batch.resultingReportHash = transition.resultingReportHash;
+    candidate.resultingReportHash = transition.resultingReportHash;
+  }
+
+  if (transition.status === "finalizing_index") {
+    if (!candidate.fieldBatches || candidate.fieldBatches.some((batch) => batch.status !== "completed")) {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_STATE_TRANSITION_INVALID",
+        "all saved field batches must complete before finalizing the index"
+      );
+    }
+  }
+
+  if (transition.status === "failed") {
+    if (!transition.failure?.code || !transition.failure.message) {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_STATE_TRANSITION_INVALID",
+        "a failed candidate requires a typed failure"
+      );
+    }
+    if (candidate.status === "failed") {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_STATE_TRANSITION_INVALID",
+        "a failed candidate cannot overwrite its saved resume point"
+      );
+    }
+    candidate.resumeStatus = candidate.status;
+    candidate.failure = {
+      code: transition.failure.code,
+      message: transition.failure.message,
+      occurredAt: transition.failure.occurredAt ?? transition.updatedAt ?? new Date().toISOString()
+    };
+  } else {
+    candidate.lastSuccessfulStage = transition.status;
+    candidate.failure = undefined;
+    candidate.resumeStatus = undefined;
+    if (isNonEmptyString(transition.resultingReportHash)) {
+      candidate.resultingReportHash = transition.resultingReportHash;
+    }
+  }
+
+  candidate.status = transition.status;
+  next.updatedAt = transition.updatedAt ?? new Date().toISOString();
+  return next;
+}
+
+export function resumeFailedStagedCardCandidate(
+  state: StagedCardProcessingState,
+  candidateId: string,
+  updatedAt = new Date().toISOString()
+): StagedCardProcessingState {
+  assertState(state);
+  const next = clone(state);
+  const candidate = next.candidates.find((item) => item.candidateId === candidateId);
+  if (!candidate || candidate.status !== "failed" || !candidate.resumeStatus) {
+    throw new StagedCardArtifactError(
+      "STAGED_CARD_STATE_TRANSITION_INVALID",
+      "only a failed candidate with a saved resume point can resume"
+    );
+  }
+  candidate.status = candidate.resumeStatus;
+  candidate.failure = undefined;
+  candidate.resumeStatus = undefined;
+  next.updatedAt = updatedAt;
+  return next;
+}
+
+export function getNextPendingFieldBatch(
+  state: StagedCardProcessingState,
+  candidateId: string
+): StagedCardFieldBatchProgress | undefined {
+  assertState(state);
+  const candidate = state.candidates.find((item) => item.candidateId === candidateId);
+  if (!candidate?.fieldBatches) {
+    return undefined;
+  }
+  const next = candidate.fieldBatches
+    .filter((batch) => batch.status === "pending")
+    .sort((left, right) => left.ordinal - right.ordinal)[0];
+  return next ? clone(next) : undefined;
+}
+
+export function createStagedCardArtifactStore(
+  options: CreateStagedCardArtifactStoreOptions
+): StagedCardArtifactStore {
+  const projectRoot = path.resolve(options.projectRoot);
+  const intermediateDirectoryName = options.intermediateDirectoryName ?? "intermediate";
+  const summaryMaxChars = options.summaryMaxChars ?? 80;
+  const fileSystem: StagedCardArtifactFileSystem = {
+    ...defaultFileSystem,
+    ...options.fileSystem
+  };
+
+  function getPaths(key: StagedCardArtifactKey): StagedCardArtifactPaths {
+    let cardsRelativePath: string;
+    let stateRelativePath: string;
+    try {
+      cardsRelativePath = toStagedCardIntermediateRelativePath(
+        key.jobId,
+        key.windowId,
+        key.templateId,
+        intermediateDirectoryName
+      );
+      stateRelativePath = toStagedCardStateRelativePath(
+        key.jobId,
+        key.windowId,
+        key.templateId,
+        intermediateDirectoryName
+      );
+    } catch (error) {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_ARTIFACT_PATH_UNSAFE",
+        "unsafe staged-card artifact path",
+        { cause: error }
+      );
+    }
+    return {
+      cardsPath: resolveProjectPath(projectRoot, cardsRelativePath),
+      statePath: resolveProjectPath(projectRoot, stateRelativePath),
+      cardsRelativePath,
+      stateRelativePath
+    };
+  }
+
+  function getMergeReceiptPath(key: StagedCardArtifactKey): string {
+    const statePath = getPaths(key).statePath;
+    return statePath.endsWith(".state.json")
+      ? `${statePath.slice(0, -".state.json".length)}.merge-receipt.json`
+      : `${statePath}.merge-receipt.json`;
+  }
+
+  async function loadIntermediate(key: StagedCardArtifactKey): Promise<StagedCardArtifact | undefined> {
+    const raw = await readJson(getPaths(key).cardsPath, fileSystem);
+    if (raw === undefined) {
+      return undefined;
+    }
+    const artifact = normalizeArtifact(raw, summaryMaxChars);
+    if (
+      artifact.jobId !== key.jobId ||
+      artifact.windowId !== key.windowId ||
+      artifact.templateId !== key.templateId
+    ) {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_ARTIFACT_CORRUPTED",
+        "staged-card intermediate file does not match its path identity"
+      );
+    }
+    return clone(artifact);
+  }
+
+  async function saveIntermediate(artifact: StagedCardArtifact): Promise<void> {
+    const normalizedArtifact = normalizeArtifact(artifact, summaryMaxChars);
+    const paths = getPaths(normalizedArtifact);
+    await runWithPathLock(paths.cardsPath, async () => {
+      const existing = await readJson(paths.cardsPath, fileSystem);
+      if (existing !== undefined) {
+        const normalizedExisting = normalizeArtifact(existing, summaryMaxChars);
+        if (JSON.stringify(normalizedExisting) !== JSON.stringify(normalizedArtifact)) {
+          throw new StagedCardArtifactError(
+            "STAGED_CARD_ARTIFACT_IMMUTABLE",
+            "an existing staged-card intermediate artifact cannot be overwritten"
+          );
+        }
+        return;
+      }
+      await writeJsonAtomicallyUnlocked(paths.cardsPath, normalizedArtifact, fileSystem);
+    });
+  }
+
+  async function loadState(key: StagedCardArtifactKey): Promise<StagedCardProcessingState | undefined> {
+    const raw = await readJson(getPaths(key).statePath, fileSystem);
+    if (raw === undefined) {
+      return undefined;
+    }
+    assertState(raw);
+    if (
+      raw.jobId !== key.jobId ||
+      raw.windowId !== key.windowId ||
+      raw.templateId !== key.templateId
+    ) {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_ARTIFACT_CORRUPTED",
+        "staged-card state file does not match its path identity"
+      );
+    }
+    return clone(raw);
+  }
+
+  async function saveState(state: StagedCardProcessingState): Promise<void> {
+    assertState(state);
+    const paths = getPaths(state);
+    await writeJsonAtomically(paths.statePath, state, fileSystem);
+  }
+
+  async function loadMergeReceipt(
+    key: StagedCardArtifactKey
+  ): Promise<StagedCardMergeReceipt | undefined> {
+    const raw = await readJson(getMergeReceiptPath(key), fileSystem);
+    if (raw === undefined) {
+      return undefined;
+    }
+    assertMergeReceipt(raw);
+    if (raw.jobId !== key.jobId || raw.windowId !== key.windowId || raw.templateId !== key.templateId) {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_ARTIFACT_CORRUPTED",
+        "staged-card merge receipt does not match its path identity"
+      );
+    }
+    return clone(raw);
+  }
+
+  async function saveMergeReceipt(receipt: StagedCardMergeReceipt): Promise<void> {
+    assertMergeReceipt(receipt);
+    await writeJsonAtomically(getMergeReceiptPath(receipt), receipt, fileSystem);
+  }
+
+  async function deleteMergeReceipt(key: StagedCardArtifactKey): Promise<void> {
+    const receiptPath = getMergeReceiptPath(key);
+    await runWithPathLock(receiptPath, async () => {
+      try {
+        await fileSystem.unlink(receiptPath);
+      } catch (error) {
+        if (!isPlainRecord(error) || error.code !== "ENOENT") {
+          throw error;
+        }
+      }
+    });
+  }
+
+  return {
+    getPaths,
+    loadIntermediate,
+    saveIntermediate,
+    loadState,
+    saveState,
+    loadMergeReceipt,
+    saveMergeReceipt,
+    deleteMergeReceipt
+  };
+}

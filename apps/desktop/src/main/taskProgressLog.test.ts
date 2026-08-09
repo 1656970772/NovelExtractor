@@ -117,6 +117,34 @@ describe("task progress log summarizer", () => {
     ).toBe("04:39:36 更新覆盖索引：窗口 1/4 已记录");
   });
 
+  it("shows report-card index creation and updates in the simple log", () => {
+    expect(
+      summarizeTaskLogEntry({
+        tags: ["上下文", "报告卡索引变更"],
+        timestamp: "2026-08-09T01:02:03.000Z",
+        value: {
+          操作: "新建",
+          输出文件: "[报告]角色卡.md",
+          当前卡片数: 52,
+          本次新增或重评卡片数: 52
+        }
+      })
+    ).toBe("01:02:03 报告卡索引新建：[报告]角色卡.md，当前 52 张卡片，本次新增或重评 52 张");
+
+    expect(
+      summarizeTaskLogEntry({
+        tags: ["上下文", "报告卡索引变更"],
+        timestamp: "2026-08-09T01:02:04.000Z",
+        value: {
+          操作: "更新",
+          输出文件: "[报告]角色卡.md",
+          当前卡片数: 53,
+          本次新增或重评卡片数: 1
+        }
+      })
+    ).toBe("01:02:04 报告卡索引更新：[报告]角色卡.md，当前 53 张卡片，本次新增或重评 1 张");
+  });
+
   it("keeps every tool call and every tool result as its own line", () => {
     expect(
       summarizeTaskLogEntry({
@@ -441,6 +469,23 @@ describe("task progress log summarizer", () => {
         }
       })
     ).toBe("06:42:46 更新返回可恢复错误：事件因果链（长程因果图）.md，模型将重试");
+  });
+
+  it("prints staged merge parameter errors and tells the user when the rules were returned to the model", () => {
+    expect(
+      summarizeTaskLogEntry({
+        timestamp: "2026-08-09 07:19:30",
+        tags: ["工具参数错误", "apply_field_batch_changes"],
+        value: {
+          参数错误次数: 1,
+          最大尝试次数: 4,
+          将返回模型修正: true,
+          错误: "batchId does not match the saved current batch"
+        }
+      })
+    ).toBe(
+      "07:19:30 工具参数错误：apply_field_batch_changes，batchId does not match the saved current batch；已把完整参数规则返回模型修正（1/4）"
+    );
   });
 
   it("includes tool-loop continuation reasons in retry and recoverable tool summaries", () => {
