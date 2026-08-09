@@ -240,19 +240,88 @@ interface MergeToolResult {
   cardChangeSummaries: Array<{ targetCardId: string; summary: string }>;
 }
 
-const extractionSchema = {
-  type: "object",
-  required: ["cards"],
-  properties: { cards: { type: "array" } }
-};
-const summarySchema = {
-  type: "object",
-  required: ["summaries"],
-  properties: { summaries: { type: "array" } }
-};
-const matchSchema = {
-  type: "object",
-  required: ["result", "matchedCardIds", "reason"]
+interface StructuredResponseContract {
+  schema: Record<string, unknown>;
+  validOutputExample?: unknown;
+}
+
+function createExtractionResponseContract(summaryMaxChars: number): StructuredResponseContract {
+  return {
+    schema: {
+      type: "object",
+      required: ["cards"],
+      properties: {
+        cards: {
+          type: "array",
+          items: {
+            type: "object",
+            required: ["cardName", "summary", "cardMarkdown", "evidence"],
+            properties: {
+              cardName: { type: "string", minLength: 1 },
+              summary: { type: "string", minLength: 1, maxLength: summaryMaxChars },
+              cardMarkdown: { type: "string", minLength: 1 },
+              evidence: {
+                type: "array",
+                minItems: 1,
+                items: {
+                  type: "object",
+                  required: ["chapterTitle", "excerpt"],
+                  properties: {
+                    chapterTitle: { type: "string", minLength: 1 },
+                    excerpt: { type: "string", minLength: 1 }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    validOutputExample: {
+      cards: [
+        {
+          cardName: "卡片名",
+          summary: "当前窗口内该卡片的一句话摘要。",
+          cardMarkdown: "### 卡片名\n\n- 字段：当前窗口内可确认的内容。",
+          evidence: [{ chapterTitle: "第1章", excerpt: "支持该卡片内容的当前窗口证据。" }]
+        }
+      ]
+    }
+  };
+}
+
+function createSummaryResponseContract(summaryMaxChars: number): StructuredResponseContract {
+  return {
+    schema: {
+      type: "object",
+      required: ["summaries"],
+      properties: {
+        summaries: {
+          type: "array",
+          items: {
+            type: "object",
+            required: ["cardId", "summary"],
+            properties: {
+              cardId: { type: "string", minLength: 1 },
+              summary: { type: "string", minLength: 1, maxLength: summaryMaxChars }
+            }
+          }
+        }
+      }
+    }
+  };
+}
+
+const matchResponseContract: StructuredResponseContract = {
+  schema: {
+    type: "object",
+    required: ["result", "matchedCardIds", "reason"],
+    properties: {
+      result: { enum: ["new", "matched", "uncertain"] },
+      matchedCardIds: { type: "array", items: { type: "string", minLength: 1 } },
+      reason: { type: "string", minLength: 1 }
+    }
+  }
 };
 
 function unicodeLength(value: string): number {
@@ -458,7 +527,7 @@ async function parseStructuredWithRepair<T>(input: {
   pipeline: StagedCardPipelineInput;
   sourceStage: Exclude<StagedCardStage, "repair">;
   initialContent: string;
-  schema: unknown;
+  contract: StructuredResponseContract;
   validate(value: unknown): T;
   usage?: StagedCardPipelineResult["usage"];
 }): Promise<T> {
@@ -482,7 +551,8 @@ async function parseStructuredWithRepair<T>(input: {
       buildStructuredRepairStageContext({
         stage: input.sourceStage,
         invalidOutput: content,
-        schema: input.schema,
+        schema: input.contract.schema,
+        validOutputExample: input.contract.validOutputExample,
         validationErrors,
         budgetChars: input.pipeline.defaults.modelInteractionMaxChars
       })
@@ -809,7 +879,7 @@ async function summarizeNormalIndexBatch(
     pipeline: input,
     sourceStage: "index",
     initialContent: response.content,
-    schema: summarySchema,
+    contract: createSummaryResponseContract(input.defaults.summaryMaxChars),
     validate: (value) => validateSummaries(value, requests, input.defaults.summaryMaxChars),
     usage
   });
@@ -867,7 +937,7 @@ async function summarizeOversizedIndexCard(
     pipeline: input,
     sourceStage: "index",
     initialContent: response.content,
-    schema: summarySchema,
+    contract: createSummaryResponseContract(input.defaults.summaryMaxChars),
     validate: (value) => validateSummaries(value, [request], input.defaults.summaryMaxChars),
     usage
   });
@@ -1006,7 +1076,7 @@ export async function extractStagedCardArtifact(
     pipeline: input,
     sourceStage: "extract",
     initialContent: response.content,
-    schema: extractionSchema,
+    contract: createExtractionResponseContract(input.defaults.summaryMaxChars),
     validate: (value) =>
       createStagedCardFile(
         {
@@ -1059,7 +1129,7 @@ async function matchCandidate(
     pipeline: input,
     sourceStage: "match",
     initialContent: response.content,
-    schema: matchSchema,
+    contract: matchResponseContract,
     validate: (value) => validateMatch(value, index),
     usage
   });
@@ -1747,7 +1817,7 @@ async function finalizeFieldSummaries(input: {
       pipeline: input.pipeline,
       sourceStage: "index",
       initialContent: response.content,
-      schema: summarySchema,
+      contract: createSummaryResponseContract(input.pipeline.defaults.summaryMaxChars),
       validate: (value) => validateSummaries(value, [request], input.pipeline.defaults.summaryMaxChars),
       usage: input.usage
     });

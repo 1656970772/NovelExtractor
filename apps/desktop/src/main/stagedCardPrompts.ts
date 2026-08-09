@@ -58,6 +58,7 @@ export interface StagedContextManifest {
   fieldIds?: string[];
   fieldChars?: number;
   resultingReportHash?: string;
+  validationErrors?: string[];
   includedArtifacts: StagedIncludedArtifact[];
   containsRawNovelText: boolean;
   enabledTools: string[];
@@ -517,33 +518,49 @@ export function buildStructuredRepairStageContext(input: {
   stage: Exclude<StagedCardStage, "repair">;
   invalidOutput: string;
   schema: unknown;
+  validOutputExample?: unknown;
   validationErrors: string[];
 } & StageContextOptions): StagedStageContext {
   const payload = {
     sourceStage: input.stage,
     invalidOutput: input.invalidOutput,
     schema: input.schema,
+    ...(input.validOutputExample === undefined ? {} : { validOutputExample: input.validOutputExample }),
     validationErrors: input.validationErrors
   };
   const messages: ChatCompletionMessage[] = [
     {
       role: "system",
       content:
-        "只修复所提供输出，使其同时满足 Schema 与全部校验错误；必须一次修复 validationErrors 中列出的每一项。若是摘要长度超限，重写并压缩所有被点名的摘要到上限以内；必须保留并返回每个请求对象且恰好一次，不得遗漏、重复或使用占位内容。禁止补充小说原文或重新执行语义提取。不得调用工具。"
+        "只修复所提供输出，使其同时满足完整 Schema、validOutputExample（如果提供）与全部校验错误；字段名和嵌套层级必须严格遵循 Schema，不得自行改用同义字段。必须一次修复 validationErrors 中列出的每一项。若是摘要长度超限，重写并压缩所有被点名的摘要到上限以内；必须保留并返回每个请求对象且恰好一次，不得遗漏、重复或照抄示例中的占位内容。禁止补充小说原文或重新执行语义提取。不得调用工具。"
     },
     { role: "user", content: serialize(payload) }
   ];
-  return createContext({
+  const context = createContext({
     stage: "repair",
     messages,
     toolNames: [],
-    includedArtifacts: [artifact("invalidOutput", input.invalidOutput), artifact("schema", input.schema)],
+    includedArtifacts: [
+      artifact("invalidOutput", input.invalidOutput),
+      artifact("schema", input.schema),
+      artifact("validationErrors", input.validationErrors),
+      ...(input.validOutputExample === undefined
+        ? []
+        : [artifact("validOutputExample", input.validOutputExample)])
+    ],
     containsRawNovelText: false,
     options: {
       ...input,
       estimatedOutputChars: unicodeLength(input.invalidOutput) + 1_024
     }
   });
+  return {
+    ...context,
+    manifest: {
+      ...context.manifest,
+      validationErrors: [...input.validationErrors]
+    }
+  };
 }
 
 export function parseStagedJsonResponse(content: string): unknown {

@@ -252,30 +252,87 @@ describe("stagedCardPipeline", () => {
     expect(requests[1]?.toolNames).toEqual([]);
   });
 
-  it("repairs a structurally invalid candidate before persisting the intermediate file", async () => {
+  it("repairs missing and aliased evidence with the complete canonical response contract", async () => {
     const projectRoot = await createProjectRoot();
+    let repairRound = 0;
+    const { evidence: _evidence, ...candidateWithoutEvidence } = candidate("韩立");
     const { model, requests } = createModel((request) => {
       if (request.stage === "extract") {
         return {
           content: JSON.stringify({
-            cards: [{ ...candidate("韩立"), evidence: [] }]
+            cards: [candidateWithoutEvidence]
           })
         };
       }
       expect(request.stage).toBe("repair");
-      expect(request.context.messages.at(-1)?.content).toContain(
-        "Staged card evidence must contain at least one item."
-      );
+      repairRound += 1;
+      const repairPayload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as Record<
+        string,
+        unknown
+      >;
+      expect(repairPayload).toMatchObject({
+        schema: {
+          properties: {
+            cards: {
+              items: {
+                required: ["cardName", "summary", "cardMarkdown", "evidence"],
+                properties: {
+                  summary: { maxLength: 37 },
+                  evidence: {
+                    minItems: 1,
+                    items: { required: ["chapterTitle", "excerpt"] }
+                  }
+                }
+              }
+            }
+          }
+        },
+        validOutputExample: {
+          cards: [{ evidence: [{ chapterTitle: "第1章", excerpt: expect.any(String) }] }]
+        }
+      });
+      expect(request.context.manifest.includedArtifacts.map((artifact) => artifact.name)).toEqual([
+        "invalidOutput",
+        "schema",
+        "validationErrors",
+        "validOutputExample"
+      ]);
+
+      if (repairRound === 1) {
+        expect(request.context.manifest.validationErrors).toEqual([
+          "Staged card evidence must contain at least one item."
+        ]);
+        return {
+          content: JSON.stringify({
+            cards: [
+              {
+                ...candidateWithoutEvidence,
+                evidence: [{ type: "text", content: "韩立 的当前窗口证据。", location: "第591章" }]
+              }
+            ]
+          })
+        };
+      }
+
+      expect(request.context.manifest.validationErrors).toEqual([
+        "Staged card evidence chapter title must be a non-empty string."
+      ]);
       return { content: JSON.stringify({ cards: [candidate("韩立")] }) };
     });
 
-    const result = await extractStagedCardArtifact(baseInput({ projectRoot, model }));
+    const result = await extractStagedCardArtifact(
+      baseInput({
+        projectRoot,
+        model,
+        defaults: stagedDefaults({ summaryTargetChars: 20, summaryMaxChars: 37 })
+      })
+    );
 
     expect(result.artifact.cards[0]?.evidence).toEqual([
       { chapterTitle: "第591章", excerpt: "韩立 的当前窗口证据。" }
     ]);
-    expect(requests.map((request) => request.stage)).toEqual(["extract", "repair"]);
-    expect(requests[1]?.body).not.toContain("十章原文专用标记-RAW-NOVEL");
+    expect(requests.map((request) => request.stage)).toEqual(["extract", "repair", "repair"]);
+    expect(requests.slice(1).every((request) => !request.body.includes("十章原文专用标记-RAW-NOVEL"))).toBe(true);
   });
 
   it("saves a legal empty artifact without creating or changing the formal report", async () => {
