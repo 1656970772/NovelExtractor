@@ -226,6 +226,14 @@ export interface JobOutputDto {
   canOpenOutputDirectory: boolean;
 }
 
+export interface JobTokenUsageDto {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  cacheHitTokens?: number;
+  cacheMissTokens?: number;
+}
+
 export interface InputSummaryDto {
   bookDisplayName: string;
   templateNames: string[];
@@ -244,6 +252,7 @@ export interface JobDto {
   timing?: JobTimingDto;
   output?: JobOutputDto;
   inputSummary?: InputSummaryDto;
+  usage?: JobTokenUsageDto;
   tokenText?: string;
   failureReason?: string;
   logFilePath?: string;

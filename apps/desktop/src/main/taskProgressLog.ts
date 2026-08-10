@@ -269,6 +269,23 @@ function compactReason(value: unknown): string {
   return compact.length > 120 ? `${compact.slice(0, 117)}...` : compact;
 }
 
+function summarizeModelSwitch(value: unknown): string {
+  const from = stringField(value, "从") ?? "当前模型";
+  const to = stringField(value, "到") ?? "备用模型";
+  const reason = stringField(value, "原因");
+  const reasonLabel =
+    reason === "sensitive_input"
+      ? "输入敏感"
+      : reason === "rate_limit"
+        ? "限流"
+        : reason === "server_error"
+          ? "服务异常"
+          : reason === undefined
+            ? undefined
+            : reason;
+  return `切换模型：${from} → ${to}${reasonLabel ? `（${reasonLabel}）` : ""}`;
+}
+
 function summarizeBriefEvent(kind: string | undefined, value: unknown): string {
   const template = ensureTemplateLabel(stringField(value, "模板") ?? stringField(value, "模板名称") ?? "未知");
   const chapterRange = formatChapterRangeLabel(value);
@@ -743,6 +760,8 @@ export function summarizeTaskLogEntry(entry: TaskProgressLogEntry): string {
     message = summarizeCoverageSkippedWindow(entry.value);
   } else if (firstTag === "上下文" && secondTag === "窗口") {
     message = summarizeWindow(entry.value);
+  } else if (firstTag === "上下文" && secondTag === "模型切换") {
+    message = summarizeModelSwitch(entry.value);
   } else if (firstTag === "大模型请求" && secondTag === "Prompt") {
     message = summarizeModelRequest(entry.value);
   } else if (firstTag === "大模型返回") {

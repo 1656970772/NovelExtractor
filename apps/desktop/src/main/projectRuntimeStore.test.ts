@@ -120,6 +120,7 @@ describe("project runtime store", () => {
     });
     expect(state.jobs[0].timing).toEqual({
       startedAt: "2026-07-02T11:00:00.000Z",
+      completedAt: fixedNow,
       tokenPlanWaitStartedAt: "2026-07-02T11:02:07.000Z",
       tokenPlanWaitElapsedMs: 60000,
       tokenPlanWaitFrozenElapsedMs: 67000,
@@ -143,6 +144,13 @@ describe("project runtime store", () => {
       timing: {
         startedAt: "2026-07-02T11:00:00.000Z",
         estimatedTotalMs: 180000
+      },
+      usage: {
+        inputTokens: 80,
+        outputTokens: 20,
+        totalTokens: 100,
+        cacheHitTokens: 60,
+        cacheMissTokens: 20
       }
     } as ProjectRuntimeJobRecord;
 
@@ -150,6 +158,7 @@ describe("project runtime store", () => {
     const firstLoad = await store.load();
     firstLoad.jobs[0].progress!.completedWindowCount = 99;
     firstLoad.jobs[0].timing!.estimatedTotalMs = 1;
+    firstLoad.jobs[0].usage!.totalTokens = 1;
 
     const secondLoad = await store.load();
 
@@ -161,6 +170,7 @@ describe("project runtime store", () => {
       startedAt: "2026-07-02T11:00:00.000Z",
       estimatedTotalMs: 180000
     });
+    expect(secondLoad.jobs[0].usage?.totalTokens).toBe(100);
   });
 
   it("keeps loading legacy jobs without structured progress or timing records", async () => {
@@ -190,10 +200,21 @@ describe("project runtime store", () => {
     expect(state.jobs).toHaveLength(1);
     expect(state.jobs[0]).toMatchObject({
       id: "job-1",
-      status: "paused"
+      status: "paused",
+      usage: {
+        inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 100,
+        cacheHitTokens: 0,
+        cacheMissTokens: 0
+      }
     });
     expect(state.jobs[0].progress).toBeUndefined();
     expect(state.jobs[0].timing).toBeUndefined();
+    const persisted = JSON.parse(await fs.readFile(filePath, "utf8")) as {
+      jobs: ProjectRuntimeJobRecord[];
+    };
+    expect(persisted.jobs[0].usage?.totalTokens).toBe(100);
   });
 
   it("normalizes legacy jobs without a flow version to the legacy direct flow", async () => {

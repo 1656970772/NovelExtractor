@@ -7,6 +7,7 @@ import {
 } from "@novel-extractor/config";
 import type { Book, ReportAsset } from "@novel-extractor/domain";
 import type { JobStatus } from "@novel-extractor/domain/job";
+import type { TokenUsage } from "@novel-extractor/jobs";
 import type { BookUploadResultDto, CreateJobDto } from "../shared/ipcTypes";
 
 export const PROJECT_RUNTIME_SCHEMA_VERSION = 1;
@@ -26,6 +27,7 @@ export interface ProjectRuntimeJobProgressRecord {
 export interface ProjectRuntimeJobTimingRecord {
   startedAt?: string;
   completedAt?: string;
+  accumulatedElapsedMs?: number;
   tokenPlanWaitStartedAt?: string;
   tokenPlanWaitElapsedMs?: number;
   tokenPlanWaitFrozenElapsedMs?: number;
@@ -47,6 +49,7 @@ export interface ProjectRuntimeJobRecord {
   progressText: string;
   progress?: ProjectRuntimeJobProgressRecord;
   timing?: ProjectRuntimeJobTimingRecord;
+  usage?: TokenUsage;
   tokenText?: string;
   failureReason?: string;
   logFilePath?: string;
@@ -111,6 +114,7 @@ function cloneJob(job: ProjectRuntimeJobRecord): ProjectRuntimeJobRecord {
     ...job,
     progress: job.progress ? { ...job.progress } : undefined,
     timing: job.timing ? { ...job.timing } : undefined,
+    usage: job.usage ? { ...job.usage } : undefined,
     input: {
       ...job.input,
       templateIds: [...job.input.templateIds]
@@ -209,6 +213,7 @@ function isJobTiming(value: unknown): value is ProjectRuntimeJobTimingRecord {
     isPlainRecord(value) &&
     (value.startedAt === undefined || typeof value.startedAt === "string") &&
     (value.completedAt === undefined || typeof value.completedAt === "string") &&
+    (value.accumulatedElapsedMs === undefined || typeof value.accumulatedElapsedMs === "number") &&
     (value.tokenPlanWaitStartedAt === undefined || typeof value.tokenPlanWaitStartedAt === "string") &&
     (value.tokenPlanWaitElapsedMs === undefined || typeof value.tokenPlanWaitElapsedMs === "number") &&
     (value.tokenPlanWaitFrozenElapsedMs === undefined ||
@@ -226,6 +231,17 @@ function isJobTiming(value: unknown): value is ProjectRuntimeJobTimingRecord {
   );
 }
 
+function isTokenUsage(value: unknown): value is TokenUsage {
+  return (
+    isPlainRecord(value) &&
+    typeof value.inputTokens === "number" &&
+    typeof value.outputTokens === "number" &&
+    typeof value.totalTokens === "number" &&
+    (value.cacheHitTokens === undefined || typeof value.cacheHitTokens === "number") &&
+    (value.cacheMissTokens === undefined || typeof value.cacheMissTokens === "number")
+  );
+}
+
 function isExtractionFlowVersion(value: unknown): value is ExtractionFlowVersion {
   return value === "legacy-direct-v1" || value === "staged-card-v1";
 }
@@ -240,6 +256,7 @@ function isJob(value: unknown): value is PersistedProjectRuntimeJobRecord {
     typeof value.progressText === "string" &&
     (value.progress === undefined || isJobProgress(value.progress)) &&
     (value.timing === undefined || isJobTiming(value.timing)) &&
+    (value.usage === undefined || isTokenUsage(value.usage)) &&
     isCreateJobDto(value.input) &&
     typeof value.createdAt === "string" &&
     typeof value.updatedAt === "string"
@@ -260,23 +277,53 @@ function isReport(value: unknown): value is ReportAsset {
   );
 }
 
+function migrateLegacyTokenUsage(job: PersistedProjectRuntimeJobRecord): TokenUsage | undefined {
+  if (job.usage) {
+    return { ...job.usage };
+  }
+
+  const totalTokensText = /^Token\s+(\d+)/u.exec(job.tokenText ?? "")?.[1];
+  if (totalTokensText === undefined) {
+    return undefined;
+  }
+
+  return {
+    inputTokens: 0,
+    outputTokens: 0,
+    totalTokens: Number(totalTokensText),
+    cacheHitTokens: 0,
+    cacheMissTokens: 0
+  };
+}
+
 function normalizeInterruptedJob(job: PersistedProjectRuntimeJobRecord): ProjectRuntimeJobRecord {
   const input = normalizeJobInput(job.input);
   const flowVersion = job.flowVersion ?? LEGACY_DIRECT_FLOW_VERSION;
   const baseJob: ProjectRuntimeJobRecord = {
     ...job,
     flowVersion,
-    input
+    input,
+    usage: migrateLegacyTokenUsage(job)
   };
 
-  if (baseJob.status !== "running" && baseJob.status !== "pause_requested") {
+  if (
+    baseJob.status !== "running" &&
+    baseJob.status !== "pause_requested" &&
+    !(baseJob.status === "paused" && baseJob.timing?.startedAt && !baseJob.timing.completedAt)
+  ) {
     return baseJob;
   }
 
   return {
     ...baseJob,
     status: "paused",
-    failureReason: undefined
+    failureReason: undefined,
+    timing: baseJob.timing?.startedAt
+      ? {
+          ...baseJob.timing,
+          completedAt: baseJob.timing.completedAt ?? baseJob.updatedAt
+        }
+      : baseJob.timing
   };
 }
 
@@ -339,6 +386,8 @@ function normalizeState(value: unknown): { changed: boolean; state: ProjectRunti
         const sourceJob = sourceJobs[index];
         return (
           job.status !== sourceJob?.status ||
+          job.timing?.completedAt !== sourceJob?.timing?.completedAt ||
+          (job.usage !== undefined && sourceJob?.usage === undefined) ||
           job.input.modelSelectionMode !== sourceJob.input.modelSelectionMode ||
           job.input.autoRetryOnFailure !== sourceJob.input.autoRetryOnFailure ||
           job.input.templateBatchSize !== sourceJob.input.templateBatchSize ||

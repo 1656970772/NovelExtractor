@@ -117,6 +117,22 @@ describe("task progress log summarizer", () => {
     ).toBe("04:39:36 更新覆盖索引：窗口 1/4 已记录");
   });
 
+  it("shows model switches with their source, target, and reason in the simple log", () => {
+    expect(
+      summarizeTaskLogEntry({
+        tags: ["上下文", "模型切换"],
+        timestamp: "2026-07-02T04:36:45.000Z",
+        value: {
+          原因: "sensitive_input",
+          从: "MiniMax / MiniMax-M2",
+          到: "DeepSeek / deepseek-chat"
+        }
+      })
+    ).toBe(
+      "04:36:45 切换模型：MiniMax / MiniMax-M2 → DeepSeek / deepseek-chat（输入敏感）"
+    );
+  });
+
   it("shows report-card index creation and updates in the simple log", () => {
     expect(
       summarizeTaskLogEntry({

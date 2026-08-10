@@ -6,7 +6,12 @@ import {
   type TaskStatus
 } from "@novel-extractor/config";
 import { toTaskStatus } from "@novel-extractor/domain/job";
-import type { BookUploadResultDto, CreateJobDto, JobDto } from "../../../shared/ipcTypes";
+import type {
+  BookUploadResultDto,
+  CreateJobDto,
+  JobDto,
+  JobTokenUsageDto
+} from "../../../shared/ipcTypes";
 import {
   AUTO_PROVIDER_OPTION_ID,
   type ExtractionModelSelectionMode,
@@ -62,6 +67,7 @@ export interface ExtractionJob {
   timing?: ExtractionJobTiming;
   output?: ExtractionJobOutput;
   inputSummary?: ExtractionJobInputSummary;
+  usage?: JobTokenUsageDto;
   tokenText?: string;
   failureReason?: string;
   logFilePath?: string;
@@ -330,6 +336,7 @@ export function mapJobDtoToExtractionJob(job: JobDto): ExtractionJob | null {
     timing: job.timing,
     output: job.output,
     inputSummary: job.inputSummary,
+    usage: job.usage ? { ...job.usage } : undefined,
     tokenText: job.tokenText,
     failureReason: job.failureReason,
     logFilePath: job.logFilePath,

@@ -553,6 +553,7 @@ describe("P0 desktop IPC handlers", () => {
       },
       timing: {
         startedAt: "2026-07-02T10:00:00.000Z",
+        completedAt: "2026-07-02T10:05:00.000Z",
         estimatedTotalMs: 600000,
         estimateFrozenAt: "2026-07-02T10:05:00.000Z"
       }
@@ -599,6 +600,7 @@ describe("P0 desktop IPC handlers", () => {
       },
       timing: {
         startedAt: "2026-07-02T10:00:00.000Z",
+        completedAt: "2026-07-02T10:10:00.000Z",
         initialWindowEstimateMs: 100000,
         effectiveTotalWindowCount: 10,
         executedWindowElapsedMs: 400000,
@@ -633,6 +635,8 @@ describe("P0 desktop IPC handlers", () => {
 
     expect(createInitialWindowEstimateMs).toHaveBeenCalledTimes(1);
     expect(resumedPatch.timing).toMatchObject({
+      accumulatedElapsedMs: 600000,
+      startedAt: "2026-07-02T10:11:00.000Z",
       initialWindowEstimateMs: 120000,
       effectiveTotalWindowCount: 6,
       estimateBaselineExecutedWindowCount: 4,
@@ -659,6 +663,132 @@ describe("P0 desktop IPC handlers", () => {
 
     expect(createInitialWindowEstimateMs).toHaveBeenCalledTimes(1);
     expect(nextPatch.timing?.estimatedTotalMs).toBe(900000);
+  });
+
+  it("adds a fixed persisted usage baseline without double-counting runtime state callbacks", () => {
+    const buildPatch = p0HandlersModule.toJobPatchFromRuntimeState;
+    const previousJob = {
+      id: "job-usage-baseline",
+      bookId: "book-1",
+      status: "running",
+      progressText: "进度：0/2 模板窗口",
+      usage: {
+        inputTokens: 70,
+        outputTokens: 30,
+        totalTokens: 100,
+        cacheHitTokens: 40,
+        cacheMissTokens: 30
+      },
+      input: {
+        bookId: "book-1",
+        templateIds: ["pill-analysis"],
+        providerConfigId: "provider-1",
+        modelId: "mock-model",
+        singleRunChapterCount: 3,
+        extractionChapterCount: 6,
+        overlapChapterCount: 1,
+        templateBatchSize: 1,
+        skipAlreadyExtracted: true
+      },
+      createdAt: "2026-07-02T10:00:00.000Z",
+      updatedAt: "2026-07-02T10:01:00.000Z"
+    } as ProjectRuntimeJobRecord;
+    const usageBaseline = previousJob.usage;
+    const runtimeState: JobRuntimeState = {
+      jobId: previousJob.id,
+      status: "running",
+      completedWindowCount: 1,
+      totalWindowCount: 2,
+      usage: {
+        inputTokens: 14,
+        outputTokens: 6,
+        totalTokens: 20,
+        cacheHitTokens: 8,
+        cacheMissTokens: 6
+      },
+      fee: null
+    };
+
+    const firstPatch = buildPatch(
+      runtimeState,
+      previousJob,
+      { now: () => "2026-07-02T10:02:00.000Z" },
+      { usageBaseline }
+    );
+    const secondPatch = buildPatch(
+      {
+        ...runtimeState,
+        usage: {
+          inputTokens: 21,
+          outputTokens: 9,
+          totalTokens: 30,
+          cacheHitTokens: 12,
+          cacheMissTokens: 9
+        }
+      },
+      { ...previousJob, ...firstPatch } as ProjectRuntimeJobRecord,
+      { now: () => "2026-07-02T10:03:00.000Z" },
+      { usageBaseline }
+    );
+
+    expect(firstPatch).toMatchObject({
+      usage: {
+        inputTokens: 84,
+        outputTokens: 36,
+        totalTokens: 120,
+        cacheHitTokens: 48,
+        cacheMissTokens: 36
+      },
+      tokenText: "Token 120 / 缓存命中率 57.14%"
+    });
+    expect(secondPatch).toMatchObject({
+      usage: {
+        inputTokens: 91,
+        outputTokens: 39,
+        totalTokens: 130,
+        cacheHitTokens: 52,
+        cacheMissTokens: 39
+      },
+      tokenText: "Token 130 / 缓存命中率 57.14%"
+    });
+  });
+
+  it("freezes paused time and adds only active segments after resume or failure", () => {
+    const pausedTiming = p0HandlersModule.toJobTimingDto(
+      {
+        status: "paused",
+        timing: {
+          startedAt: "2026-07-02T10:00:00.000Z",
+          completedAt: "2026-07-02T10:05:00.000Z"
+        }
+      },
+      "2026-07-02T10:20:00.000Z"
+    );
+    const resumedTiming = p0HandlersModule.toJobTimingDto(
+      {
+        status: "running",
+        timing: {
+          accumulatedElapsedMs: 300000,
+          startedAt: "2026-07-02T10:20:00.000Z"
+        }
+      },
+      "2026-07-02T10:22:00.000Z"
+    );
+    const failedTiming = p0HandlersModule.toJobTimingDto(
+      {
+        status: "failed",
+        timing: {
+          accumulatedElapsedMs: 300000,
+          startedAt: "2026-07-02T10:20:00.000Z",
+          completedAt: "2026-07-02T10:22:00.000Z"
+        }
+      },
+      "2026-07-02T11:00:00.000Z"
+    );
+
+    expect(pausedTiming?.elapsedMs).toBe(300000);
+    expect(resumedTiming?.elapsedMs).toBe(420000);
+    expect(failedTiming?.elapsedMs).toBe(420000);
   });
 
   it("estimates total runtime from the average completed window duration", () => {
@@ -1882,7 +2012,15 @@ describe("P0 desktop IPC handlers", () => {
         skipAlreadyExtracted: false
       });
       const failedJob = await startJobAndWaitForTerminal(contract, handlers, job.id);
-      expect(failedJob.status).toBe("failed");
+      expect(failedJob).toMatchObject({
+        status: "failed",
+        usage: {
+          inputTokens: 11,
+          outputTokens: 26,
+          totalTokens: 37
+        },
+        tokenText: "Token 37 / 缓存命中率 0.00%"
+      });
 
       const retryEnabledJob = await contract.invoke(handlers, "jobs:updateRetryPolicy", {
         jobId: job.id,
@@ -1899,6 +2037,17 @@ describe("P0 desktop IPC handlers", () => {
         { timeout: 15_000 }
       );
       expect(mockServer.requests).toHaveLength(3);
+      const completedRuntime = await contract.invoke(handlers, "projectRuntime:get", {
+        projectId: "project-a"
+      });
+      expect(completedRuntime.jobs.find((runtimeJob) => runtimeJob.id === job.id)).toMatchObject({
+        usage: {
+          inputTokens: 33,
+          outputTokens: 78,
+          totalTokens: 111
+        },
+        tokenText: "Token 111 / 缓存命中率 0.00%"
+      });
     } finally {
       await mockServer.close();
     }
@@ -2454,6 +2603,11 @@ describe("P0 desktop IPC handlers", () => {
       expect(pausedJob).toMatchObject({
         id: job.id,
         progressText: "进度：1/2 模板窗口",
+        usage: {
+          inputTokens: 11,
+          outputTokens: 26,
+          totalTokens: 37
+        },
         allowedActions: ["resume", "restart", "delete"]
       });
       expect(mockServer.requests).toHaveLength(1);
@@ -2471,7 +2625,12 @@ describe("P0 desktop IPC handlers", () => {
       expect(completedJob).toMatchObject({
         id: job.id,
         status: "completed",
-        progressText: "进度：2/2 模板窗口"
+        progressText: "进度：2/2 模板窗口",
+        usage: {
+          inputTokens: 22,
+          outputTokens: 52,
+          totalTokens: 74
+        }
       });
       expect(mockServer.requests).toHaveLength(2);
     } finally {
@@ -2700,7 +2859,7 @@ describe("P0 desktop IPC handlers", () => {
     }
   });
 
-  it("starts the visible elapsed timer from resume time after a failed persisted job", async () => {
+  it("starts a new active segment on resume while preserving failed-run elapsed time", async () => {
     const resumeStartedAt = "2026-07-02T12:00:00.000Z";
     let now = "2026-07-02T10:00:00.000Z";
     const updatedJobs: JobDto[] = [];
@@ -2786,7 +2945,7 @@ describe("P0 desktop IPC handlers", () => {
       const runningJob = updatedJobs.find((updatedJob) => updatedJob.status === "running");
       expect(runningJob?.timing).toMatchObject({
         startedAt: resumeStartedAt,
-        elapsedMs: 0
+        elapsedMs: 300000
       });
     } finally {
       await mockServer.close();
@@ -3163,7 +3322,13 @@ describe("P0 desktop IPC handlers", () => {
 
       expect(restartedJob).toMatchObject({
         id: job.id,
-        status: "completed"
+        status: "completed",
+        usage: {
+          inputTokens: 22,
+          outputTokens: 52,
+          totalTokens: 74
+        },
+        tokenText: "Token 74 / 缓存命中率 0.00%"
       });
       expect(mockServer.requests).toHaveLength(2);
     } finally {
@@ -5893,7 +6058,7 @@ describe("P0 desktop IPC handlers", () => {
         },
         timing: {
           startedAt: fixedNow,
-          elapsedMs: 0,
+          elapsedMs: 240000,
           estimatedTotalMs: 405000,
           estimateState: "available"
         }

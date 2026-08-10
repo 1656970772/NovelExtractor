@@ -713,7 +713,13 @@ describe("window run coverage context", () => {
       providerConfigId: "provider-2",
       apiKey: "sk-sensitive-window-fallback"
     });
-    const append = vi.fn(async (..._args: unknown[]) => {});
+    const taskLogger = await createTaskTextLogger({
+      clock: { now: () => "2026-07-01T00:00:00.000Z" },
+      jobId: "job-1",
+      projectRoot,
+      taskInfo: "任务 job-1，书籍 测试小说，模型 primary-model，模板 1 个"
+    });
+    const append = vi.spyOn(taskLogger, "append");
     const requestBodies: Record<string, unknown>[] = [];
     const requestUrls: string[] = [];
     const fetch = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
@@ -766,7 +772,7 @@ describe("window run coverage context", () => {
         })
       ]),
       registerReport: () => {},
-      taskLogger: { append, setSecrets: vi.fn() } as any,
+      taskLogger,
       templateBatchFailureRetryIntervalMs: 1
     });
 
@@ -815,15 +821,6 @@ describe("window run coverage context", () => {
       })
     );
     expect(append).toHaveBeenCalledWith(
-      ["错误", "输入敏感窗口触发"],
-      expect.objectContaining({
-        窗口: "1/1",
-        HTTP状态: 400,
-        供应商错误码: "image_content_policy_violation",
-        输入敏感判定: true
-      })
-    );
-    expect(append).toHaveBeenCalledWith(
       ["上下文", "输入敏感窗口二分"],
       expect.objectContaining({
         父章节范围: "151-153",
@@ -839,6 +836,17 @@ describe("window run coverage context", () => {
       ["上下文", "输入敏感单章跳过"],
       expect.objectContaining({ 章节编号: "152", HTTP状态: 400 })
     );
+    const jobSimpleLog = await fs.readFile(taskLogger.simpleAbsolutePath, "utf8");
+    expect(jobSimpleLog).toContain(
+      "切换模型：主模型 / primary-model → 备用模型 / fallback-model（输入敏感）"
+    );
+    expect(jobSimpleLog).toContain("模型候选均失败，开始二分敏感窗口 1/1，共 3 章");
+    expect(jobSimpleLog).toContain(
+      "二分敏感窗口：[第151章-第153章] → [第151章-第152章]、[第153章]"
+    );
+    expect(jobSimpleLog).toContain("处理二分子窗口：[第151章-第152章]");
+    expect(jobSimpleLog).toContain("单章仍触发输入敏感，跳过第152章");
+    expect(jobSimpleLog).toContain("敏感窗口二分完成：窗口 1/1，跳过第152章");
   }, 20000);
 
   it("retries a non-sensitive HTTP 529 inside a bisected child without skipping that chapter", async () => {

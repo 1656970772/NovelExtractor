@@ -782,6 +782,16 @@ async function recoverSensitiveWindowByBisection<Result>(input: {
   const processedSegments: Array<SensitiveBisectionSegment & { result: Result }> = [];
   const skippedChapterIdentifiers: string[] = [];
 
+  const appendRecoveryProgress = async (
+    tags: readonly ["上下文", string],
+    value: Record<string, unknown>
+  ): Promise<void> => {
+    await input.batchLogger.append(tags, value);
+    if (input.taskLogger && input.taskLogger !== input.batchLogger) {
+      await input.taskLogger.append(tags, value);
+    }
+  };
+
   const logSingleChapterSkip = async (
     chapter: SensitiveWindowChapter,
     error: unknown,
@@ -789,7 +799,7 @@ async function recoverSensitiveWindowByBisection<Result>(input: {
     branchPath: string
   ): Promise<void> => {
     skippedChapterIdentifiers.push(chapter.identifier);
-    await input.batchLogger.append(["上下文", "输入敏感单章跳过"], {
+    await appendRecoveryProgress(["上下文", "输入敏感单章跳过"], {
       批次ID: input.batchId,
       窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
       原章节范围: input.manifestWindow.submittedChapterRange,
@@ -811,7 +821,7 @@ async function recoverSensitiveWindowByBisection<Result>(input: {
       { branchPath: `${parentBranchPath}R`, chapters: parentChapters.slice(midpoint) }
     ].filter((child) => child.chapters.length > 0);
 
-    await input.batchLogger.append(["上下文", "输入敏感窗口二分"], {
+    await appendRecoveryProgress(["上下文", "输入敏感窗口二分"], {
       批次ID: input.batchId,
       窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
       原章节范围: input.manifestWindow.submittedChapterRange,
@@ -835,7 +845,7 @@ async function recoverSensitiveWindowByBisection<Result>(input: {
       const absolutePath = path.join(input.projectRoot, segment.manifestWindow.textPath);
       await fs.mkdir(path.dirname(absolutePath), { recursive: true });
       await fs.writeFile(absolutePath, segment.windowText, "utf8");
-      await input.batchLogger.append(["上下文", "输入敏感二分子窗口处理"], {
+      await appendRecoveryProgress(["上下文", "输入敏感二分子窗口处理"], {
         批次ID: input.batchId,
         窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
         章节范围: segment.manifestWindow.submittedChapterRange,
@@ -847,7 +857,7 @@ async function recoverSensitiveWindowByBisection<Result>(input: {
       try {
         const result = await input.processSegment(segment);
         processedSegments.push({ ...segment, result });
-        await input.batchLogger.append(["上下文", "输入敏感二分子窗口结果"], {
+        await appendRecoveryProgress(["上下文", "输入敏感二分子窗口结果"], {
           批次ID: input.batchId,
           窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
           章节范围: segment.manifestWindow.submittedChapterRange,
@@ -873,7 +883,7 @@ async function recoverSensitiveWindowByBisection<Result>(input: {
     }
   };
 
-  await input.batchLogger.append(["上下文", "输入敏感二分处理开始"], {
+  await appendRecoveryProgress(["上下文", "输入敏感二分处理开始"], {
     批次ID: input.batchId,
     窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
     原章节范围: input.manifestWindow.submittedChapterRange,
@@ -885,7 +895,7 @@ async function recoverSensitiveWindowByBisection<Result>(input: {
   } else {
     await processChildren(chapters, 1, "");
   }
-  await input.batchLogger.append(["上下文", "输入敏感二分处理结果"], {
+  await appendRecoveryProgress(["上下文", "输入敏感二分处理结果"], {
     批次ID: input.batchId,
     窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
     原章节范围: input.manifestWindow.submittedChapterRange,
@@ -894,12 +904,14 @@ async function recoverSensitiveWindowByBisection<Result>(input: {
     ),
     跳过章节编号: skippedChapterIdentifiers
   });
-  await input.taskLogger?.append(["简要流程", "输入敏感章节跳过"], {
-    窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
-    章节范围: input.manifestWindow.submittedChapterRange,
-    跳过章节编号: skippedChapterIdentifiers,
-    成功子窗口数: processedSegments.length
-  });
+  if (skippedChapterIdentifiers.length > 0) {
+    await input.taskLogger?.append(["简要流程", "输入敏感章节跳过"], {
+      窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
+      章节范围: input.manifestWindow.submittedChapterRange,
+      跳过章节编号: skippedChapterIdentifiers,
+      成功子窗口数: processedSegments.length
+    });
+  }
   return { processedSegments, skippedChapterIdentifiers };
 }
 
@@ -3659,6 +3671,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
     totalWindowCount: number;
     toolLoopRoundReasonCounts: Map<ToolLoopRoundReason, number>;
     onRequestRetry?(input: { error: unknown; nextRetryDelayMs: number }): Promise<void> | void;
+    onUsage?(usage: TokenUsage): Promise<void> | void;
     waitForRequestRetry?(delayMs: number): Promise<void>;
     windowText: string;
   }): Promise<{ content: string; outcomes: BatchOutcome[]; usage: TokenUsage }> {
@@ -3906,6 +3919,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         }
         const usageDelta = mapUsage(completion.normalizedUsage);
         usage = addUsage(usage, usageDelta);
+        await input.onUsage?.(usageDelta);
 
         await input.taskLogger?.append(["大模型返回"], {
           轮次: currentRoundIndex,
@@ -4465,12 +4479,16 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
             currentCandidate = nextCandidate ?? previousCandidate;
             client = createClientForCandidate(currentCandidate);
             switchCount += 1;
-            await input.taskLogger?.append(["上下文", "模型切换"], {
+            const modelSwitchLogValue = {
               ...(input.batchId ? { 批次ID: input.batchId } : {}),
               原因: sensitiveFailure ? "sensitive_input" : classification.reason,
               从: formatModelCandidate(previousCandidate),
               到: formatModelCandidate(currentCandidate)
-            });
+            };
+            await input.taskLogger?.append(["上下文", "模型切换"], modelSwitchLogValue);
+            if (options.taskLogger && options.taskLogger !== input.taskLogger) {
+              await options.taskLogger.append(["上下文", "模型切换"], modelSwitchLogValue);
+            }
             await options.onModelCandidateChanged?.({
               jobId: job.id,
               candidate: currentCandidate
@@ -5302,10 +5320,12 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
     job: WindowRunJobInput;
     manifestWindow: RuntimeWindowManifestWindow;
     onRequestRetry(input: { error: unknown; nextRetryDelayMs: number }): Promise<void> | void;
+    recordFailedUsage(usage: TokenUsage): Promise<void>;
     totalWindowCount: number;
     waitForRequestRetry(delayMs: number): Promise<void>;
   }): Promise<TemplateBatchPipelineProcessResult> {
     let secrets: string[] = [];
+    let observedUsage = { ...EMPTY_USAGE };
     const toolLoopRoundReasonCounts = new Map<ToolLoopRoundReason, number>();
     let wroteToolLoopRoundReasonSummary = false;
 
@@ -5375,6 +5395,9 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
           totalWindowCount: input.totalWindowCount,
           toolLoopRoundReasonCounts,
           onRequestRetry: input.onRequestRetry,
+          onUsage: (usageDelta) => {
+            observedUsage = addUsage(observedUsage, usageDelta);
+          },
           waitForRequestRetry: input.waitForRequestRetry,
           windowText: effectiveWindowText
         });
@@ -5417,6 +5440,10 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
           recovery.processedSegments.map((segment) => segment.result)
         );
       }
+      result = {
+        ...result,
+        usage: observedUsage
+      };
       let coverageRecordCount = 0;
 
       for (const outcome of result.outcomes) {
@@ -5470,6 +5497,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
       );
       return progress;
     } catch (error) {
+      await input.recordFailedUsage(observedUsage);
       try {
         await appendToolLoopRoundReasonSummary();
       } catch {
@@ -6175,6 +6203,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
                             })
                           );
                         },
+                        recordFailedUsage: runtimeControls.recordAuxiliaryUsage,
                         totalWindowCount: runtimeInput.windows.length,
                         waitForRequestRetry: runtimeControls.waitForInWindowRetry
                       });

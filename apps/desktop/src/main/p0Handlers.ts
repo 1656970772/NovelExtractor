@@ -248,6 +248,122 @@ function formatTokenText(
   return `Token ${usage?.totalTokens ?? 0} / 缓存命中率 ${cacheHitRate.toFixed(2)}%`;
 }
 
+const EMPTY_TOKEN_USAGE: TokenUsage = {
+  inputTokens: 0,
+  outputTokens: 0,
+  totalTokens: 0,
+  cacheHitTokens: 0,
+  cacheMissTokens: 0
+};
+
+function cloneTokenUsage(usage: TokenUsage | undefined, legacyTokenText?: string): TokenUsage {
+  if (usage) {
+    return { ...usage };
+  }
+
+  const totalTokensText = /^Token\s+(\d+)/u.exec(legacyTokenText ?? "")?.[1];
+  return totalTokensText === undefined
+    ? { ...EMPTY_TOKEN_USAGE }
+    : {
+        ...EMPTY_TOKEN_USAGE,
+        totalTokens: Number(totalTokensText)
+      };
+}
+
+function addTokenUsage(left: TokenUsage, right: TokenUsage): TokenUsage {
+  return {
+    inputTokens: left.inputTokens + right.inputTokens,
+    outputTokens: left.outputTokens + right.outputTokens,
+    totalTokens: left.totalTokens + right.totalTokens,
+    cacheHitTokens: (left.cacheHitTokens ?? 0) + (right.cacheHitTokens ?? 0),
+    cacheMissTokens: (left.cacheMissTokens ?? 0) + (right.cacheMissTokens ?? 0)
+  };
+}
+
+function calculateIsoElapsedMs(startedAt: string, endedAt: string): number | undefined {
+  const startedAtMs = Date.parse(startedAt);
+  const endedAtMs = Date.parse(endedAt);
+  if (Number.isNaN(startedAtMs) || Number.isNaN(endedAtMs)) {
+    return undefined;
+  }
+
+  return Math.max(0, endedAtMs - startedAtMs);
+}
+
+function calculateElapsedStageMs(
+  timing: ProjectRuntimeJobTimingRecord,
+  endedAt: string
+): number | undefined {
+  if (!timing.startedAt) {
+    return undefined;
+  }
+
+  const effectiveEndedAt = timing.tokenPlanWaitStartedAt ?? endedAt;
+  const rawElapsedMs = calculateIsoElapsedMs(timing.startedAt, effectiveEndedAt);
+  return rawElapsedMs === undefined
+    ? undefined
+    : Math.max(0, rawElapsedMs - Math.max(0, timing.tokenPlanWaitElapsedMs ?? 0));
+}
+
+function calculateCumulativeElapsedMs(
+  timing: ProjectRuntimeJobTimingRecord | undefined,
+  endedAt: string
+): number {
+  if (!timing) {
+    return 0;
+  }
+
+  return (
+    Math.max(0, timing.accumulatedElapsedMs ?? 0) +
+    Math.max(0, calculateElapsedStageMs(timing, timing.completedAt ?? endedAt) ?? 0)
+  );
+}
+
+export function toJobTimingDto(
+  job: Pick<ProjectRuntimeJobRecord, "status" | "timing">,
+  nowIso: string
+): JobTimingDto | undefined {
+  const timing = job.timing;
+  if (!timing?.startedAt) {
+    return undefined;
+  }
+
+  const elapsedEndAt = timing.completedAt ?? nowIso;
+  const currentStageElapsedMs = timing.tokenPlanWaitStartedAt
+    ? (timing.tokenPlanWaitFrozenElapsedMs ??
+      calculateElapsedStageMs(timing, timing.tokenPlanWaitStartedAt))
+    : calculateElapsedStageMs(timing, elapsedEndAt);
+  const elapsedMs =
+    Math.max(0, timing.accumulatedElapsedMs ?? 0) +
+    Math.max(0, currentStageElapsedMs ?? 0);
+  const estimatedTotalMs = timing.estimatedTotalMs;
+  const hasEstimatedTotal = estimatedTotalMs !== undefined;
+  const estimateState: JobTimingDto["estimateState"] =
+    job.status === "paused" && hasEstimatedTotal
+      ? "frozen"
+      : hasEstimatedTotal && (job.status === "running" || job.status === "completed")
+        ? "available"
+        : job.status === "running"
+          ? "calculating"
+          : "unknown";
+  const dto: JobTimingDto = {
+    startedAt: timing.startedAt,
+    elapsedUpdatedAt: timing.tokenPlanWaitStartedAt ?? timing.completedAt ?? nowIso,
+    elapsedTimerState: timing.tokenPlanWaitStartedAt ? "waiting_token_plan" : "running",
+    estimateState,
+    elapsedMs
+  };
+
+  if (timing.completedAt !== undefined) {
+    dto.completedAt = timing.completedAt;
+  }
+  if (estimatedTotalMs !== undefined) {
+    dto.estimatedTotalMs = estimatedTotalMs;
+  }
+
+  return dto;
+}
+
 function formatRuntimeProgress(state: Pick<JobRuntimeState, "completedWindowCount" | "totalWindowCount">): string {
   return `进度：${state.completedWindowCount}/${state.totalWindowCount} 模板窗口`;
 }
@@ -258,6 +374,7 @@ function toJobStatusFromRuntime(status: JobRuntimeState["status"]): JobStatus {
 
 interface RuntimeEstimateOptions {
   createInitialWindowEstimateMs?: () => number;
+  usageBaseline?: TokenUsage;
 }
 
 interface RuntimeWindowMetrics {
@@ -501,12 +618,25 @@ export function toJobPatchFromRuntimeState(
   const previousTiming = previousJob?.timing;
   const timing: ProjectRuntimeJobTimingRecord = previousTiming ? { ...previousTiming } : {};
   const metrics = getRuntimeWindowMetrics(state);
+  const isResumeTransition = previousJob?.status === "paused" && status === "running";
+
+  if (isResumeTransition) {
+    timing.accumulatedElapsedMs = calculateCumulativeElapsedMs(previousTiming, now);
+    timing.startedAt = now;
+    timing.completedAt = undefined;
+    timing.tokenPlanWaitStartedAt = undefined;
+    timing.tokenPlanWaitFrozenElapsedMs = undefined;
+    timing.tokenPlanWaitElapsedMs = 0;
+  }
 
   if (state.status === "running" && !timing.startedAt) {
     timing.startedAt = now;
   }
 
-  if ((status === "completed" || status === "failed") && !timing.completedAt) {
+  if (
+    (status === "paused" || status === "completed" || status === "failed") &&
+    !timing.completedAt
+  ) {
     timing.completedAt = now;
   }
 
@@ -519,7 +649,6 @@ export function toJobPatchFromRuntimeState(
     progress.executedWindowCount = metrics.executedWindowCount;
   }
   applyRuntimeEstimateMetadata(timing, metrics);
-  const isResumeTransition = previousJob?.status === "paused" && status === "running";
   if (isResumeTransition) {
     beginRuntimeEstimateStage(timing, metrics, estimateOptions);
   }
@@ -557,10 +686,16 @@ export function toJobPatchFromRuntimeState(
     timing.estimateFrozenAt = now;
   }
 
+  const usage = addTokenUsage(
+    cloneTokenUsage(estimateOptions.usageBaseline),
+    state.usage
+  );
+
   return {
     status,
     progressText: formatRuntimeProgress(state),
-    tokenText: formatTokenText(state.usage),
+    usage,
+    tokenText: formatTokenText(usage),
     failureReason: state.failureReason,
     progress,
     timing
@@ -702,68 +837,14 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
   }
 
   function calculateElapsedMs(startedAt: string, endedAt: string): number | undefined {
-    const startedAtMs = Date.parse(startedAt);
-    const endedAtMs = Date.parse(endedAt);
-    if (Number.isNaN(startedAtMs) || Number.isNaN(endedAtMs)) {
-      return undefined;
-    }
-
-    return Math.max(0, endedAtMs - startedAtMs);
+    return calculateIsoElapsedMs(startedAt, endedAt);
   }
 
   function calculateActiveElapsedMs(
     timing: ProjectRuntimeJobTimingRecord,
     endedAt: string
   ): number | undefined {
-    if (!timing.startedAt) {
-      return undefined;
-    }
-
-    const rawElapsedMs = calculateElapsedMs(timing.startedAt, endedAt);
-    return rawElapsedMs === undefined
-      ? undefined
-      : Math.max(0, rawElapsedMs - Math.max(0, timing.tokenPlanWaitElapsedMs ?? 0));
-  }
-
-  function toJobTimingDto(job: P0JobRecord, nowIso: string): JobTimingDto | undefined {
-    const timing = job.timing;
-    if (!timing?.startedAt) {
-      return undefined;
-    }
-
-    const elapsedEndAt = timing.completedAt ?? nowIso;
-    const elapsedMs = timing.tokenPlanWaitStartedAt
-      ? (timing.tokenPlanWaitFrozenElapsedMs ??
-        calculateActiveElapsedMs(timing, timing.tokenPlanWaitStartedAt))
-      : calculateActiveElapsedMs(timing, elapsedEndAt);
-    const estimatedTotalMs = timing.estimatedTotalMs;
-    const hasEstimatedTotal = estimatedTotalMs !== undefined;
-    const estimateState: JobTimingDto["estimateState"] =
-      job.status === "paused" && hasEstimatedTotal
-        ? "frozen"
-        : hasEstimatedTotal && (job.status === "running" || job.status === "completed")
-          ? "available"
-          : job.status === "running"
-            ? "calculating"
-            : "unknown";
-    const dto: JobTimingDto = {
-      startedAt: timing.startedAt,
-      elapsedUpdatedAt: timing.tokenPlanWaitStartedAt ?? nowIso,
-      elapsedTimerState: timing.tokenPlanWaitStartedAt ? "waiting_token_plan" : "running",
-      estimateState
-    };
-
-    if (timing.completedAt !== undefined) {
-      dto.completedAt = timing.completedAt;
-    }
-    if (elapsedMs !== undefined) {
-      dto.elapsedMs = elapsedMs;
-    }
-    if (estimatedTotalMs !== undefined) {
-      dto.estimatedTotalMs = estimatedTotalMs;
-    }
-
-    return dto;
+    return calculateElapsedStageMs(timing, endedAt);
   }
 
   function toInputSummaryDto(
@@ -811,6 +892,7 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
         canOpenOutputDirectory: job.status === "completed"
       },
       inputSummary: toInputSummaryDto(job, book, templates),
+      usage: job.usage ? { ...job.usage } : undefined,
       tokenText: job.tokenText,
       failureReason: job.failureReason,
       logFilePath: job.logFilePath,
@@ -1589,10 +1671,15 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
       !shouldRestartFromScratch && (job.status === "paused" || job.status === "failed");
     const shouldStartNewVisibleTimer =
       shouldRestartFromScratch || job.status === "paused" || job.status === "failed";
+    const now = clock.now();
     const runningStartedAt =
       shouldStartNewVisibleTimer
-        ? clock.now()
-        : (job.timing?.startedAt ?? clock.now());
+        ? now
+        : (job.timing?.startedAt ?? now);
+    const accumulatedElapsedMs = shouldStartNewVisibleTimer
+      ? calculateCumulativeElapsedMs(job.timing, now)
+      : Math.max(0, job.timing?.accumulatedElapsedMs ?? 0);
+    const usage = cloneTokenUsage(job.usage, job.tokenText);
     const initialWindowEstimateMs = createInitialWindowEstimateMs();
     const previouslyCompletedWindowCount = shouldContinuePreviousRun
       ? clampWindowCount(
@@ -1606,7 +1693,8 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
     return {
       status: "running",
       progressText: `进度：0/${input.initialTotalWindowCount} 模板窗口`,
-      tokenText: formatTokenText(null),
+      usage,
+      tokenText: formatTokenText(usage),
       failureReason: undefined,
       logFilePath: input.logFilePath ?? job.logFilePath,
       progress: {
@@ -1619,6 +1707,7 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
         ...job.timing,
         startedAt: runningStartedAt,
         completedAt: undefined,
+        accumulatedElapsedMs,
         tokenPlanWaitStartedAt: undefined,
         tokenPlanWaitFrozenElapsedMs: undefined,
         tokenPlanWaitElapsedMs: shouldStartNewVisibleTimer
@@ -1657,6 +1746,7 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
     runOptions?: RunModelBackedJobOptions
   ): Promise<JobDto> {
     const initialRunJob = withRunOptions(job, runOptions);
+    const usageBaseline = cloneTokenUsage(initialRunJob.usage, initialRunJob.tokenText);
     let runningJob = initialRunJob;
     let taskLogger: TaskTextLogger | undefined;
 
@@ -1786,7 +1876,10 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
           }
           await updateJob(
             currentJob,
-            toJobPatchFromRuntimeState(state, currentJob, clock, { createInitialWindowEstimateMs })
+            toJobPatchFromRuntimeState(state, currentJob, clock, {
+              createInitialWindowEstimateMs,
+              usageBaseline
+            })
           );
         },
         providerStore,
@@ -2147,6 +2240,7 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
           completedWindowCount: 0,
           totalWindowCount
         },
+        usage: cloneTokenUsage(undefined),
         tokenText: formatTokenText(null),
         input: normalizedInput,
         createdAt: now,
