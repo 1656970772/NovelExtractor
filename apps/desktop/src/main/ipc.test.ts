@@ -65,11 +65,13 @@ function createHandlers(): DesktopIpcHandlers {
     }),
     "project:list": async () => [],
     "settings:get": async () => ({
+      autoSwitchModelOnSensitiveInput: true,
       defaultProjectStorageDirectory: "C:\\NovelExtractor\\projects",
       effectiveProjectStorageDirectory: "C:\\NovelExtractor\\projects",
       projectStorageDirectory: undefined
     }),
     "settings:save": async (input) => ({
+      autoSwitchModelOnSensitiveInput: input.autoSwitchModelOnSensitiveInput ?? true,
       defaultProjectStorageDirectory: "C:\\NovelExtractor\\projects",
       effectiveProjectStorageDirectory: input.projectStorageDirectory ?? "C:\\NovelExtractor\\projects",
       projectStorageDirectory: input.projectStorageDirectory
@@ -246,6 +248,7 @@ describe("desktop IPC contract", () => {
       createdAt: string;
     }>();
     expectTypeOf<SaveDesktopSettingsDto>().toMatchTypeOf<{
+      autoSwitchModelOnSensitiveInput?: boolean;
       projectStorageDirectory?: string;
     }>();
     expectTypeOf<SaveProviderDto>().toMatchTypeOf<{

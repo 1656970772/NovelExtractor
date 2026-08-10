@@ -447,6 +447,30 @@ describe("task progress log summarizer", () => {
         }
       })
     ).toBe("04:52:05 敏感章节定位完成：跳过第152章，剩余 9 个提交章节");
+
+    expect(
+      summarizeTaskLogEntry({
+        tags: ["上下文", "输入敏感二分处理开始"],
+        timestamp: "2026-07-02T04:52:06.000Z",
+        value: { 窗口: "1/1", 提交章节数: 10 }
+      })
+    ).toBe("04:52:06 模型候选均失败，开始二分敏感窗口 1/1，共 10 章");
+
+    expect(
+      summarizeTaskLogEntry({
+        tags: ["上下文", "输入敏感窗口二分"],
+        timestamp: "2026-07-02T04:52:07.000Z",
+        value: { 父章节范围: "1-10", 左半窗: "1-5", 右半窗: "6-10" }
+      })
+    ).toBe("04:52:07 二分敏感窗口：[第1章-第10章] → [第1章-第5章]、[第6章-第10章]");
+
+    expect(
+      summarizeTaskLogEntry({
+        tags: ["上下文", "输入敏感单章跳过"],
+        timestamp: "2026-07-02T04:52:08.000Z",
+        value: { 章节编号: "7", HTTP状态: 400, 供应商错误码: "sensitive_input" }
+      })
+    ).toBe("04:52:08 单章仍触发输入敏感，跳过第7章（HTTP 400，code=sensitive_input）");
   });
 
   it("summarizes recoverable tool errors with classification without leaking full tool output", () => {

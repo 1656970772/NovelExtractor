@@ -18,42 +18,40 @@ type FallbackProvider = Pick<
   "id" | "displayName" | "enabled" | "hasApiKey" | "models"
 >;
 
-function selectModel(provider: FallbackProvider): ProviderViewDto["models"][number] | undefined {
-  const enabledModels = provider.models.filter((model) => model.enabled);
-
-  return enabledModels.find((model) => model.isDefault) ?? enabledModels[0];
-}
-
-function toCandidate(provider: FallbackProvider): ModelFallbackCandidate | undefined {
+function toCandidates(provider: FallbackProvider): ModelFallbackCandidate[] {
   if (!provider.enabled || !provider.hasApiKey) {
-    return undefined;
+    return [];
   }
 
-  const model = selectModel(provider);
-  if (!model) {
-    return undefined;
-  }
+  const enabledModels = provider.models.filter((model) => model.enabled);
+  const defaultModel = enabledModels.find((model) => model.isDefault);
+  const orderedModels = defaultModel
+    ? [defaultModel, ...enabledModels.filter((model) => model !== defaultModel)]
+    : enabledModels;
 
-  return {
+  return orderedModels.map((model) => ({
     providerConfigId: provider.id,
     providerDisplayName: provider.displayName,
     modelId: model.id,
     modelDisplayName: model.displayName
-  };
+  }));
 }
 
 export function createModelFallbackPlan(
   providers: readonly FallbackProvider[],
-  initialProviderConfigId: string
+  initialProviderConfigId: string,
+  initialModelId?: string
 ): ModelFallbackPlan {
-  const candidates = providers.flatMap((provider) => {
-    const candidate = toCandidate(provider);
-    return candidate ? [candidate] : [];
-  });
-  let index = Math.max(
-    0,
-    candidates.findIndex((candidate) => candidate.providerConfigId === initialProviderConfigId)
+  const candidates = providers.flatMap(toCandidates);
+  const exactInitialIndex = candidates.findIndex(
+    (candidate) =>
+      candidate.providerConfigId === initialProviderConfigId &&
+      (initialModelId === undefined || candidate.modelId === initialModelId)
   );
+  const initialProviderIndex = candidates.findIndex(
+    (candidate) => candidate.providerConfigId === initialProviderConfigId
+  );
+  let index = Math.max(0, exactInitialIndex >= 0 ? exactInitialIndex : initialProviderIndex);
 
   return {
     candidateCount: () => candidates.length,

@@ -42,7 +42,7 @@ describe("createModelFallbackPlan", () => {
     expect(plan.advance()?.providerConfigId).toBe("minimax");
   });
 
-  it("filters disabled providers, providers without API keys, and providers without enabled models", () => {
+  it("filters unavailable providers and keeps every enabled model with the default first", () => {
     const plan = createModelFallbackPlan(
       [
         provider({ id: "disabled", displayName: "Disabled", enabled: false }),
@@ -70,7 +70,36 @@ describe("createModelFallbackPlan", () => {
       modelId: "default",
       modelDisplayName: "Default"
     });
-    expect(plan.advance()).toEqual(plan.current());
+    expect(plan.candidateCount()).toBe(2);
+    expect(plan.advance()).toEqual({
+      providerConfigId: "valid",
+      providerDisplayName: "Valid",
+      modelId: "first",
+      modelDisplayName: "First"
+    });
+    expect(plan.advance()?.modelId).toBe("default");
+  });
+
+  it("starts from the explicitly selected model before cycling remaining candidates", () => {
+    const plan = createModelFallbackPlan(
+      [
+        provider({
+          id: "primary",
+          displayName: "Primary",
+          models: [
+            { id: "default", displayName: "Default", enabled: true, isDefault: true },
+            { id: "selected", displayName: "Selected", enabled: true, isDefault: false }
+          ]
+        }),
+        provider({ id: "backup", displayName: "Backup" })
+      ],
+      "primary",
+      "selected"
+    );
+
+    expect(plan.current()?.modelId).toBe("selected");
+    expect(plan.advance()?.providerConfigId).toBe("backup");
+    expect(plan.advance()?.modelId).toBe("default");
   });
 
   it("falls back to the first enabled model when no enabled default exists", () => {

@@ -192,6 +192,7 @@ export interface WindowRunServiceOptions {
   fetch?: FetchLike;
   findExistingReport(input: { bookId: string; fileName: string }): ReportAsset | undefined;
   idGenerator: IdGenerator;
+  isSensitiveModelFallbackEnabled?: () => boolean | Promise<boolean>;
   onRuntimeCreated?(input: { jobId: string; runtime: JobRuntime }): Promise<void> | void;
   onRuntimeSettled?(input: { jobId: string; runtime: JobRuntime }): Promise<void> | void;
   onModelCandidateChanged?(input: { jobId: string; candidate: ModelFallbackCandidate }): Promise<void> | void;
@@ -362,20 +363,23 @@ interface RuntimeChatClient {
   resolveTokenPlanRetryDelay(error: unknown): Promise<number | undefined>;
 }
 
-interface SensitiveWindowChapterProbe {
-  chapterIndex: number;
+interface SensitiveWindowChapter {
   identifier: string;
   text: string;
   title: string;
 }
 
-interface SensitiveWindowRecoveryResult {
-  claimProbeUsage(): TokenUsage;
+interface SensitiveBisectionSegment {
+  branchPath: string;
+  chapters: SensitiveWindowChapter[];
+  depth: number;
   manifestWindow: RuntimeWindowManifestWindow;
-  remainingContextChapterCount: number;
-  remainingSubmittedChapterCount: number;
-  skippedChapterIdentifiers: string[];
   windowText: string;
+}
+
+interface SensitiveBisectionRecoveryResult<Result> {
+  processedSegments: Array<SensitiveBisectionSegment & { result: Result }>;
+  skippedChapterIdentifiers: string[];
 }
 
 function getWindowMetadata(window: JobWindowInput): RuntimeWindowManifestWindow {
@@ -669,14 +673,14 @@ function toSensitiveChapterIdentifier(title: string): string {
   return englishMatch?.[1] ?? title;
 }
 
-function renderSensitiveChapterProbeText(title: string, content: string): string {
+function renderSensitiveBisectionChapterText(title: string, content: string): string {
   return content.length > 0 ? `# ${title}\n\n${content}` : `# ${title}`;
 }
 
-function parseWindowChaptersForSensitiveProbe(input: {
+function parseSubmittedWindowChapters(input: {
   manifestWindow: RuntimeWindowManifestWindow;
   windowText: string;
-}): SensitiveWindowChapterProbe[] {
+}): SensitiveWindowChapter[] {
   const chapters = parseChapters(input.windowText);
   const expectedTitles = input.manifestWindow.contextChapterTitles;
   const titlesMatch =
@@ -684,65 +688,219 @@ function parseWindowChaptersForSensitiveProbe(input: {
     chapters.every((chapter, index) => chapter.title === expectedTitles[index]);
   if (!titlesMatch) {
     throw new Error(
-      `窗口 ${input.manifestWindow.windowId} 逐章探测前解析结果与窗口清单不一致，无法安全隔离敏感章节。`
+      `窗口 ${input.manifestWindow.windowId} 二分处理前解析结果与窗口清单不一致，无法安全隔离敏感章节。`
     );
   }
 
-  return chapters.map((chapter) => ({
-    chapterIndex: chapter.index,
+  const parsedChapters = chapters.map((chapter) => ({
     identifier: toSensitiveChapterIdentifier(chapter.title),
-    text: renderSensitiveChapterProbeText(chapter.title, chapter.content),
+    text: renderSensitiveBisectionChapterText(chapter.title, chapter.content),
     title: chapter.title
   }));
+  const submittedChapters: SensitiveWindowChapter[] = [];
+  let searchStartIndex = 0;
+  for (const submittedTitle of input.manifestWindow.submittedChapterTitles) {
+    const matchedIndex = parsedChapters.findIndex(
+      (chapter, index) => index >= searchStartIndex && chapter.title === submittedTitle
+    );
+    if (matchedIndex < 0) {
+      throw new Error(
+        `窗口 ${input.manifestWindow.windowId} 找不到待提交章节“${submittedTitle}”，无法进行敏感二分处理。`
+      );
+    }
+    submittedChapters.push(parsedChapters[matchedIndex]!);
+    searchStartIndex = matchedIndex + 1;
+  }
+  if (submittedChapters.length === 0) {
+    throw new Error(`窗口 ${input.manifestWindow.windowId} 没有可进行敏感二分处理的提交章节。`);
+  }
+  return submittedChapters;
 }
 
-function toFilteredChapterRange(titles: readonly string[]): string {
-  if (titles.length === 0) {
+function toSensitiveBisectionChapterRange(chapters: readonly SensitiveWindowChapter[]): string {
+  const first = chapters[0]?.identifier;
+  const last = chapters.at(-1)?.identifier;
+  if (!first || !last) {
     return "无";
   }
-  return titles.map(toSensitiveChapterIdentifier).join(",");
+  return chapters.length === 1 ? first : `${first}-${last}`;
 }
 
-function createSensitiveFilteredWindow(input: {
-  chapters: readonly SensitiveWindowChapterProbe[];
+function createSensitiveBisectionSegment(input: {
+  branchPath: string;
+  chapters: readonly SensitiveWindowChapter[];
+  depth: number;
   manifestWindow: RuntimeWindowManifestWindow;
-  sensitiveChapterIndexes: ReadonlySet<number>;
-}): Omit<SensitiveWindowRecoveryResult, "claimProbeUsage"> {
-  const remainingChapters = input.chapters.filter(
-    (chapter) => !input.sensitiveChapterIndexes.has(chapter.chapterIndex)
-  );
-  const skippedChapters = input.chapters.filter((chapter) =>
-    input.sensitiveChapterIndexes.has(chapter.chapterIndex)
-  );
-  const skippedTitleSet = new Set(skippedChapters.map((chapter) => chapter.title));
-  const remainingSubmittedChapterTitles = input.manifestWindow.submittedChapterTitles.filter(
-    (title) => !skippedTitleSet.has(title)
-  );
-  const windowText = remainingChapters.map((chapter) => chapter.text).join("\n\n");
-  const filteredHash = createHash("sha256").update(windowText).digest("hex");
+}): SensitiveBisectionSegment {
+  const chapters = [...input.chapters];
+  const windowText = chapters.map((chapter) => chapter.text).join("\n\n");
+  const windowHash = createHash("sha256").update(windowText).digest("hex");
   const extension = path.posix.extname(input.manifestWindow.fileName) || ".txt";
   const baseName = path.posix.basename(input.manifestWindow.fileName, extension);
-  const fileName = `${baseName}.sensitive-filtered-${filteredHash.slice(0, 12)}${extension}`;
+  const fileName = `${baseName}.sensitive-bisect-${input.branchPath.toLowerCase()}-${windowHash.slice(0, 12)}${extension}`;
   const normalizedTextPath = input.manifestWindow.textPath.replace(/\\/gu, "/");
   const textPath = path.posix.join(path.posix.dirname(normalizedTextPath), fileName);
+  const chapterTitles = chapters.map((chapter) => chapter.title);
+  const chapterRange = toSensitiveBisectionChapterRange(chapters);
 
   return {
+    branchPath: input.branchPath,
+    chapters,
+    depth: input.depth,
     manifestWindow: {
       ...input.manifestWindow,
+      windowId: `${input.manifestWindow.windowId}-sensitive-${input.branchPath.toLowerCase()}-${windowHash.slice(0, 8)}`,
       fileName,
       textPath,
-      windowHash: filteredHash,
-      contextChapterRange: toFilteredChapterRange(remainingChapters.map((chapter) => chapter.title)),
-      submittedChapterRange: toFilteredChapterRange(remainingSubmittedChapterTitles),
-      contextChapterTitles: remainingChapters.map((chapter) => chapter.title),
-      submittedChapterTitles: remainingSubmittedChapterTitles,
+      windowHash,
+      contextChapterRange: chapterRange,
+      submittedChapterRange: chapterRange,
+      contextChapterTitles: chapterTitles,
+      submittedChapterTitles: chapterTitles,
       characterCount: windowText.length
     },
-    remainingContextChapterCount: remainingChapters.length,
-    remainingSubmittedChapterCount: remainingSubmittedChapterTitles.length,
-    skippedChapterIdentifiers: skippedChapters.map((chapter) => chapter.identifier),
     windowText
   };
+}
+
+async function recoverSensitiveWindowByBisection<Result>(input: {
+  batchId: string;
+  batchLogger: TaskTextLogger;
+  initialError: unknown;
+  isSensitiveFailure(error: unknown): boolean;
+  manifestWindow: RuntimeWindowManifestWindow;
+  processSegment(segment: SensitiveBisectionSegment): Promise<Result>;
+  projectRoot: string;
+  taskLogger?: TaskTextLogger;
+  totalWindowCount: number;
+  windowText: string;
+}): Promise<SensitiveBisectionRecoveryResult<Result>> {
+  const chapters = parseSubmittedWindowChapters({
+    manifestWindow: input.manifestWindow,
+    windowText: input.windowText
+  });
+  const processedSegments: Array<SensitiveBisectionSegment & { result: Result }> = [];
+  const skippedChapterIdentifiers: string[] = [];
+
+  const logSingleChapterSkip = async (
+    chapter: SensitiveWindowChapter,
+    error: unknown,
+    depth: number,
+    branchPath: string
+  ): Promise<void> => {
+    skippedChapterIdentifiers.push(chapter.identifier);
+    await input.batchLogger.append(["上下文", "输入敏感单章跳过"], {
+      批次ID: input.batchId,
+      窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
+      原章节范围: input.manifestWindow.submittedChapterRange,
+      章节编号: chapter.identifier,
+      二分深度: depth,
+      二分路径: branchPath,
+      ...createLlmFailureDiagnosticLogValue(error)
+    });
+  };
+
+  const processChildren = async (
+    parentChapters: readonly SensitiveWindowChapter[],
+    depth: number,
+    parentBranchPath: string
+  ): Promise<void> => {
+    const midpoint = Math.ceil(parentChapters.length / 2);
+    const childChapterGroups = [
+      { branchPath: `${parentBranchPath}L`, chapters: parentChapters.slice(0, midpoint) },
+      { branchPath: `${parentBranchPath}R`, chapters: parentChapters.slice(midpoint) }
+    ].filter((child) => child.chapters.length > 0);
+
+    await input.batchLogger.append(["上下文", "输入敏感窗口二分"], {
+      批次ID: input.batchId,
+      窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
+      原章节范围: input.manifestWindow.submittedChapterRange,
+      父章节范围: toSensitiveBisectionChapterRange(parentChapters),
+      左半窗: childChapterGroups[0]
+        ? toSensitiveBisectionChapterRange(childChapterGroups[0].chapters)
+        : "无",
+      右半窗: childChapterGroups[1]
+        ? toSensitiveBisectionChapterRange(childChapterGroups[1].chapters)
+        : "无",
+      二分深度: depth
+    });
+
+    for (const child of childChapterGroups) {
+      const segment = createSensitiveBisectionSegment({
+        branchPath: child.branchPath,
+        chapters: child.chapters,
+        depth,
+        manifestWindow: input.manifestWindow
+      });
+      const absolutePath = path.join(input.projectRoot, segment.manifestWindow.textPath);
+      await fs.mkdir(path.dirname(absolutePath), { recursive: true });
+      await fs.writeFile(absolutePath, segment.windowText, "utf8");
+      await input.batchLogger.append(["上下文", "输入敏感二分子窗口处理"], {
+        批次ID: input.batchId,
+        窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
+        章节范围: segment.manifestWindow.submittedChapterRange,
+        章节数: segment.chapters.length,
+        二分深度: segment.depth,
+        二分路径: segment.branchPath,
+        子窗口文件: segment.manifestWindow.textPath
+      });
+      try {
+        const result = await input.processSegment(segment);
+        processedSegments.push({ ...segment, result });
+        await input.batchLogger.append(["上下文", "输入敏感二分子窗口结果"], {
+          批次ID: input.batchId,
+          窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
+          章节范围: segment.manifestWindow.submittedChapterRange,
+          二分深度: segment.depth,
+          二分路径: segment.branchPath,
+          结果: "成功"
+        });
+      } catch (error) {
+        if (!input.isSensitiveFailure(error)) {
+          throw error;
+        }
+        if (segment.chapters.length === 1) {
+          await logSingleChapterSkip(
+            segment.chapters[0]!,
+            error,
+            segment.depth,
+            segment.branchPath
+          );
+          continue;
+        }
+        await processChildren(segment.chapters, depth + 1, segment.branchPath);
+      }
+    }
+  };
+
+  await input.batchLogger.append(["上下文", "输入敏感二分处理开始"], {
+    批次ID: input.batchId,
+    窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
+    原章节范围: input.manifestWindow.submittedChapterRange,
+    提交章节数: chapters.length,
+    处理方式: "模型切换候选耗尽后递归二分，单章仍敏感时跳过"
+  });
+  if (chapters.length === 1) {
+    await logSingleChapterSkip(chapters[0]!, input.initialError, 0, "ROOT");
+  } else {
+    await processChildren(chapters, 1, "");
+  }
+  await input.batchLogger.append(["上下文", "输入敏感二分处理结果"], {
+    批次ID: input.batchId,
+    窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
+    原章节范围: input.manifestWindow.submittedChapterRange,
+    成功子窗口: processedSegments.map(
+      (segment) => segment.manifestWindow.submittedChapterRange
+    ),
+    跳过章节编号: skippedChapterIdentifiers
+  });
+  await input.taskLogger?.append(["简要流程", "输入敏感章节跳过"], {
+    窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
+    章节范围: input.manifestWindow.submittedChapterRange,
+    跳过章节编号: skippedChapterIdentifiers,
+    成功子窗口数: processedSegments.length
+  });
+  return { processedSegments, skippedChapterIdentifiers };
 }
 
 function createAllSensitiveNoUpdateResult(
@@ -761,6 +919,39 @@ function createAllSensitiveNoUpdateResult(
     content: "NO_UPDATE",
     outcomes: tracker.outcomes(),
     usage
+  };
+}
+
+function aggregateSensitiveBisectionBatchResults(
+  templates: readonly TemplateDto[],
+  results: readonly { content: string; outcomes: BatchOutcome[]; usage: TokenUsage }[]
+): { content: string; outcomes: BatchOutcome[]; usage: TokenUsage } {
+  if (results.length === 0) {
+    return createAllSensitiveNoUpdateResult(templates, { ...EMPTY_USAGE });
+  }
+
+  const tracker = createBatchOutcomeTracker(
+    templates.map((template) => ({
+      templateId: template.id,
+      templateName: template.name,
+      outputFileName: template.fileName
+    }))
+  );
+  for (const template of templates) {
+    const childOutcomes = results.flatMap((result) =>
+      result.outcomes.filter((outcome) => outcome.outputFileName === template.fileName)
+    );
+    if (childOutcomes.some((outcome) => outcome.status === "written")) {
+      tracker.recordWritten(template.fileName);
+    } else {
+      tracker.recordNoUpdate(template.fileName, "所有成功二分子窗口均无更新");
+    }
+  }
+
+  return {
+    content: results.map((result) => result.content).join("\n\n"),
+    outcomes: tracker.outcomes(),
+    usage: results.reduce((total, result) => addUsage(total, result.usage), { ...EMPTY_USAGE })
   };
 }
 
@@ -2962,6 +3153,10 @@ function formatModelCandidate(candidate: ModelFallbackCandidate): string {
   return `${candidate.providerDisplayName} / ${candidate.modelDisplayName}`;
 }
 
+function modelCandidateKey(candidate: ModelFallbackCandidate): string {
+  return `${candidate.providerConfigId}/${candidate.modelId}`;
+}
+
 export function createWindowRunService(options: WindowRunServiceOptions): WindowRunService {
   const monotonicNow = options.monotonicNow ?? (() => performance.now());
   type TokenPlanWaitRuntimeState = {
@@ -4135,23 +4330,25 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         modelDisplayName: model?.displayName ?? modelId
       };
     };
-    const fallbackPlan =
+    const fallbackPlan = createModelFallbackPlan(
+      providerConfigs.map((providerConfig) => ({
+        id: providerConfig.id,
+        displayName: providerConfig.displayName,
+        enabled: providerConfig.enabled,
+        hasApiKey: Boolean(providerConfig.apiKeyRef),
+        models: providerConfig.models
+      })),
+      job.input.providerConfigId,
+      job.input.modelId
+    );
+    const explicitInitialCandidate = explicitCandidate();
+    const initialCandidate =
       job.input.modelSelectionMode === "auto"
-        ? createModelFallbackPlan(
-            providerConfigs.map((providerConfig) => ({
-              id: providerConfig.id,
-              displayName: providerConfig.displayName,
-              enabled: providerConfig.enabled,
-              hasApiKey: Boolean(providerConfig.apiKeyRef),
-              models: providerConfig.models
-            })),
-            job.input.providerConfigId
-          )
-        : undefined;
-    const initialCandidate = fallbackPlan?.current() ?? explicitCandidate();
+        ? fallbackPlan.current() ?? explicitInitialCandidate
+        : explicitInitialCandidate;
     let currentCandidate = initialCandidate;
     let client = createClientForCandidate(currentCandidate);
-    const maxSwitches = maxAutoFallbackSwitches(fallbackPlan?.candidateCount() ?? 0);
+    const maxSwitches = maxAutoFallbackSwitches(fallbackPlan.candidateCount());
 
     function currentTokenPlanWaitContext(): MiniMaxTokenPlanWaitContext {
       const { provider } = registry.resolveModelRef(
@@ -4167,7 +4364,9 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
     }
 
     function createClientForCandidate(candidate: ModelFallbackCandidate): OpenAiCompatibleClient {
-      const { provider } = registry.resolveModelRef(`${candidate.providerConfigId}/${candidate.modelId}`);
+      const { provider } = registry.resolveModelRef(
+        `${candidate.providerConfigId}/${candidate.modelId}`
+      );
 
       return new OpenAiCompatibleClient(provider, llmCredentialStore, {
         fetch: options.fetch
@@ -4192,6 +4391,9 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
       },
       async chatCompletion(chatInput) {
         let switchCount = 0;
+        const sensitiveAttemptedCandidateKeys = new Set<string>([
+          modelCandidateKey(currentCandidate)
+        ]);
         for (;;) {
           const tokenPlanWaitDelayMs = options.tokenPlanWaitGate?.getRemainingDelayMs(
             currentTokenPlanWaitContext()
@@ -4216,23 +4418,56 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
             });
           } catch (error) {
             const classification = classifyLlmFailure(error, DEFAULT_CONFIG.llmFailurePolicyDefaults);
+            const sensitiveFailure = isSensitiveInputFailure(
+              error,
+              DEFAULT_CONFIG.llmFailurePolicyDefaults
+            );
+            const sensitiveFallbackEnabled =
+              sensitiveFailure &&
+              ((await options.isSensitiveModelFallbackEnabled?.()) ??
+                DEFAULT_CONFIG.llmFailurePolicyDefaults
+                  .autoSwitchModelOnSensitiveInputByDefault);
+            const autoFallbackEnabled =
+              !sensitiveFailure &&
+              job.input.modelSelectionMode === "auto" &&
+              classification.switchable;
             if (
-              job.input.modelSelectionMode !== "auto" ||
-              fallbackPlan === undefined ||
               fallbackPlan.candidateCount() === 0 ||
-              !classification.switchable ||
+              (!autoFallbackEnabled && !sensitiveFallbackEnabled) ||
               switchCount >= maxSwitches
             ) {
               throw error;
             }
 
             const previousCandidate = currentCandidate;
-            currentCandidate = fallbackPlan.advance() ?? previousCandidate;
+            let nextCandidate: ModelFallbackCandidate | undefined;
+            if (sensitiveFallbackEnabled) {
+              sensitiveAttemptedCandidateKeys.add(modelCandidateKey(currentCandidate));
+              for (
+                let candidateIndex = 0;
+                candidateIndex < fallbackPlan.candidateCount();
+                candidateIndex += 1
+              ) {
+                const candidate =
+                  candidateIndex === 0 ? fallbackPlan.current() : fallbackPlan.advance();
+                if (candidate && !sensitiveAttemptedCandidateKeys.has(modelCandidateKey(candidate))) {
+                  nextCandidate = candidate;
+                  break;
+                }
+              }
+              if (!nextCandidate) {
+                throw error;
+              }
+              sensitiveAttemptedCandidateKeys.add(modelCandidateKey(nextCandidate));
+            } else {
+              nextCandidate = fallbackPlan.advance();
+            }
+            currentCandidate = nextCandidate ?? previousCandidate;
             client = createClientForCandidate(currentCandidate);
             switchCount += 1;
             await input.taskLogger?.append(["上下文", "模型切换"], {
               ...(input.batchId ? { 批次ID: input.batchId } : {}),
-              原因: classification.reason,
+              原因: sensitiveFailure ? "sensitive_input" : classification.reason,
               从: formatModelCandidate(previousCandidate),
               到: formatModelCandidate(currentCandidate)
             });
@@ -5067,15 +5302,6 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
     job: WindowRunJobInput;
     manifestWindow: RuntimeWindowManifestWindow;
     onRequestRetry(input: { error: unknown; nextRetryDelayMs: number }): Promise<void> | void;
-    recoverSensitiveWindow(input: {
-      batchId: string;
-      batchLogger: TaskTextLogger;
-      chatClient: RuntimeChatClient;
-      manifestWindow: RuntimeWindowManifestWindow;
-      totalWindowCount: number;
-      waitForRequestRetry(delayMs: number): Promise<void>;
-      windowText: string;
-    }): Promise<SensitiveWindowRecoveryResult>;
     totalWindowCount: number;
     waitForRequestRetry(delayMs: number): Promise<void>;
   }): Promise<TemplateBatchPipelineProcessResult> {
@@ -5171,85 +5397,25 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
           ...createLlmFailureDiagnosticLogValue(error)
         });
 
-        const recovery = await input.recoverSensitiveWindow({
+        const recovery = await recoverSensitiveWindowByBisection({
           batchId: input.batch.batchId,
           batchLogger: input.batchLogger,
-          chatClient: input.chatClient,
+          initialError: error,
+          isSensitiveFailure: (childError) =>
+            isSensitiveInputFailure(childError, DEFAULT_CONFIG.llmFailurePolicyDefaults),
           manifestWindow: input.manifestWindow,
+          processSegment: (segment) =>
+            executeWindow(segment.manifestWindow, segment.windowText),
+          projectRoot: input.artifacts.project.rootPath,
+          taskLogger: options.taskLogger,
           totalWindowCount: input.totalWindowCount,
-          waitForRequestRetry: input.waitForRequestRetry,
           windowText
         });
-        await input.batchLogger.append(["上下文", "输入敏感章节跳过"], {
-          批次ID: input.batch.batchId,
-          窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
-          原章节范围: input.manifestWindow.submittedChapterRange,
-          跳过章节编号: recovery.skippedChapterIdentifiers,
-          剩余提交章节数: recovery.remainingSubmittedChapterCount,
-          重试章节范围: recovery.manifestWindow.submittedChapterRange,
-          过滤后窗口文件: recovery.remainingSubmittedChapterCount > 0
-            ? recovery.manifestWindow.textPath
-            : "无（提交章节已全部跳过）"
-        });
-
-        if (recovery.remainingSubmittedChapterCount === 0) {
-          skippedSensitiveWindow = true;
-          result = createAllSensitiveNoUpdateResult(
-            coveragePlan.templatesToProcess,
-            recovery.claimProbeUsage()
-          );
-        } else {
-          let recoveredResult: { content: string; outcomes: BatchOutcome[]; usage: TokenUsage };
-          const retryCandidate = input.chatClient.currentCandidate();
-          await input.batchLogger.append(["上下文", "输入敏感过滤后重试"], {
-            批次ID: input.batch.batchId,
-            窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
-            原章节范围: input.manifestWindow.submittedChapterRange,
-            跳过章节编号: recovery.skippedChapterIdentifiers,
-            重试章节范围: recovery.manifestWindow.submittedChapterRange,
-            剩余提交章节数: recovery.remainingSubmittedChapterCount,
-            供应商: retryCandidate.providerDisplayName,
-            模型: retryCandidate.modelId
-          });
-          try {
-            recoveredResult = await executeWindow(recovery.manifestWindow, recovery.windowText);
-          } catch (retryError) {
-            const failedRetryCandidate = input.chatClient.currentCandidate();
-            await input.batchLogger.append(["错误", "输入敏感过滤后重试失败"], {
-              批次ID: input.batch.batchId,
-              窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
-              原章节范围: input.manifestWindow.submittedChapterRange,
-              跳过章节编号: recovery.skippedChapterIdentifiers,
-              重试章节范围: recovery.manifestWindow.submittedChapterRange,
-              供应商: failedRetryCandidate.providerDisplayName,
-              模型: failedRetryCandidate.modelId,
-              ...createLlmFailureDiagnosticLogValue(retryError)
-            });
-            if (isSensitiveInputFailure(retryError, DEFAULT_CONFIG.llmFailurePolicyDefaults)) {
-              throw new Error(
-                `窗口已跳过输入敏感章节 ${recovery.skippedChapterIdentifiers.join("、")}，过滤后重试仍被供应商判定为输入敏感。`
-              );
-            }
-            throw retryError;
-          }
-          const successfulRetryCandidate = input.chatClient.currentCandidate();
-          await input.batchLogger.append(["上下文", "输入敏感过滤后重试结果"], {
-            批次ID: input.batch.batchId,
-            窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
-            跳过章节编号: recovery.skippedChapterIdentifiers,
-            重试章节范围: recovery.manifestWindow.submittedChapterRange,
-            结果: "成功",
-            供应商: successfulRetryCandidate.providerDisplayName,
-            模型: successfulRetryCandidate.modelId,
-            输入Token: recoveredResult.usage.inputTokens,
-            输出Token: recoveredResult.usage.outputTokens,
-            总Token: recoveredResult.usage.totalTokens
-          });
-          result = {
-            ...recoveredResult,
-            usage: addUsage(recoveredResult.usage, recovery.claimProbeUsage())
-          };
-        }
+        skippedSensitiveWindow = recovery.processedSegments.length === 0;
+        result = aggregateSensitiveBisectionBatchResults(
+          coveragePlan.templatesToProcess,
+          recovery.processedSegments.map((segment) => segment.result)
+        );
       }
       let coverageRecordCount = 0;
 
@@ -5333,15 +5499,6 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
     job: WindowRunJobInput;
     manifestWindow: RuntimeWindowManifestWindow;
     recordFailedUsage(usage: TokenUsage): Promise<void>;
-    recoverSensitiveWindow(input: {
-      batchId: string;
-      batchLogger: TaskTextLogger;
-      chatClient: RuntimeChatClient;
-      manifestWindow: RuntimeWindowManifestWindow;
-      totalWindowCount: number;
-      waitForRequestRetry(delayMs: number): Promise<void>;
-      windowText: string;
-    }): Promise<SensitiveWindowRecoveryResult>;
     shouldAbort(): unknown;
     totalWindowCount: number;
     waitForRequestRetry(delayMs: number): Promise<void>;
@@ -5433,7 +5590,6 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         waitForRequestRetry: input.waitForRequestRetry
       });
       activeModelAdapter = modelAdapter;
-      let rawWindowSensitiveAttempt = 1;
       let didRegisterReport = false;
       const reportLockKey = `${input.artifacts.book.id}\u001f${template.fileName}`;
       const pipelineInput: StagedCardPipelineInput = {
@@ -5461,8 +5617,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         model: modelAdapter.model,
         sensitiveInput: createStagedSensitiveInputRuntimeHandling({
           batchLogger: input.batchLogger,
-          chatClient: input.chatClient,
-          resolveAttempt: (manifest) => manifest.containsRawNovelText ? rawWindowSensitiveAttempt : 1
+          chatClient: input.chatClient
         }),
         contextWindowTokens: contextBudget.contextWindowTokens,
         estimatedCharsPerToken: contextBudget.estimatedCharsPerToken,
@@ -5554,29 +5709,31 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
           throw error;
         }
 
-        const recovery = await input.recoverSensitiveWindow({
+        const recovery = await recoverSensitiveWindowByBisection({
           batchId: input.batch.batchId,
           batchLogger: input.batchLogger,
-          chatClient: input.chatClient,
+          initialError: error,
+          isSensitiveFailure: (childError) =>
+            childError instanceof StagedSensitiveWindowRecoveryRequiredError,
           manifestWindow: input.manifestWindow,
+          processSegment: (segment) =>
+            executePipeline({
+              ...pipelineInput,
+              window: {
+                windowId: segment.manifestWindow.windowId,
+                windowHash: segment.manifestWindow.windowHash,
+                chapterRange: segment.manifestWindow.submittedChapterRange,
+                chapterTitles: [...segment.manifestWindow.submittedChapterTitles],
+                rawNovelText: segment.windowText
+              }
+            }),
+          projectRoot: input.artifacts.project.rootPath,
+          taskLogger: options.taskLogger,
           totalWindowCount: input.totalWindowCount,
-          waitForRequestRetry: input.waitForRequestRetry,
           windowText: rawNovelText
         });
-        usage = addUsage(usage, recovery.claimProbeUsage());
-        await input.batchLogger.append(["上下文", "输入敏感章节跳过"], {
-          批次ID: input.batch.batchId,
-          窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
-          原章节范围: input.manifestWindow.submittedChapterRange,
-          跳过章节编号: recovery.skippedChapterIdentifiers,
-          剩余提交章节数: recovery.remainingSubmittedChapterCount,
-          重试章节范围: recovery.manifestWindow.submittedChapterRange,
-          过滤后窗口文件: recovery.remainingSubmittedChapterCount > 0
-            ? recovery.manifestWindow.textPath
-            : "无（提交章节已全部跳过）"
-        });
 
-        if (recovery.remainingSubmittedChapterCount === 0) {
+        if (recovery.processedSegments.length === 0) {
           usage = addUsage(usage, modelAdapter.getUsage());
           activeModelAdapter = undefined;
           sensitiveSkippedTemplateCount += 1;
@@ -5594,59 +5751,27 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
           coverageRecordCount += recorded ? 1 : 0;
           continue;
         }
-
-        rawWindowSensitiveAttempt += 1;
-        const retryCandidate = input.chatClient.currentCandidate();
-        await input.batchLogger.append(["上下文", "输入敏感过滤后重试"], {
-          批次ID: input.batch.batchId,
-          窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
-          原章节范围: input.manifestWindow.submittedChapterRange,
-          跳过章节编号: recovery.skippedChapterIdentifiers,
-          重试章节范围: recovery.manifestWindow.submittedChapterRange,
-          剩余提交章节数: recovery.remainingSubmittedChapterCount,
-          供应商: retryCandidate.providerDisplayName,
-          模型: retryCandidate.modelId
-        });
-        const recoveredInput: StagedCardPipelineInput = {
-          ...pipelineInput,
-          window: {
-            windowId: recovery.manifestWindow.windowId,
-            windowHash: recovery.manifestWindow.windowHash,
-            chapterRange: recovery.manifestWindow.submittedChapterRange,
-            chapterTitles: [...recovery.manifestWindow.submittedChapterTitles],
-            rawNovelText: recovery.windowText
+        const recoveredResults = recovery.processedSegments.map((segment) => segment.result);
+        for (const recoveredResult of recoveredResults) {
+          if (
+            recoveredResult.status !== "completed" ||
+            recoveredResult.reportIndexConsistent !== true ||
+            recoveredResult.coverageOutcome === undefined
+          ) {
+            throw new Error(
+              `staged-card-v1 sensitive bisection did not reach a coverage-safe terminal state for ${template.fileName}`
+            );
           }
-        };
-        try {
-          result = await executePipeline(recoveredInput);
-        } catch (retryError) {
-          const failedRetryCandidate = input.chatClient.currentCandidate();
-          await input.batchLogger.append(["错误", "输入敏感过滤后重试失败"], {
-            批次ID: input.batch.batchId,
-            窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
-            原章节范围: input.manifestWindow.submittedChapterRange,
-            跳过章节编号: recovery.skippedChapterIdentifiers,
-            重试章节范围: recovery.manifestWindow.submittedChapterRange,
-            供应商: failedRetryCandidate.providerDisplayName,
-            模型: failedRetryCandidate.modelId,
-            ...createLlmFailureDiagnosticLogValue(retryError)
-          });
-          throw retryError;
         }
-        const successfulRetryCandidate = input.chatClient.currentCandidate();
-        const recoveredUsage = modelAdapter.getUsage();
-        await input.batchLogger.append(["上下文", "输入敏感过滤后重试结果"], {
-          批次ID: input.batch.batchId,
-          窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
-          跳过章节编号: recovery.skippedChapterIdentifiers,
-          重试章节范围: recovery.manifestWindow.submittedChapterRange,
-          结果: "成功",
-          供应商: successfulRetryCandidate.providerDisplayName,
-          模型: successfulRetryCandidate.modelId,
-          输入Token: recoveredUsage.inputTokens,
-          输出Token: recoveredUsage.outputTokens,
-          总Token: recoveredUsage.totalTokens
-        });
+        result = {
+          status: "completed",
+          reportIndexConsistent: true,
+          coverageOutcome: recoveredResults.some(
+            (recoveredResult) => recoveredResult.coverageOutcome === "written"
+          )
+            ? "written"
+            : "no_update"
+        };
       }
 
       usage = addUsage(usage, modelAdapter.getUsage());
@@ -5751,218 +5876,6 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
       const batchContextById = new Map<string, BatchWindowRunJobContext>();
       const batchChatClientById = new Map<string, RuntimeChatClient>();
       const batchByTemplateId = new Map<string, TemplateBatchRuntimeBatch>();
-      const sensitiveRecoveryByWindowKey = new Map<string, Promise<SensitiveWindowRecoveryResult>>();
-
-      const recoverSensitiveWindow = async (input: {
-        batchId: string;
-        batchLogger: TaskTextLogger;
-        chatClient: RuntimeChatClient;
-        manifestWindow: RuntimeWindowManifestWindow;
-        totalWindowCount: number;
-        waitForRequestRetry(delayMs: number): Promise<void>;
-        windowText: string;
-      }): Promise<SensitiveWindowRecoveryResult> => {
-        const cacheKey = `${input.manifestWindow.windowId}:${input.manifestWindow.windowHash}`;
-        const cached = sensitiveRecoveryByWindowKey.get(cacheKey);
-        if (cached) {
-          await input.batchLogger.append(["上下文", "输入敏感逐章探测复用"], {
-            批次ID: input.batchId,
-            窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
-            原章节范围: input.manifestWindow.submittedChapterRange,
-            复用状态: "等待同一窗口正在进行的逐章探测"
-          });
-          try {
-            return await cached;
-          } catch (error) {
-            await input.batchLogger.append(["错误", "输入敏感逐章探测复用失败"], {
-              批次ID: input.batchId,
-              窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
-              原章节范围: input.manifestWindow.submittedChapterRange,
-              ...createLlmFailureDiagnosticLogValue(error)
-            });
-            throw error;
-          }
-        }
-
-        const recoveryPromise = (async (): Promise<SensitiveWindowRecoveryResult> => {
-          const chapters = parseWindowChaptersForSensitiveProbe({
-            manifestWindow: input.manifestWindow,
-            windowText: input.windowText
-          });
-          const initialCandidate = input.chatClient.currentCandidate();
-          await input.batchLogger.append(["上下文", "输入敏感逐章探测"], {
-            批次ID: input.batchId,
-            窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
-            原章节范围: input.manifestWindow.submittedChapterRange,
-            探测章节数: chapters.length,
-            供应商: initialCandidate.providerDisplayName,
-            模型: initialCandidate.modelId,
-            探测方式: "每章仅发送一条 user 消息，不带系统提示、模板、相邻章节和工具"
-          });
-
-          const sensitiveChapterIndexes = new Set<number>();
-          let probeUsage = { ...EMPTY_USAGE };
-          for (const [probeIndex, chapter] of chapters.entries()) {
-            const candidateBeforeRequest = input.chatClient.currentCandidate();
-            const probeProgress = `${probeIndex + 1}/${chapters.length}`;
-            await input.batchLogger.append(["上下文", "输入敏感逐章探测请求"], {
-              批次ID: input.batchId,
-              窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
-              章节编号: chapter.identifier,
-              探测进度: probeProgress,
-              字符数: chapter.text.length,
-              供应商: candidateBeforeRequest.providerDisplayName,
-              模型: candidateBeforeRequest.modelId,
-              消息数: 1,
-              工具数: 0
-            });
-            try {
-              const completion = await input.chatClient.chatCompletion({
-                messages: [{ role: "user", content: chapter.text }],
-                tools: [],
-                onRequestPrepared: async (snapshot) => {
-                  const preparedCandidate = input.chatClient.currentCandidate();
-                  await input.batchLogger.append(["大模型请求", "输入敏感逐章探测"], {
-                    批次ID: input.batchId,
-                    窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
-                    章节编号: chapter.identifier,
-                    探测进度: probeProgress,
-                    供应商: preparedCandidate.providerDisplayName,
-                    模型: preparedCandidate.modelId,
-                    协议: snapshot.apiFormat,
-                    请求阶段: "请求体已构造，即将发送",
-                    消息数: 1,
-                    工具数: 0
-                  });
-                },
-                onTokenPlanWait: async (nextRetryDelayMs) => {
-                  await input.batchLogger.append(["错误", "输入敏感逐章探测重试"], {
-                    批次ID: input.batchId,
-                    窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
-                    章节编号: chapter.identifier,
-                    探测进度: probeProgress,
-                    下次重试延迟毫秒: nextRetryDelayMs
-                  });
-                },
-                waitForTokenPlan: (delayMs) =>
-                  waitForTokenPlanReset(job.id, delayMs, input.waitForRequestRetry)
-              });
-              const chapterUsage = mapUsage(completion.normalizedUsage);
-              probeUsage = addUsage(probeUsage, chapterUsage);
-              const candidateAfterRequest = input.chatClient.currentCandidate();
-              await input.batchLogger.append(["上下文", "输入敏感逐章探测结果"], {
-                批次ID: input.batchId,
-                窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
-                章节编号: chapter.identifier,
-                探测进度: probeProgress,
-                结果: "通过",
-                供应商: candidateAfterRequest.providerDisplayName,
-                模型: candidateAfterRequest.modelId,
-                输入Token: chapterUsage.inputTokens,
-                输出Token: chapterUsage.outputTokens,
-                总Token: chapterUsage.totalTokens
-              });
-            } catch (error) {
-              if (isSensitiveInputFailure(error, DEFAULT_CONFIG.llmFailurePolicyDefaults)) {
-                sensitiveChapterIndexes.add(chapter.chapterIndex);
-                const sensitiveCandidate = input.chatClient.currentCandidate();
-                await input.batchLogger.append(["上下文", "输入敏感逐章探测结果"], {
-                  批次ID: input.batchId,
-                  窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
-                  章节编号: chapter.identifier,
-                  探测进度: probeProgress,
-                  结果: "输入敏感",
-                  供应商: sensitiveCandidate.providerDisplayName,
-                  模型: sensitiveCandidate.modelId,
-                  ...createLlmFailureDiagnosticLogValue(error)
-                });
-                continue;
-              }
-              const failedCandidate = input.chatClient.currentCandidate();
-              await input.batchLogger.append(["错误", "输入敏感逐章探测失败"], {
-                批次ID: input.batchId,
-                窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
-                原章节范围: input.manifestWindow.submittedChapterRange,
-                章节编号: chapter.identifier,
-                探测进度: probeProgress,
-                供应商: failedCandidate.providerDisplayName,
-                模型: failedCandidate.modelId,
-                已通过章节数: probeIndex - sensitiveChapterIndexes.size,
-                已定位敏感章节数: sensitiveChapterIndexes.size,
-                ...createLlmFailureDiagnosticLogValue(error)
-              });
-              throw error;
-            }
-          }
-
-          if (sensitiveChapterIndexes.size === 0) {
-            await input.batchLogger.append(["错误", "输入敏感章节定位"], {
-              批次ID: input.batchId,
-              窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
-              原章节范围: input.manifestWindow.submittedChapterRange,
-              错误: "窗口整体触发输入敏感，但所有单章探测均通过，无法安全定位应跳过的章节。"
-            });
-            throw new Error(
-              `窗口 ${input.manifestWindow.index + 1}/${input.totalWindowCount} 整体触发输入敏感，但所有单章探测均通过，无法自动隔离。`
-            );
-          }
-
-          const filtered = createSensitiveFilteredWindow({
-            chapters,
-            manifestWindow: input.manifestWindow,
-            sensitiveChapterIndexes
-          });
-          if (filtered.remainingSubmittedChapterCount > 0) {
-            const filteredAbsolutePath = path.join(
-              reportArtifacts.project.rootPath,
-              filtered.manifestWindow.textPath
-            );
-            await fs.mkdir(path.dirname(filteredAbsolutePath), { recursive: true });
-            await fs.writeFile(filteredAbsolutePath, filtered.windowText, "utf8");
-          }
-
-          await input.batchLogger.append(["上下文", "输入敏感章节定位结果"], {
-            批次ID: input.batchId,
-            窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
-            原章节范围: input.manifestWindow.submittedChapterRange,
-            跳过章节编号: filtered.skippedChapterIdentifiers,
-            剩余上下文章节数: filtered.remainingContextChapterCount,
-            剩余提交章节数: filtered.remainingSubmittedChapterCount,
-            重试章节范围: filtered.manifestWindow.submittedChapterRange,
-            过滤后窗口文件: filtered.remainingSubmittedChapterCount > 0
-              ? filtered.manifestWindow.textPath
-              : "无（提交章节已全部跳过）"
-          });
-          await options.taskLogger?.append(["简要流程", "输入敏感章节跳过"], {
-            窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
-            章节范围: input.manifestWindow.submittedChapterRange,
-            跳过章节编号: filtered.skippedChapterIdentifiers,
-            剩余提交章节数: filtered.remainingSubmittedChapterCount
-          });
-
-          let probeUsageClaimed = false;
-          return {
-            ...filtered,
-            claimProbeUsage() {
-              if (probeUsageClaimed) {
-                return { ...EMPTY_USAGE };
-              }
-              probeUsageClaimed = true;
-              return { ...probeUsage };
-            }
-          };
-        })();
-        sensitiveRecoveryByWindowKey.set(cacheKey, recoveryPromise);
-
-        try {
-          return await recoveryPromise;
-        } catch (error) {
-          if (sensitiveRecoveryByWindowKey.get(cacheKey) === recoveryPromise) {
-            sensitiveRecoveryByWindowKey.delete(cacheKey);
-          }
-          throw error;
-        }
-      };
 
       for (const batch of templateBatches) {
         const batchArtifacts: WindowRunArtifacts = {
@@ -6235,7 +6148,6 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
                         job,
                         manifestWindow,
                         recordFailedUsage: runtimeControls.recordAuxiliaryUsage,
-                        recoverSensitiveWindow,
                         shouldAbort: runtimeControls.shouldAbort,
                         totalWindowCount: runtimeInput.windows.length,
                         waitForRequestRetry: runtimeControls.waitForInWindowRetry,
@@ -6263,7 +6175,6 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
                             })
                           );
                         },
-                        recoverSensitiveWindow,
                         totalWindowCount: runtimeInput.windows.length,
                         waitForRequestRetry: runtimeControls.waitForInWindowRetry
                       });

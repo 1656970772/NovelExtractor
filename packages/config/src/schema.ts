@@ -292,6 +292,7 @@ export interface MiniMaxTokenPlanWaitDefaults {
 }
 
 export interface LlmFailurePolicyDefaults {
+  autoSwitchModelOnSensitiveInputByDefault: boolean;
   nonRetryableContextLimitFragments: string[];
   sensitiveInputHttpStatuses: number[];
   sensitiveInputErrorCodes: string[];

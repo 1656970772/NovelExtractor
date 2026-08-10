@@ -399,6 +399,7 @@ describe("default config", () => {
       failureRetryIntervalMs: 300000
     });
     expect(getDefaultConfig().llmFailurePolicyDefaults).toEqual({
+      autoSwitchModelOnSensitiveInputByDefault: true,
       nonRetryableContextLimitFragments: expect.arrayContaining([
         "context_length_exceeded",
         "maximum context length",

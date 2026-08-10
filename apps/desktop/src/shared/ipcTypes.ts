@@ -56,12 +56,14 @@ export interface ProjectDto {
 }
 
 export interface DesktopSettingsDto {
+  autoSwitchModelOnSensitiveInput: boolean;
   defaultProjectStorageDirectory: string;
   effectiveProjectStorageDirectory: string;
   projectStorageDirectory?: string;
 }
 
 export interface SaveDesktopSettingsDto {
+  autoSwitchModelOnSensitiveInput?: boolean;
   projectStorageDirectory?: string;
 }
 

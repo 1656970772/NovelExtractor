@@ -8,6 +8,7 @@ import {
 } from "./llmFailureClassification";
 
 const defaults: LlmFailurePolicyDefaults = {
+  autoSwitchModelOnSensitiveInputByDefault: true,
   nonRetryableContextLimitFragments: [
     "context_length_exceeded",
     "maximum context length",

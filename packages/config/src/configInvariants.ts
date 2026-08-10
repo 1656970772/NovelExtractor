@@ -710,6 +710,12 @@ function assertLlmFailurePolicyDefaults(config: NovelExtractorConfig): void {
   const defaults = config.llmFailurePolicyDefaults;
   assertConfigObject(defaults, "llm failure policy defaults");
 
+  if (typeof defaults.autoSwitchModelOnSensitiveInputByDefault !== "boolean") {
+    throw new ConfigInvariantError(
+      "sensitive-input model fallback default must be a boolean."
+    );
+  }
+
   assertNonEmptyStringArray(
     defaults.nonRetryableContextLimitFragments,
     "non-retryable context limit fragments"

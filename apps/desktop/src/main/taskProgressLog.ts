@@ -638,6 +638,29 @@ function summarizeSensitiveDiagnostic(kind: string | undefined, value: unknown):
   if (kind === "输入敏感窗口触发") {
     return `输入敏感：窗口 ${windowText} 的整体请求被拒绝${sensitiveProbeDiagnosticSuffix(value)}`;
   }
+  if (kind === "输入敏感二分处理开始") {
+    const chapterCount = stringField(value, "提交章节数") ?? "0";
+    return `模型候选均失败，开始二分敏感窗口 ${windowText}，共 ${chapterCount} 章`;
+  }
+  if (kind === "输入敏感窗口二分") {
+    const parentRange = formatChapterRangeLabel({ 章节范围: stringField(value, "父章节范围") });
+    const leftRange = formatChapterRangeLabel({ 章节范围: stringField(value, "左半窗") });
+    const rightRange = formatChapterRangeLabel({ 章节范围: stringField(value, "右半窗") });
+    return `二分敏感窗口：${parentRange} → ${leftRange}、${rightRange}`;
+  }
+  if (kind === "输入敏感二分子窗口处理") {
+    return `处理二分子窗口：${formatChapterRangeLabel(value)}`;
+  }
+  if (kind === "输入敏感二分子窗口结果") {
+    const result = stringField(value, "结果") ?? "未知";
+    return `二分子窗口完成：${formatChapterRangeLabel(value)}，${result}`;
+  }
+  if (kind === "输入敏感单章跳过") {
+    return `单章仍触发输入敏感，跳过${sensitiveProbeChapterLabel(value)}${sensitiveProbeDiagnosticSuffix(value)}`;
+  }
+  if (kind === "输入敏感二分处理结果") {
+    return `敏感窗口二分完成：窗口 ${windowText}，跳过${sensitiveSkippedChapterLabel(value)}`;
+  }
   if (kind === "输入敏感逐章探测") {
     const chapterCount = stringField(value, "探测章节数") ?? "0";
     return `开始逐章定位敏感输入：窗口 ${windowText}，共 ${chapterCount} 章`;

@@ -1,8 +1,13 @@
 import { FormEvent, useEffect, useState } from "react";
+import { getDefaultConfig } from "@novel-extractor/config";
 import type { DesktopSettingsDto, SaveDesktopSettingsDto } from "../../../shared/ipcTypes";
 
 export type SettingsSaveState = "idle" | "saving" | "error";
 export type SettingsLoadState = "idle" | "loading" | "error";
+type SettingsCategory = "storage" | "extraction";
+
+const AUTO_SWITCH_MODEL_ON_SENSITIVE_INPUT_DEFAULT =
+  getDefaultConfig().llmFailurePolicyDefaults.autoSwitchModelOnSensitiveInputByDefault;
 
 export interface StorageSettingsModalProps {
   open: boolean;
@@ -26,6 +31,10 @@ export function StorageSettingsModal({
   onSaveSettings
 }: StorageSettingsModalProps) {
   const [projectDirectory, setProjectDirectory] = useState("");
+  const [autoSwitchModelOnSensitiveInput, setAutoSwitchModelOnSensitiveInput] = useState(
+    AUTO_SWITCH_MODEL_ON_SENSITIVE_INPUT_DEFAULT
+  );
+  const [activeCategory, setActiveCategory] = useState<SettingsCategory>("storage");
   const [savedMessage, setSavedMessage] = useState<string | undefined>();
   const [isChoosingDirectory, setChoosingDirectory] = useState(false);
   const isSaving = saveState === "saving";
@@ -39,6 +48,8 @@ export function StorageSettingsModal({
     }
 
     setProjectDirectory(settings.projectStorageDirectory ?? settings.effectiveProjectStorageDirectory);
+    setAutoSwitchModelOnSensitiveInput(settings.autoSwitchModelOnSensitiveInput);
+    setActiveCategory("storage");
     setSavedMessage(undefined);
   }, [open, settings]);
 
@@ -50,15 +61,23 @@ export function StorageSettingsModal({
     event.preventDefault();
     setSavedMessage(undefined);
     const trimmedDirectory = projectDirectory.trim();
+    const projectStorageDirectory =
+      trimmedDirectory &&
+      (settings?.projectStorageDirectory !== undefined ||
+        trimmedDirectory !== settings?.effectiveProjectStorageDirectory)
+        ? trimmedDirectory
+        : undefined;
     try {
       const savedSettings = await onSaveSettings({
-        projectStorageDirectory: trimmedDirectory || undefined
+        autoSwitchModelOnSensitiveInput,
+        projectStorageDirectory
       });
 
       if (savedSettings) {
         setProjectDirectory(
           savedSettings.projectStorageDirectory ?? savedSettings.effectiveProjectStorageDirectory
         );
+        setAutoSwitchModelOnSensitiveInput(savedSettings.autoSwitchModelOnSensitiveInput);
       }
       setSavedMessage("已保存");
     } catch {
@@ -112,46 +131,78 @@ export function StorageSettingsModal({
         <div className="template-modal__workspace settings-modal__workspace">
           <aside className="template-modal__library settings-modal__categories" aria-label="设置分类">
             <button
-              aria-pressed="true"
+              aria-pressed={activeCategory === "storage"}
               className="user-menu__item settings-modal__category-button"
+              onClick={() => setActiveCategory("storage")}
               type="button"
             >
               存储
             </button>
+            <button
+              aria-pressed={activeCategory === "extraction"}
+              className="user-menu__item settings-modal__category-button"
+              onClick={() => setActiveCategory("extraction")}
+              type="button"
+            >
+              提取
+            </button>
           </aside>
 
-          <section className="template-modal__editor settings-modal__panel" aria-labelledby="storage-settings-title">
+          <section
+            className="template-modal__editor settings-modal__panel"
+            aria-labelledby={`${activeCategory}-settings-title`}
+          >
             <div className="template-modal__editor-header">
               <div className="template-modal__editor-title">
-                <strong id="storage-settings-title">存储</strong>
+                <strong id={`${activeCategory}-settings-title`}>
+                  {activeCategory === "storage" ? "存储" : "提取"}
+                </strong>
               </div>
             </div>
             <form className="template-modal__editor-form settings-modal__form" onSubmit={(event) => {
               void handleSubmit(event);
             }}>
-              <div className="settings-modal__path-picker">
-                <label className="file-upload-field" htmlFor="project-storage-directory">
-                  项目目录
+              {activeCategory === "storage" ? (
+                <div className="settings-modal__path-picker">
+                  <label className="file-upload-field" htmlFor="project-storage-directory">
+                    项目目录
+                    <input
+                      id="project-storage-directory"
+                      name="projectStorageDirectory"
+                      type="text"
+                      value={fieldValue}
+                      disabled={isBusy}
+                      onChange={(event) => setProjectDirectory(event.target.value)}
+                    />
+                  </label>
+                  <button
+                    className="button button--secondary button--compact"
+                    disabled={isBusy || !onChooseProjectDirectory}
+                    onClick={() => {
+                      void handleChooseDirectory();
+                    }}
+                    type="button"
+                  >
+                    {isChoosingDirectory ? "选择中" : "浏览"}
+                  </button>
+                </div>
+              ) : (
+                <label className="settings-modal__toggle">
                   <input
-                    id="project-storage-directory"
-                    name="projectStorageDirectory"
-                    type="text"
-                    value={fieldValue}
+                    aria-label="章节敏感时自动切换其他模型"
+                    checked={autoSwitchModelOnSensitiveInput}
                     disabled={isBusy}
-                    onChange={(event) => setProjectDirectory(event.target.value)}
+                    onChange={(event) =>
+                      setAutoSwitchModelOnSensitiveInput(event.currentTarget.checked)
+                    }
+                    type="checkbox"
                   />
+                  <span>
+                    <strong>章节敏感时自动切换其他模型</strong>
+                    <small>当前模型拒绝敏感章节时，依次尝试其他已启用且已配置密钥的模型。</small>
+                  </span>
                 </label>
-                <button
-                  className="button button--secondary button--compact"
-                  disabled={isBusy || !onChooseProjectDirectory}
-                  onClick={() => {
-                    void handleChooseDirectory();
-                  }}
-                  type="button"
-                >
-                  {isChoosingDirectory ? "选择中" : "浏览"}
-                </button>
-              </div>
+              )}
 
               {errorMessage ? (
                 <p className="form-error" role="alert">

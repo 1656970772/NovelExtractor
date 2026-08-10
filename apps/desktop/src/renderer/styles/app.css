@@ -1779,6 +1779,33 @@ p {
   align-items: end;
 }
 
+.settings-modal__toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--app-color-border);
+  border-radius: var(--app-radius-control);
+  background: var(--app-color-surface);
+  color: var(--app-color-ink);
+}
+
+.settings-modal__toggle input {
+  width: 16px;
+  height: 16px;
+  margin: 2px 0 0;
+}
+
+.settings-modal__toggle span {
+  display: grid;
+  gap: 4px;
+}
+
+.settings-modal__toggle small {
+  color: var(--app-color-ink-muted);
+  line-height: 1.5;
+}
+
 .template-modal__editor-header {
   display: flex;
   align-items: center;

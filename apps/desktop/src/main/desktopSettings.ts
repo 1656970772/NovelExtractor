@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { getDefaultConfig } from "@novel-extractor/config";
 import type { DesktopSettingsDto, SaveDesktopSettingsDto } from "../shared/ipcTypes";
 import type { DesktopIpcHandlers } from "./ipc";
 
@@ -14,6 +15,7 @@ export interface FileDesktopSettingsStoreOptions {
 }
 
 interface DesktopSettingsState {
+  autoSwitchModelOnSensitiveInput?: boolean;
   projectStorageDirectory?: string;
 }
 
@@ -21,6 +23,9 @@ type DesktopSettingsHandlers = Pick<
   DesktopIpcHandlers,
   "settings:get" | "settings:save" | "settings:chooseProjectDirectory"
 >;
+
+const AUTO_SWITCH_MODEL_ON_SENSITIVE_INPUT_DEFAULT =
+  getDefaultConfig().llmFailurePolicyDefaults.autoSwitchModelOnSensitiveInputByDefault;
 
 function normalizeDirectory(value: string | undefined): string | undefined {
   const trimmedValue = value?.trim();
@@ -32,10 +37,14 @@ function normalizeState(value: unknown): DesktopSettingsState {
     return {};
   }
 
-  const projectStorageDirectory = normalizeDirectory(
-    (value as DesktopSettingsState).projectStorageDirectory
-  );
-  return projectStorageDirectory ? { projectStorageDirectory } : {};
+  const state = value as DesktopSettingsState;
+  const projectStorageDirectory = normalizeDirectory(state.projectStorageDirectory);
+  return {
+    ...(typeof state.autoSwitchModelOnSensitiveInput === "boolean"
+      ? { autoSwitchModelOnSensitiveInput: state.autoSwitchModelOnSensitiveInput }
+      : {}),
+    ...(projectStorageDirectory ? { projectStorageDirectory } : {})
+  };
 }
 
 export function createFileDesktopSettingsStore(
@@ -67,6 +76,8 @@ export function createFileDesktopSettingsStore(
   function toDto(state: DesktopSettingsState): DesktopSettingsDto {
     const projectStorageDirectory = normalizeDirectory(state.projectStorageDirectory);
     return {
+      autoSwitchModelOnSensitiveInput:
+        state.autoSwitchModelOnSensitiveInput ?? AUTO_SWITCH_MODEL_ON_SENSITIVE_INPUT_DEFAULT,
       defaultProjectStorageDirectory,
       effectiveProjectStorageDirectory: projectStorageDirectory ?? defaultProjectStorageDirectory,
       projectStorageDirectory
@@ -85,10 +96,15 @@ export function createFileDesktopSettingsStore(
     },
 
     async saveSettings(input) {
+      const currentState = await loadState();
       const projectStorageDirectory = normalizeDirectory(input.projectStorageDirectory);
-      const nextState: DesktopSettingsState = projectStorageDirectory
-        ? { projectStorageDirectory }
-        : {};
+      const nextState: DesktopSettingsState = {
+        autoSwitchModelOnSensitiveInput:
+          input.autoSwitchModelOnSensitiveInput ??
+          currentState.autoSwitchModelOnSensitiveInput ??
+          AUTO_SWITCH_MODEL_ON_SENSITIVE_INPUT_DEFAULT,
+        ...(projectStorageDirectory ? { projectStorageDirectory } : {})
+      };
       const nextSettings = toDto(nextState);
       await fs.mkdir(nextSettings.effectiveProjectStorageDirectory, { recursive: true });
       await saveState(nextState);

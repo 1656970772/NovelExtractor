@@ -191,6 +191,183 @@ describe("window run coverage context", () => {
     });
   }, 20000);
 
+  it("tries every enabled configured model after sensitive-input rejections", async () => {
+    const projectRoot = await fs.mkdtemp(
+      path.join(os.tmpdir(), "novel-extractor-sensitive-model-switch-")
+    );
+    scratchDirs.push(projectRoot);
+    await writeSingleWindowText(projectRoot);
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+    const firstKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-first",
+      apiKey: "sk-first"
+    });
+    const secondKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-second",
+      apiKey: "sk-second"
+    });
+    const firstProvider = createProviderConfig(firstKeyRef, {
+      id: "provider-first",
+      baseUrl: "https://first.local/v1",
+      modelId: "model-first",
+      displayName: "首选供应商"
+    });
+    firstProvider.models.push({
+      id: "model-first-alternate",
+      displayName: "同供应商备用模型",
+      enabled: true,
+      isDefault: false
+    });
+    const providers = [
+      firstProvider,
+      createProviderConfig(secondKeyRef, {
+        id: "provider-second",
+        baseUrl: "https://second.local/v1",
+        modelId: "model-second",
+        displayName: "备用供应商"
+      })
+    ];
+    const requestUrls: string[] = [];
+    const requestBodies: Record<string, unknown>[] = [];
+    const append = vi.fn(async () => {});
+    const onModelCandidateChanged = vi.fn();
+    const fetch = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      requestUrls.push(String(url));
+      requestBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      if (requestUrls.length <= 2) {
+        return createSensitiveInputResponse();
+      }
+      return new Response(JSON.stringify(createChatCompletionResponse({ content: "NO_UPDATE" })), {
+        headers: { "Content-Type": "application/json" },
+        status: 200
+      });
+    });
+    const service = createWindowRunService({
+      clock: { now: () => "2026-07-01T00:00:00.000Z" },
+      credentialStore,
+      fetch,
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      onModelCandidateChanged,
+      onRuntimeState: async () => {},
+      providerStore: createProviderStore(providers),
+      registerReport: () => {},
+      taskLogger: { append, setSecrets: vi.fn() } as any
+    });
+
+    await expect(
+      service.runJobWindows({
+        artifacts: createWindowArtifacts({
+          projectRoot,
+          templates: [createTemplate({ id: "template-1", name: "人物", fileName: "人物.md" })]
+        }),
+        job: createWindowRunJob({
+          modelId: "model-first",
+          modelSelectionMode: "explicit",
+          providerConfigId: "provider-first",
+          templateIds: ["template-1"]
+        })
+      })
+    ).resolves.toMatchObject({ ok: true });
+
+    expect(requestUrls).toEqual([
+      "https://first.local/v1/chat/completions",
+      "https://first.local/v1/chat/completions",
+      "https://second.local/v1/chat/completions"
+    ]);
+    expect(requestBodies.map((body) => body.model)).toEqual([
+      "model-first",
+      "model-first-alternate",
+      "model-second"
+    ]);
+    expect(append).toHaveBeenCalledWith(
+      ["上下文", "模型切换"],
+      expect.objectContaining({
+        原因: "sensitive_input",
+        从: expect.stringContaining("首选供应商 / model-first"),
+        到: expect.stringContaining("同供应商备用模型")
+      })
+    );
+    expect(append).toHaveBeenCalledWith(
+      ["上下文", "模型切换"],
+      expect.objectContaining({
+        原因: "sensitive_input",
+        从: expect.stringContaining("同供应商备用模型"),
+        到: expect.stringContaining("备用供应商 / model-second")
+      })
+    );
+    expect(onModelCandidateChanged).toHaveBeenCalledTimes(2);
+    expect(onModelCandidateChanged).toHaveBeenCalledWith({
+      jobId: "job-1",
+      candidate: expect.objectContaining({
+        providerConfigId: "provider-second",
+        modelId: "model-second"
+      })
+    });
+  }, 20000);
+
+  it("does not switch models for sensitive input when the setting is disabled", async () => {
+    const projectRoot = await fs.mkdtemp(
+      path.join(os.tmpdir(), "novel-extractor-sensitive-model-switch-disabled-")
+    );
+    scratchDirs.push(projectRoot);
+    await writeSingleWindowText(projectRoot);
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+    const firstKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-first",
+      apiKey: "sk-first"
+    });
+    const secondKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-second",
+      apiKey: "sk-second"
+    });
+    const requestUrls: string[] = [];
+    const service = createWindowRunService({
+      clock: { now: () => "2026-07-01T00:00:00.000Z" },
+      credentialStore,
+      fetch: vi.fn(async (url: string | URL | Request) => {
+        requestUrls.push(String(url));
+        return createSensitiveInputResponse();
+      }),
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      isSensitiveModelFallbackEnabled: () => false,
+      onRuntimeState: async () => {},
+      providerStore: createProviderStore([
+        createProviderConfig(firstKeyRef, {
+          id: "provider-first",
+          baseUrl: "https://first.local/v1",
+          modelId: "model-first"
+        }),
+        createProviderConfig(secondKeyRef, {
+          id: "provider-second",
+          baseUrl: "https://second.local/v1",
+          modelId: "model-second"
+        })
+      ]),
+      registerReport: () => {},
+      taskLogger: { append: vi.fn(async () => {}), setSecrets: vi.fn() } as any
+    });
+
+    await expect(
+      service.runJobWindows({
+        artifacts: createWindowArtifacts({
+          projectRoot,
+          templates: [createTemplate({ id: "template-1", name: "人物", fileName: "人物.md" })]
+        }),
+        job: createWindowRunJob({
+          modelId: "model-first",
+          modelSelectionMode: "explicit",
+          providerConfigId: "provider-first",
+          templateIds: ["template-1"]
+        })
+      })
+    ).resolves.toMatchObject({ ok: true });
+
+    expect(requestUrls.length).toBeGreaterThan(0);
+    expect(requestUrls.every((url) => url.startsWith("https://first.local/"))).toBe(true);
+  }, 20000);
+
   it("keeps auto fallback state independent for each parallel template batch", async () => {
     const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-auto-model-batch-isolation-"));
     scratchDirs.push(projectRoot);
@@ -507,7 +684,7 @@ describe("window run coverage context", () => {
     }
   }, 20000);
 
-  it("probes chapters without context, skips the sensitive chapter, retries the filtered window, and logs its number", async () => {
+  it("exhausts configured models, recursively bisects a sensitive window, and skips only the sensitive chapter", async () => {
     const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-sensitive-window-"));
     scratchDirs.push(projectRoot);
     const windowText = [
@@ -532,26 +709,26 @@ describe("window run coverage context", () => {
       providerConfigId: "provider-1",
       apiKey: "sk-sensitive-window"
     });
+    const fallbackApiKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-2",
+      apiKey: "sk-sensitive-window-fallback"
+    });
     const append = vi.fn(async (..._args: unknown[]) => {});
     const requestBodies: Record<string, unknown>[] = [];
-    let fullSensitiveFailureCount = 0;
-    const fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+    const requestUrls: string[] = [];
+    const fetch = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      requestUrls.push(String(url));
       const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
       requestBodies.push(body);
       const messages = messagesOf(body);
-      const isChapterProbe = messages.length === 1 && messages[0]?.role === "user";
       const userContent = String(messages.find((message) => message.role === "user")?.content ?? "");
 
-      if (isChapterProbe && userContent.includes("SENSITIVE_TRIGGER")) {
-        return createSensitiveInputResponse();
-      }
-      if (!isChapterProbe && userContent.includes("SENSITIVE_TRIGGER") && fullSensitiveFailureCount === 0) {
-        fullSensitiveFailureCount += 1;
+      if (userContent.includes("SENSITIVE_TRIGGER")) {
         return createSensitiveInputResponse();
       }
 
       return new Response(
-        JSON.stringify(createChatCompletionResponse({ content: isChapterProbe ? "PROBE_OK" : "NO_UPDATE" })),
+        JSON.stringify(createChatCompletionResponse({ content: "NO_UPDATE" })),
         { headers: { "Content-Type": "application/json" }, status: 200 }
       );
     });
@@ -574,7 +751,20 @@ describe("window run coverage context", () => {
       findExistingReport: () => undefined,
       idGenerator: { createId: (prefix: string) => `${prefix}-1` },
       onRuntimeState: async () => {},
-      providerStore: createProviderStore(createProviderConfig(apiKeyRef)),
+      providerStore: createProviderStore([
+        createProviderConfig(apiKeyRef, {
+          id: "provider-1",
+          baseUrl: "https://primary.local/v1",
+          modelId: "primary-model",
+          displayName: "主模型"
+        }),
+        createProviderConfig(fallbackApiKeyRef, {
+          id: "provider-2",
+          baseUrl: "https://fallback.local/v1",
+          modelId: "fallback-model",
+          displayName: "备用模型"
+        })
+      ]),
       registerReport: () => {},
       taskLogger: { append, setSecrets: vi.fn() } as any,
       templateBatchFailureRetryIntervalMs: 1
@@ -583,40 +773,40 @@ describe("window run coverage context", () => {
     await expect(
       service.runJobWindows({
         artifacts,
-        job: createWindowRunJob({ templateIds: ["template-1"] })
+        job: createWindowRunJob({
+          modelId: "primary-model",
+          modelSelectionMode: "explicit",
+          providerConfigId: "provider-1",
+          templateIds: ["template-1"]
+        })
       })
     ).resolves.toMatchObject({ ok: true });
 
-    const probeBodies = requestBodies.filter((body) => messagesOf(body).length === 1);
-    expect(requestBodies).toHaveLength(5);
-    expect(probeBodies.map((body) => messagesOf(body)[0]?.content)).toEqual([
-      "# 第151章 安全开端\n\n第一章安全内容。",
-      "# 第152章 敏感章节\n\nSENSITIVE_TRIGGER",
-      "# 第153章 安全结尾\n\n第三章安全内容。"
+    expect(requestBodies).toHaveLength(8);
+    expect(requestUrls.slice(0, 2)).toEqual([
+      "https://primary.local/v1/chat/completions",
+      "https://fallback.local/v1/chat/completions"
     ]);
-    expect(probeBodies.every((body) => messagesOf(body).every((message) => message.role === "user"))).toBe(true);
-    expect(
-      probeBodies.every((body) => !Array.isArray(body.tools) || body.tools.length === 0)
-    ).toBe(true);
-    const retryPrompt = String(
-      messagesOf(requestBodies.at(-1) ?? {}).find((message) => message.role === "user")?.content ?? ""
+    expect(requestBodies.every((body) => messagesOf(body).length > 1)).toBe(true);
+    expect(requestBodies.every((body) => Array.isArray(body.tools) && body.tools.length > 0)).toBe(true);
+    const submittedPrompts = requestBodies.map((body) =>
+      String(messagesOf(body).find((message) => message.role === "user")?.content ?? "")
     );
-    expect(retryPrompt).toContain("第151章 安全开端");
-    expect(retryPrompt).toContain("第153章 安全结尾");
-    expect(retryPrompt).not.toContain("第152章 敏感章节");
-    expect(retryPrompt).not.toContain("SENSITIVE_TRIGGER");
-    const filteredWindowFileName = (await fs.readdir(path.dirname(windowTextPath))).find((fileName) =>
-      fileName.includes(".sensitive-filtered-")
+    expect(submittedPrompts.some((prompt) =>
+      prompt.includes("第151章 安全开端") &&
+      prompt.includes("第152章 敏感章节") &&
+      !prompt.includes("第153章 安全结尾")
+    )).toBe(true);
+    expect(submittedPrompts.some((prompt) =>
+      prompt.includes("第151章 安全开端") && !prompt.includes("第152章 敏感章节")
+    )).toBe(true);
+    expect(submittedPrompts.some((prompt) =>
+      prompt.includes("第153章 安全结尾") && !prompt.includes("第152章 敏感章节")
+    )).toBe(true);
+    const bisectionWindowFileNames = (await fs.readdir(path.dirname(windowTextPath))).filter((fileName) =>
+      fileName.includes(".sensitive-bisect-")
     );
-    expect(filteredWindowFileName).toBeDefined();
-    const filteredWindowText = await fs.readFile(
-      path.join(path.dirname(windowTextPath), filteredWindowFileName ?? "missing"),
-      "utf8"
-    );
-    expect(filteredWindowText).toContain("第151章 安全开端");
-    expect(filteredWindowText).toContain("第153章 安全结尾");
-    expect(filteredWindowText).not.toContain("第152章 敏感章节");
-    expect(filteredWindowText).not.toContain("SENSITIVE_TRIGGER");
+    expect(bisectionWindowFileNames).toHaveLength(4);
     expect(append).toHaveBeenCalledWith(
       ["简要流程", "输入敏感章节跳过"],
       expect.objectContaining({
@@ -633,49 +823,25 @@ describe("window run coverage context", () => {
         输入敏感判定: true
       })
     );
-    const chapterProbeResultCalls = append.mock.calls.filter(
-      ([tags]) => JSON.stringify(tags) === JSON.stringify(["上下文", "输入敏感逐章探测结果"])
-    );
-    expect(chapterProbeResultCalls.map(([, payload]) => payload)).toEqual([
-      expect.objectContaining({ 章节编号: "151", 探测进度: "1/3", 结果: "通过" }),
-      expect.objectContaining({
-        章节编号: "152",
-        探测进度: "2/3",
-        结果: "输入敏感",
-        HTTP状态: 400,
-        供应商错误码: "image_content_policy_violation"
-      }),
-      expect.objectContaining({ 章节编号: "153", 探测进度: "3/3", 结果: "通过" })
-    ]);
-    expect(
-      append.mock.calls.filter(
-        ([tags]) => JSON.stringify(tags) === JSON.stringify(["大模型请求", "输入敏感逐章探测"])
-      )
-    ).toHaveLength(3);
     expect(append).toHaveBeenCalledWith(
-      ["上下文", "输入敏感过滤后重试结果"],
+      ["上下文", "输入敏感窗口二分"],
       expect.objectContaining({
-        窗口: "1/1",
-        跳过章节编号: ["152"],
-        结果: "成功"
+        父章节范围: "151-153",
+        左半窗: "151-152",
+        右半窗: "153"
       })
     );
-    const sensitiveRecoveryLogCalls = append.mock.calls.filter(([tags]) =>
-      [
-        ["上下文", "输入敏感章节定位结果"],
-        ["上下文", "输入敏感章节跳过"],
-        ["简要流程", "输入敏感章节跳过"]
-      ].some((expectedTags) => JSON.stringify(tags) === JSON.stringify(expectedTags))
+    expect(append).toHaveBeenCalledWith(
+      ["上下文", "输入敏感窗口二分"],
+      expect.objectContaining({ 父章节范围: "151-152", 左半窗: "151", 右半窗: "152" })
     );
-    expect(sensitiveRecoveryLogCalls).toHaveLength(3);
-    for (const [, payload] of sensitiveRecoveryLogCalls) {
-      const serializedPayload = JSON.stringify(payload);
-      expect(serializedPayload).not.toContain("跳过章节标题");
-      expect(serializedPayload).not.toContain("第152章 敏感章节");
-    }
+    expect(append).toHaveBeenCalledWith(
+      ["上下文", "输入敏感单章跳过"],
+      expect.objectContaining({ 章节编号: "152", HTTP状态: 400 })
+    );
   }, 20000);
 
-  it("logs the exact chapter and provider diagnostics when a chapter probe fails with HTTP 529", async () => {
+  it("retries a non-sensitive HTTP 529 inside a bisected child without skipping that chapter", async () => {
     const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-sensitive-probe-529-"));
     scratchDirs.push(projectRoot);
     const windowText = [
@@ -709,35 +875,29 @@ describe("window run coverage context", () => {
       apiKey: "sk-sensitive-probe-529"
     });
     const append = vi.fn(async (_tags: readonly string[], _value: unknown) => {});
-    let fullWindowSensitiveFailureCount = 0;
-    let safeChapterProbeFailureCount = 0;
+    let safeChildFailureCount = 0;
     const fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
       const messages = messagesOf(body);
-      const isChapterProbe = messages.length === 1 && messages[0]?.role === "user";
       const userContent = String(messages.find((message) => message.role === "user")?.content ?? "");
 
-      if (isChapterProbe && userContent.includes("SAFE_PROBE_529") && safeChapterProbeFailureCount === 0) {
-        safeChapterProbeFailureCount += 1;
+      if (
+        userContent.includes("SAFE_PROBE_529") &&
+        !userContent.includes("SENSITIVE_TRIGGER") &&
+        safeChildFailureCount === 0
+      ) {
+        safeChildFailureCount += 1;
         return new Response(
           JSON.stringify({ error: { code: "server_error", message: "system overloaded" } }),
           { headers: { "Content-Type": "application/json" }, status: 529, statusText: "Overloaded" }
         );
       }
-      if (
-        !isChapterProbe &&
-        userContent.includes("SENSITIVE_TRIGGER") &&
-        fullWindowSensitiveFailureCount < 2
-      ) {
-        fullWindowSensitiveFailureCount += 1;
-        return createSensitiveInputResponse();
-      }
-      if (isChapterProbe && userContent.includes("SENSITIVE_TRIGGER")) {
+      if (userContent.includes("SENSITIVE_TRIGGER")) {
         return createSensitiveInputResponse();
       }
 
       return new Response(
-        JSON.stringify(createChatCompletionResponse({ content: isChapterProbe ? "PROBE_OK" : "NO_UPDATE" })),
+        JSON.stringify(createChatCompletionResponse({ content: "NO_UPDATE" })),
         { headers: { "Content-Type": "application/json" }, status: 200 }
       );
     });
@@ -761,31 +921,27 @@ describe("window run coverage context", () => {
       })
     ).resolves.toMatchObject({ ok: true });
 
-    const probeFailureCall = append.mock.calls.find(
-      ([tags]) => JSON.stringify(tags) === JSON.stringify(["错误", "输入敏感逐章探测失败"])
+    const retryCall = append.mock.calls.find(
+      ([tags]) => JSON.stringify(tags) === JSON.stringify(["错误", "批次重试"])
     );
-    expect(probeFailureCall?.[1]).toEqual(
+    expect(retryCall?.[1]).toEqual(
       expect.objectContaining({
         窗口: "1/1",
-        原章节范围: "151-152",
-        章节编号: "151",
-        探测进度: "1/2",
-        HTTP状态: 529,
-        HTTP状态文本: "Overloaded",
-        供应商错误码: "server_error",
-        供应商错误消息: "system overloaded",
-        输入敏感判定: false,
-        可自动重试: false,
-        可切换候选模型: false
+        窗口ID: expect.stringContaining("-sensitive-l-"),
+        错误: expect.stringContaining("system overloaded")
       })
     );
-    const serializedProbeFailure = JSON.stringify(probeFailureCall?.[1]);
-    expect(serializedProbeFailure).not.toContain("SAFE_PROBE_529");
-    expect(serializedProbeFailure).not.toContain("SENSITIVE_TRIGGER");
-    expect(serializedProbeFailure).not.toContain("sk-sensitive-probe-529");
+    expect(append).toHaveBeenCalledWith(
+      ["上下文", "输入敏感单章跳过"],
+      expect.objectContaining({ 章节编号: "152" })
+    );
+    expect(append).not.toHaveBeenCalledWith(
+      ["上下文", "输入敏感单章跳过"],
+      expect.objectContaining({ 章节编号: "151" })
+    );
   }, 20000);
 
-  it("completes the window without another model retry when every submitted chapter is sensitive", async () => {
+  it("completes the original window as no-update when every bisected single chapter is sensitive", async () => {
     const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-all-sensitive-window-"));
     scratchDirs.push(projectRoot);
     const windowText = [
@@ -845,17 +1001,17 @@ describe("window run coverage context", () => {
     ).resolves.toMatchObject({ ok: true });
 
     expect(requestBodies).toHaveLength(3);
-    expect(requestBodies.filter((body) => messagesOf(body).length === 1)).toHaveLength(2);
+    expect(requestBodies.every((body) => messagesOf(body).length > 1)).toBe(true);
     expect(append).toHaveBeenCalledWith(
       ["简要流程", "输入敏感章节跳过"],
       expect.objectContaining({
         跳过章节编号: ["151", "152"],
-        剩余提交章节数: 0
+        成功子窗口数: 0
       })
     );
   }, 20000);
 
-  it("shares one chapter probe across parallel template batches for the same sensitive window", async () => {
+  it("runs the full recursive bisection independently for parallel template batches", async () => {
     const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-sensitive-window-shared-"));
     scratchDirs.push(projectRoot);
     const windowText = [
@@ -894,24 +1050,17 @@ describe("window run coverage context", () => {
       apiKey: "sk-sensitive-window-shared"
     });
     const requestBodies: Record<string, unknown>[] = [];
-    const failedTemplatePrompts = new Set<string>();
     const fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
       requestBodies.push(body);
       const messages = messagesOf(body);
-      const isChapterProbe = messages.length === 1 && messages[0]?.role === "user";
       const userContent = String(messages.find((message) => message.role === "user")?.content ?? "");
-      const templateKey = userContent.includes("势力.md") ? "template-2" : "template-1";
 
-      if (isChapterProbe && userContent.includes("SENSITIVE_TRIGGER")) {
-        return createSensitiveInputResponse();
-      }
-      if (!isChapterProbe && userContent.includes("SENSITIVE_TRIGGER") && !failedTemplatePrompts.has(templateKey)) {
-        failedTemplatePrompts.add(templateKey);
+      if (userContent.includes("SENSITIVE_TRIGGER")) {
         return createSensitiveInputResponse();
       }
       return new Response(
-        JSON.stringify(createChatCompletionResponse({ content: isChapterProbe ? "PROBE_OK" : "NO_UPDATE" })),
+        JSON.stringify(createChatCompletionResponse({ content: "NO_UPDATE" })),
         { headers: { "Content-Type": "application/json" }, status: 200 }
       );
     });
@@ -938,9 +1087,8 @@ describe("window run coverage context", () => {
       })
     ).resolves.toMatchObject({ ok: true });
 
-    const probeBodies = requestBodies.filter((body) => messagesOf(body).length === 1);
-    expect(probeBodies).toHaveLength(3);
-    expect(requestBodies).toHaveLength(7);
+    expect(requestBodies).toHaveLength(10);
+    expect(requestBodies.every((body) => messagesOf(body).length > 1)).toBe(true);
   }, 20000);
 
   it("does not wake an unrelated batch retry sleep when another batch finishes a window", async () => {
@@ -2062,7 +2210,7 @@ describe("window run parallel template batches", () => {
     ]);
   });
 
-  it("recovers a sensitive staged extract by probing chapters and retrying only the filtered window", async () => {
+  it("recovers a sensitive staged extract by bisecting and skipping only the sensitive single chapter", async () => {
     const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-staged-sensitive-extract-"));
     scratchDirs.push(projectRoot);
     const windowText = [
@@ -2097,26 +2245,14 @@ describe("window run parallel template batches", () => {
     });
     const append = vi.fn(async (_tags: readonly string[], _value: unknown) => {});
     const requestBodies: Record<string, unknown>[] = [];
-    let originalExtractAttemptCount = 0;
     const fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
       requestBodies.push(body);
       const messages = messagesOf(body);
       const system = String(messages.find((message) => message.role === "system")?.content ?? "");
       const user = String(messages.find((message) => message.role === "user")?.content ?? "");
-      const isChapterProbe = messages.length === 1;
-
-      if (isChapterProbe) {
-        return user.includes("SENSITIVE_STAGED_CHAPTER")
-          ? createSensitiveInputResponse()
-          : new Response(JSON.stringify(createChatCompletionResponse({ content: "PROBE_OK" })), {
-              headers: { "Content-Type": "application/json" },
-              status: 200
-            });
-      }
       if (system.includes("独立中间卡片")) {
-        if (user.includes("SENSITIVE_STAGED_CHAPTER") && originalExtractAttemptCount === 0) {
-          originalExtractAttemptCount += 1;
+        if (user.includes("SENSITIVE_STAGED_CHAPTER")) {
           return createSensitiveInputResponse();
         }
         return new Response(
@@ -2151,20 +2287,19 @@ describe("window run parallel template batches", () => {
       })
     ).resolves.toMatchObject({ ok: true });
 
-    const probeBodies = requestBodies.filter((body) => messagesOf(body).length === 1);
     const extractBodies = requestBodies.filter((body) =>
       String(messagesOf(body).find((message) => message.role === "system")?.content ?? "").includes(
         "独立中间卡片"
       )
     );
-    expect(requestBodies).toHaveLength(4);
-    expect(probeBodies).toHaveLength(2);
-    expect(extractBodies).toHaveLength(2);
-    const filteredExtractPrompt = String(
+    expect(requestBodies).toHaveLength(3);
+    expect(requestBodies.every((body) => messagesOf(body).length > 1)).toBe(true);
+    expect(extractBodies).toHaveLength(3);
+    const safeChildExtractPrompt = String(
       messagesOf(extractBodies[1]!).find((message) => message.role === "user")?.content ?? ""
     );
-    expect(filteredExtractPrompt).toContain("SAFE_STAGED_CHAPTER");
-    expect(filteredExtractPrompt).not.toContain("SENSITIVE_STAGED_CHAPTER");
+    expect(safeChildExtractPrompt).toContain("SAFE_STAGED_CHAPTER");
+    expect(safeChildExtractPrompt).not.toContain("SENSITIVE_STAGED_CHAPTER");
     expect(append).toHaveBeenCalledWith(
       ["简要流程", "输入敏感章节跳过"],
       expect.objectContaining({ 跳过章节编号: ["152"] })

@@ -31,6 +31,7 @@ interface JobFailureRetryDefaultsTestShape {
 }
 
 interface LlmFailurePolicyDefaultsTestShape {
+  autoSwitchModelOnSensitiveInputByDefault: boolean;
   nonRetryableContextLimitFragments: string[];
   sensitiveInputHttpStatuses: number[];
   sensitiveInputErrorCodes: string[];
@@ -642,6 +643,11 @@ describe("config invariants", () => {
       withLlmFailurePolicyDefaults({ maxAutoFallbackRoundsPerWindow: 0 }),
       /max auto fallback rounds/i
     );
+
+    const invalidSensitiveFallbackDefault = getDefaultConfig();
+    invalidSensitiveFallbackDefault.llmFailurePolicyDefaults.autoSwitchModelOnSensitiveInputByDefault =
+      "true" as unknown as boolean;
+    expectInvariantViolation(invalidSensitiveFallbackDefault, /model fallback default/i);
   });
 });
 
@@ -678,6 +684,7 @@ function withLlmFailurePolicyDefaults(
   const config = getDefaultConfig();
   (config as unknown as { llmFailurePolicyDefaults: LlmFailurePolicyDefaultsTestShape })
     .llmFailurePolicyDefaults = {
+      autoSwitchModelOnSensitiveInputByDefault: true,
       nonRetryableContextLimitFragments: ["context_length_exceeded", "maximum context length"],
       sensitiveInputHttpStatuses: [400, 403],
       sensitiveInputErrorCodes: ["image_content_policy_violation"],

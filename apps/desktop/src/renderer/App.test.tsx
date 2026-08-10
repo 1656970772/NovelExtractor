@@ -28,11 +28,13 @@ function installDesktopApiMock() {
     createProject: vi.fn().mockResolvedValue(defaultProject),
     listProjects: vi.fn().mockResolvedValue([]),
     getSettings: vi.fn().mockResolvedValue({
+      autoSwitchModelOnSensitiveInput: true,
       defaultProjectStorageDirectory: "C:\\Users\\Administrator\\AppData\\Roaming\\@novel-extractor\\desktop\\projects",
       effectiveProjectStorageDirectory: "C:\\Users\\Administrator\\AppData\\Roaming\\@novel-extractor\\desktop\\projects",
       projectStorageDirectory: undefined
     }),
     saveSettings: vi.fn().mockResolvedValue({
+      autoSwitchModelOnSensitiveInput: true,
       defaultProjectStorageDirectory: "C:\\Users\\Administrator\\AppData\\Roaming\\@novel-extractor\\desktop\\projects",
       effectiveProjectStorageDirectory: "D:\\NovelExtractorProjects",
       projectStorageDirectory: "D:\\NovelExtractorProjects"
@@ -170,9 +172,38 @@ describe("desktop workbench shell", () => {
     await user.click(screen.getByRole("button", { name: "保存设置" }));
 
     expect(api.saveSettings).toHaveBeenCalledWith({
+      autoSwitchModelOnSensitiveInput: true,
       projectStorageDirectory: "D:\\NovelExtractorProjects"
     });
     expect(await screen.findByText("已保存")).toBeInTheDocument();
+  });
+
+  it("enables sensitive-chapter model switching by default and saves the extraction setting", async () => {
+    const user = userEvent.setup();
+    const api = installDesktopApiMock();
+    api.saveSettings.mockResolvedValue({
+      autoSwitchModelOnSensitiveInput: false,
+      defaultProjectStorageDirectory: "C:\\Users\\Administrator\\AppData\\Roaming\\@novel-extractor\\desktop\\projects",
+      effectiveProjectStorageDirectory: "C:\\Users\\Administrator\\AppData\\Roaming\\@novel-extractor\\desktop\\projects",
+      projectStorageDirectory: undefined
+    });
+    render(<App initialState={{ project: { id: "project-a", displayName: "仙途资料" } }} />);
+
+    await user.click(screen.getByRole("button", { name: "设置" }));
+    const settingsDialog = await screen.findByRole("dialog", { name: "设置" });
+    await user.click(within(settingsDialog).getByRole("button", { name: "提取" }));
+
+    const toggle = within(settingsDialog).getByRole("checkbox", {
+      name: "章节敏感时自动切换其他模型"
+    });
+    expect(toggle).toBeChecked();
+    await user.click(toggle);
+    await user.click(screen.getByRole("button", { name: "保存设置" }));
+
+    expect(api.saveSettings).toHaveBeenCalledWith({
+      autoSwitchModelOnSensitiveInput: false,
+      projectStorageDirectory: undefined
+    });
   });
 
   it("opens provider config from the rail when models already exist", async () => {

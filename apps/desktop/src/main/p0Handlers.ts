@@ -110,6 +110,7 @@ export interface P0IpcHandlersOptions {
   fetch?: FetchLike;
   getAppVersion?: () => string;
   estimateRandom?: () => number;
+  isSensitiveModelFallbackEnabled?: () => boolean | Promise<boolean>;
   onJobUpdated?: (job: JobDto) => void;
   enabledToolNames?: readonly string[];
   /**
@@ -1725,6 +1726,7 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
           );
         },
         idGenerator,
+        isSensitiveModelFallbackEnabled: options.isSensitiveModelFallbackEnabled,
         onRuntimeCreated({ jobId, runtime }) {
           activeWindowRuntimes.set(jobId, runtime);
         },
