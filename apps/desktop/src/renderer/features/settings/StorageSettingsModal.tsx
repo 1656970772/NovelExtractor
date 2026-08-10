@@ -1,13 +1,9 @@
 import { FormEvent, useEffect, useState } from "react";
-import { getDefaultConfig } from "@novel-extractor/config";
 import type { DesktopSettingsDto, SaveDesktopSettingsDto } from "../../../shared/ipcTypes";
 
 export type SettingsSaveState = "idle" | "saving" | "error";
 export type SettingsLoadState = "idle" | "loading" | "error";
 type SettingsCategory = "storage" | "extraction";
-
-const AUTO_SWITCH_MODEL_ON_SENSITIVE_INPUT_DEFAULT =
-  getDefaultConfig().llmFailurePolicyDefaults.autoSwitchModelOnSensitiveInputByDefault;
 
 export interface StorageSettingsModalProps {
   open: boolean;
@@ -31,9 +27,6 @@ export function StorageSettingsModal({
   onSaveSettings
 }: StorageSettingsModalProps) {
   const [projectDirectory, setProjectDirectory] = useState("");
-  const [autoSwitchModelOnSensitiveInput, setAutoSwitchModelOnSensitiveInput] = useState(
-    AUTO_SWITCH_MODEL_ON_SENSITIVE_INPUT_DEFAULT
-  );
   const [activeCategory, setActiveCategory] = useState<SettingsCategory>("storage");
   const [savedMessage, setSavedMessage] = useState<string | undefined>();
   const [isChoosingDirectory, setChoosingDirectory] = useState(false);
@@ -48,7 +41,6 @@ export function StorageSettingsModal({
     }
 
     setProjectDirectory(settings.projectStorageDirectory ?? settings.effectiveProjectStorageDirectory);
-    setAutoSwitchModelOnSensitiveInput(settings.autoSwitchModelOnSensitiveInput);
     setActiveCategory("storage");
     setSavedMessage(undefined);
   }, [open, settings]);
@@ -69,7 +61,6 @@ export function StorageSettingsModal({
         : undefined;
     try {
       const savedSettings = await onSaveSettings({
-        autoSwitchModelOnSensitiveInput,
         projectStorageDirectory
       });
 
@@ -77,7 +68,6 @@ export function StorageSettingsModal({
         setProjectDirectory(
           savedSettings.projectStorageDirectory ?? savedSettings.effectiveProjectStorageDirectory
         );
-        setAutoSwitchModelOnSensitiveInput(savedSettings.autoSwitchModelOnSensitiveInput);
       }
       setSavedMessage("已保存");
     } catch {
@@ -187,21 +177,12 @@ export function StorageSettingsModal({
                   </button>
                 </div>
               ) : (
-                <label className="settings-modal__toggle">
-                  <input
-                    aria-label="章节敏感时自动切换其他模型"
-                    checked={autoSwitchModelOnSensitiveInput}
-                    disabled={isBusy}
-                    onChange={(event) =>
-                      setAutoSwitchModelOnSensitiveInput(event.currentTarget.checked)
-                    }
-                    type="checkbox"
-                  />
+                <div className="settings-modal__toggle">
                   <span>
-                    <strong>章节敏感时自动切换其他模型</strong>
-                    <small>当前模型拒绝敏感章节时，依次尝试其他已启用且已配置密钥的模型。</small>
+                    <strong>敏感内容自动切换模型（固定启用）</strong>
+                    <small>当前模型拒绝敏感内容时，只会尝试其他可用且未在本序列失败的模型。</small>
                   </span>
-                </label>
+                </div>
               )}
 
               {errorMessage ? (

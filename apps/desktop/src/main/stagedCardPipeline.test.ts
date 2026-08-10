@@ -835,6 +835,90 @@ describe("stagedCardPipeline", () => {
     expect(matchRequests[4]?.body).toContain("TOOL_ARGUMENTS_INVALID");
   });
 
+  it("switches after four invalid structured responses and gives the new model a fresh repair budget", async () => {
+    const projectRoot = await createProjectRoot();
+    let activeModel: "primary" | "fallback" = "primary";
+    const requestModels: string[] = [];
+    const switchEvents: string[] = [];
+    const { model, requests } = createModel((request) => {
+      requestModels.push(activeModel);
+      if (activeModel === "primary") return { content: "not-json" };
+      expect(request.stage).toBe("extract");
+      return { content: JSON.stringify({ cards: [candidate("新人物")] }) };
+    });
+    const input = baseInput({ projectRoot, model });
+    input.retryModelFallback = {
+      createSession: () => ({
+        maxSwitchesPerRetrySequence: 1,
+        switchModel: (event) => {
+          switchEvents.push(event.retryPolicy);
+          activeModel = "fallback";
+          return true;
+        }
+      })
+    };
+
+    const result = await extractStagedCardArtifact(input);
+
+    expect(result.reused).toBe(false);
+    expect(requestModels).toEqual(["primary", "primary", "primary", "primary", "fallback"]);
+    expect(requests.map((request) => request.stage)).toEqual([
+      "extract",
+      "repair",
+      "repair",
+      "repair",
+      "extract"
+    ]);
+    expect(requests.at(-1)?.body).toContain("十章原文专用标记-RAW-NOVEL");
+    expect(requests.at(-1)?.body).not.toContain("STAGED_RESPONSE_INVALID_JSON");
+    expect(switchEvents).toEqual(["structured_response_correction"]);
+  });
+
+  it("switches after four invalid match calls and restarts the original match contract on the new model", async () => {
+    const projectRoot = await createProjectRoot();
+    let activeModel: "primary" | "fallback" = "primary";
+    const requestModels: string[] = [];
+    const switchEvents: string[] = [];
+    const { model, requests } = createModel((request) => {
+      requestModels.push(activeModel);
+      if (request.stage === "extract") {
+        return { content: JSON.stringify({ cards: [candidate("新人物")] }) };
+      }
+      if (request.stage === "match" && activeModel === "primary") {
+        return { content: "missing tool call" };
+      }
+      if (request.stage === "match") {
+        return matchToolResponse({ result: "new", matchedCardIds: [], reason: "新模型判定为新卡片" });
+      }
+      throw new Error(`unexpected ${request.stage}`);
+    });
+    const input = baseInput({ projectRoot, model });
+    input.retryModelFallback = {
+      createSession: () => ({
+        maxSwitchesPerRetrySequence: 1,
+        switchModel: (event) => {
+          switchEvents.push(event.retryPolicy);
+          activeModel = "fallback";
+          return true;
+        }
+      })
+    };
+
+    const result = await runStagedCardPipeline(input);
+
+    expect(result.status).toBe("completed");
+    expect(requestModels.filter((_, index) => requests[index]?.stage === "match")).toEqual([
+      "primary",
+      "primary",
+      "primary",
+      "primary",
+      "fallback"
+    ]);
+    const matchRequests = requests.filter((request) => request.stage === "match");
+    expect(matchRequests.at(-1)?.body).not.toContain("TOOL_CALL_MISSING");
+    expect(switchEvents).toEqual(["tool_call_correction"]);
+  });
+
   it("keeps all small matched cards in one merge context and updates only changed-card summaries", async () => {
     const projectRoot = await createProjectRoot();
     await writeReport(projectRoot, "# 角色卡\n\n### 韩立\n\n- 身份：旧身份\n\n### 化身\n\n- 身份：旧化身\n");
@@ -951,6 +1035,93 @@ describe("stagedCardPipeline", () => {
     expect(parameterErrors[0]?.errorMessage).toContain("INVALID_CARD_TITLE");
     expect(parameterErrors[1]?.errorMessage).toContain("summary must not exceed 300");
     expect(JSON.stringify(parameterErrors[1]?.parameterRules)).toContain("应控制在 200 个 Unicode 字符以内");
+    expect(await readFile(path.join(projectRoot, "reports", "[报告]角色卡.md"), "utf8")).toContain(
+      "- 身份：新身份。"
+    );
+  });
+
+  it("switches models after merge correction attempts are exhausted and resets the correction context", async () => {
+    const projectRoot = await createProjectRoot();
+    await writeReport(projectRoot, "# 角色卡\n\n### 韩立\n\n- 身份：旧身份\n");
+    let activeModel: "primary" | "fallback" = "primary";
+    let mergeAttempt = 0;
+    const parameterErrors: Array<{ willRetry: boolean; correctionRound: number }> = [];
+    const switchEvents: Array<{
+      retryPolicy: string;
+      attempts: number;
+      errorCode: string;
+      errorMessage: string;
+    }> = [];
+    const { model, requests } = createModel((request) => {
+      if (request.stage === "extract") {
+        return { content: JSON.stringify({ cards: [candidate("韩立", "身份", "新身份")] }) };
+      }
+      if (request.stage === "index") return responseWithSummaries(request);
+      if (request.stage === "match") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+          indexCards: Array<{ cardId: string }>;
+        };
+        return matchToolResponse({
+          result: "matched",
+          matchedCardIds: [payload.indexCards[0]!.cardId],
+          reason: "same"
+        });
+      }
+
+      mergeAttempt += 1;
+      const payload = JSON.parse(
+        request.context.messages.find((message) => message.role === "user")?.content ?? "{}"
+      ) as { matchedCards: Array<{ cardId: string }> };
+      return {
+        content: "",
+        toolCalls: [{
+          id: `merge-fallback-${mergeAttempt}`,
+          name: "apply_whole_card_changes",
+          arguments: {
+            changes: [{
+              targetCardId: payload.matchedCards[0]!.cardId,
+              content: activeModel === "primary"
+                ? "### 错误标题\n\n- 身份：错误内容。\n"
+                : "### 韩立\n\n- 身份：新身份。\n",
+              summary: "韩立身份已更新。"
+            }]
+          }
+        }]
+      };
+    });
+    const input = baseInput({ projectRoot, model });
+    input.onMergeToolParameterError = (event) => {
+      parameterErrors.push(event);
+    };
+    input.retryModelFallback = {
+      createSession: () => ({
+        maxSwitchesPerRetrySequence: 1,
+        switchModel: (event) => {
+          switchEvents.push(event);
+          activeModel = "fallback";
+          return true;
+        }
+      })
+    };
+
+    const result = await runStagedCardPipeline(input);
+
+    expect(result.status).toBe("completed");
+    expect(requests.filter((request) => request.stage === "merge")).toHaveLength(5);
+    expect(switchEvents).toEqual([
+      expect.objectContaining({
+        retryPolicy: "merge_tool_correction",
+        attempts: 4,
+        errorCode: "INVALID_CARD_CONTENT",
+        errorMessage: expect.stringContaining("INVALID_CARD_TITLE")
+      })
+    ]);
+    expect(parameterErrors).toHaveLength(4);
+    expect(parameterErrors.at(-1)).toEqual(
+      expect.objectContaining({ correctionRound: 4, willRetry: true })
+    );
+    const fallbackMergeRequest = requests.filter((request) => request.stage === "merge").at(-1)!;
+    expect(fallbackMergeRequest.body).not.toContain("INVALID_CARD_TITLE");
     expect(await readFile(path.join(projectRoot, "reports", "[报告]角色卡.md"), "utf8")).toContain(
       "- 身份：新身份。"
     );

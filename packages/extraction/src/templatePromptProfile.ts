@@ -40,8 +40,16 @@ interface CompiledProfilePatterns {
   alwaysKeepHeadingPatterns: RegExp[];
 }
 
-const HEADING_PATTERN = /^#{1,6}\s+/u;
+const HEADING_PATTERN = /^(#{1,6})\s+/u;
+const FENCE_OPEN_PATTERN = /^ {0,3}(`{3,}|~{3,})(.*)$/u;
+const FENCE_CLOSE_PATTERN = /^ {0,3}(`{3,}|~{3,})[ \t]*$/u;
+const PLACEHOLDER_RESIDUE_PATTERN = /^[\p{P}\p{S}\s]*$/u;
 const MAX_FALLBACK_BODY_CHARS = 1200;
+
+interface MarkdownFence {
+  marker: "`" | "~";
+  length: number;
+}
 
 function compilePattern(pattern: string): RegExp {
   return new RegExp(pattern, "iu");
@@ -70,29 +78,124 @@ function normalizeProfileBody(lines: readonly string[]): string {
     .trim();
 }
 
+function parseFenceOpen(line: string): MarkdownFence | undefined {
+  const match = FENCE_OPEN_PATTERN.exec(line);
+
+  if (!match) {
+    return undefined;
+  }
+
+  const fence = match[1];
+  const marker = fence[0] as MarkdownFence["marker"];
+
+  // CommonMark does not allow backticks in the info string of a backtick fence.
+  if (marker === "`" && match[2].includes("`")) {
+    return undefined;
+  }
+
+  return { marker, length: fence.length };
+}
+
+function isFenceClose(line: string, fence: MarkdownFence): boolean {
+  const match = FENCE_CLOSE_PATTERN.exec(line);
+
+  return Boolean(
+    match && match[1][0] === fence.marker && match[1].length >= fence.length
+  );
+}
+
+function stripMarkdownContainerPrefix(value: string): string {
+  return value
+    .trim()
+    .replace(/^(?:>\s*)+/u, "")
+    .replace(/^(?:[-+*]|\d+[.)])\s+(?:\[[ xX]\]\s*)?/u, "")
+    .replace(/^#{1,6}\s+/u, "")
+    .replace(/\s+#+$/u, "")
+    .trim();
+}
+
+function consistsOnlyOfPlaceholders(value: string, placeholderPatterns: readonly RegExp[]): boolean {
+  let remaining = value.trim();
+  let matchedPlaceholder = false;
+
+  for (const pattern of placeholderPatterns) {
+    const flags = pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`;
+    remaining = remaining.replace(new RegExp(pattern.source, flags), () => {
+      matchedPlaceholder = true;
+      return "";
+    });
+  }
+
+  return matchedPlaceholder && PLACEHOLDER_RESIDUE_PATTERN.test(remaining);
+}
+
+function isPlaceholderLine(line: string, placeholderPatterns: readonly RegExp[]): boolean {
+  const content = stripMarkdownContainerPrefix(line);
+
+  if (consistsOnlyOfPlaceholders(content, placeholderPatterns)) {
+    return true;
+  }
+
+  const valueSeparatorIndex = content.search(/[:：=]/u);
+  return (
+    valueSeparatorIndex >= 0 &&
+    consistsOnlyOfPlaceholders(content.slice(valueSeparatorIndex + 1), placeholderPatterns)
+  );
+}
+
 function stripTemplateBody(body: string, patterns: CompiledProfilePatterns): string {
   const keptLines: string[] = [];
-  let droppingSection = false;
+  let droppingSectionAtLevel: number | undefined;
+  let activeFence: MarkdownFence | undefined;
 
   for (const rawLine of body.split(/\r?\n/u)) {
     const line = rawLine.trimEnd();
     const trimmedLine = line.trim();
-    const isHeading = HEADING_PATTERN.test(trimmedLine);
+    if (activeFence) {
+      if (droppingSectionAtLevel === undefined) {
+        keptLines.push(line);
+      }
 
-    if (isHeading && matchesAny(patterns.dropSectionPatterns, trimmedLine)) {
-      droppingSection = true;
+      if (isFenceClose(line, activeFence)) {
+        activeFence = undefined;
+      }
       continue;
     }
 
-    if (droppingSection && isHeading) {
-      droppingSection = false;
-    }
-
-    if (droppingSection) {
+    const openingFence = parseFenceOpen(line);
+    if (openingFence) {
+      activeFence = openingFence;
+      if (droppingSectionAtLevel === undefined) {
+        keptLines.push(line);
+      }
       continue;
     }
 
-    if (matchesAny(patterns.placeholderPatterns, trimmedLine)) {
+    const headingMatch = HEADING_PATTERN.exec(trimmedLine);
+    const headingLevel = headingMatch?.[1].length;
+
+    if (
+      droppingSectionAtLevel !== undefined &&
+      headingLevel !== undefined &&
+      headingLevel <= droppingSectionAtLevel
+    ) {
+      droppingSectionAtLevel = undefined;
+    }
+
+    if (
+      droppingSectionAtLevel === undefined &&
+      headingLevel !== undefined &&
+      matchesAny(patterns.dropSectionPatterns, trimmedLine)
+    ) {
+      droppingSectionAtLevel = headingLevel;
+      continue;
+    }
+
+    if (droppingSectionAtLevel !== undefined) {
+      continue;
+    }
+
+    if (isPlaceholderLine(trimmedLine, patterns.placeholderPatterns)) {
       continue;
     }
 

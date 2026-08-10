@@ -24,7 +24,6 @@ describe("desktop settings store", () => {
     });
 
     await expect(store.getSettings()).resolves.toEqual({
-      autoSwitchModelOnSensitiveInput: true,
       defaultProjectStorageDirectory,
       effectiveProjectStorageDirectory: defaultProjectStorageDirectory,
       projectStorageDirectory: undefined
@@ -33,7 +32,6 @@ describe("desktop settings store", () => {
     await expect(
       store.saveSettings({ projectStorageDirectory: customProjectStorageDirectory })
     ).resolves.toEqual({
-      autoSwitchModelOnSensitiveInput: true,
       defaultProjectStorageDirectory,
       effectiveProjectStorageDirectory: customProjectStorageDirectory,
       projectStorageDirectory: customProjectStorageDirectory
@@ -43,31 +41,9 @@ describe("desktop settings store", () => {
     });
 
     await expect(store.saveSettings({ projectStorageDirectory: "   " })).resolves.toEqual({
-      autoSwitchModelOnSensitiveInput: true,
       defaultProjectStorageDirectory,
       effectiveProjectStorageDirectory: defaultProjectStorageDirectory,
       projectStorageDirectory: undefined
-    });
-  });
-
-  it("persists disabling sensitive-chapter model fallback", async () => {
-    const defaultProjectStorageDirectory = path.join(tempRoot, "default-projects");
-    const settingsFilePath = path.join(tempRoot, "settings.json");
-    const store = createFileDesktopSettingsStore({
-      filePath: settingsFilePath,
-      defaultProjectStorageDirectory
-    });
-
-    await expect(
-      store.saveSettings({ autoSwitchModelOnSensitiveInput: false })
-    ).resolves.toMatchObject({ autoSwitchModelOnSensitiveInput: false });
-
-    const reloadedStore = createFileDesktopSettingsStore({
-      filePath: settingsFilePath,
-      defaultProjectStorageDirectory
-    });
-    await expect(reloadedStore.getSettings()).resolves.toMatchObject({
-      autoSwitchModelOnSensitiveInput: false
     });
   });
 });

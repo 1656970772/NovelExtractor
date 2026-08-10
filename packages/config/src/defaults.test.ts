@@ -68,22 +68,12 @@ describe("default config", () => {
     expect(config.extractionRuleDefaults.ruleSections.commonExtractionRules).toEqual(
       expect.arrayContaining([antiPriorKnowledgeRule])
     );
-    expect(config.toolLoopDefaults.windowInstructionLines).toEqual(
-      expect.arrayContaining([antiPriorKnowledgeRule])
-    );
     expect(config.extractionRuleDefaults.ruleSections.commonExtractionRules).toEqual(
       expect.arrayContaining([metadataSourceRule])
     );
-
-    const windowInstructions = config.toolLoopDefaults.windowInstructionLines.join("\n");
-    expect(windowInstructions).not.toContain(metadataSourceRule);
-    expect(windowInstructions).not.toContain("未来真相");
-    expect(windowInstructions).not.toContain("真实身份");
-    expect(windowInstructions).not.toContain("夺舍");
-    expect(windowInstructions).not.toContain("寿元");
   });
 
-  it("keeps evidence and public source metadata rules out of window tool-loop prompts", () => {
+  it("keeps evidence and public source metadata rules in common extraction rules", () => {
     const config = getDefaultConfig();
     const evidenceRule =
       "只有当前窗口文本或已读取报告能稳定证明的条目才写入正式报告；缺少专名、用途、效果或后续结果时，写原文未说明或不写，不得把模板示例或常识推测当作事实。";
@@ -93,20 +83,6 @@ describe("default config", () => {
     expect(config.extractionRuleDefaults.ruleSections.commonExtractionRules).toEqual(
       expect.arrayContaining([evidenceRule, publicMetadataRule])
     );
-
-    const windowInstructions = config.toolLoopDefaults.windowInstructionLines.join("\n");
-    expect(windowInstructions).not.toContain(evidenceRule);
-    expect(windowInstructions).not.toContain(publicMetadataRule);
-    expect(windowInstructions).not.toContain("材料分析类");
-    expect(windowInstructions).not.toContain("药草");
-    expect(windowInstructions).not.toContain("药汁");
-    expect(windowInstructions).not.toContain("药物");
-    expect(windowInstructions).not.toContain("灵液");
-    expect(windowInstructions).not.toContain("资源产出源");
-    expect(windowInstructions).not.toContain("特殊容器");
-    expect(windowInstructions).not.toContain("runs/job");
-    expect(windowInstructions).not.toContain("assets/books");
-    expect(windowInstructions).not.toContain("AppData");
   });
 
   it("forbids unsupported template examples and common system terms in final reports", () => {
@@ -117,47 +93,6 @@ describe("default config", () => {
     expect(config.extractionRuleDefaults.ruleSections.commonExtractionRules).toEqual(
       expect.arrayContaining([templateEvidenceRule])
     );
-    expect(config.toolLoopDefaults.windowInstructionLines).toEqual(
-      expect.arrayContaining([templateEvidenceRule])
-    );
-
-    const windowInstructions = config.toolLoopDefaults.windowInstructionLines.join("\n");
-    expect(windowInstructions).not.toContain("修仙世界");
-    expect(windowInstructions).not.toContain("修仙界");
-    expect(windowInstructions).not.toContain("法修");
-    expect(windowInstructions).not.toContain("武修");
-    expect(windowInstructions).not.toContain("灵石");
-    expect(windowInstructions).not.toContain("灵草");
-    expect(windowInstructions).not.toContain("矿产");
-    expect(windowInstructions).not.toContain("长期余波、可参考点");
-  });
-
-  it("requires card-style report body structure in window tool-loop prompts", () => {
-    const windowInstructions = getDefaultConfig().toolLoopDefaults.windowInstructionLines.join("\n");
-
-    expect(windowInstructions).not.toContain("本阶段不做模板路由：当前请求只处理本批次列出的选中模板。");
-    expect(windowInstructions).not.toContain("正式报告不得复制模板标题、状态：模板、前置声明、参考范围、示例或占位案例。");
-    expect(windowInstructions).toContain("正式报告正文必须按模板案例的卡片样式组织");
-    expect(windowInstructions).toContain("### 卡片名");
-    expect(windowInstructions).toContain("- 字段名：内容说明");
-    expect(windowInstructions).toContain("不要写成无卡片或无字段名的连续正文");
-  });
-
-  it("requires neutral summaries for sensitive fictional content in window system prompts", () => {
-    const windowInstructions = getDefaultConfig().toolLoopDefaults.windowInstructionLines.join("\n");
-
-    expect(windowInstructions).toContain("涉及性化描写、未成年人、服毒、自伤或暴力");
-    expect(windowInstructions).toContain("只保留与当前模板字段直接相关的中性事实");
-    expect(windowInstructions).toContain("与当前模板无关的敏感内容直接忽略");
-    expect(windowInstructions).toContain("不得输出露骨身体描写、敏感行为过程或煽情措辞");
-    expect(windowInstructions).toContain("简短、客观、非图像化");
-  });
-
-  it("provides raw window report naming defaults", () => {
-    expect(getDefaultConfig().rawWindowReportDefaults).toEqual({
-      fileNamePrefix: "raw-window",
-      displayNamePrefix: "原始窗口"
-    });
   });
 
   it("provides staged-card flow defaults for the isolated card pipeline", () => {
@@ -200,87 +135,6 @@ describe("default config", () => {
     expect(defaults.maxStructuredCorrectionRounds).toBeGreaterThan(0);
   });
 
-  it("provides tool loop defaults for desktop window runs", () => {
-    expect(getDefaultConfig().toolLoopDefaults).toEqual({
-      enabledToolNames: [
-        "read_file",
-        "grep",
-        "write_file",
-        "edit_file",
-        "multi_edit",
-        "mark_no_update"
-      ],
-      maxRepeatedRecoverableToolErrors: 3,
-      recoverableToolErrorHints: {
-        replacement_text_not_found: expect.stringContaining("正确格式示例"),
-        replacement_text_not_unique: expect.stringContaining("正确格式示例"),
-        read_tool_target_not_found: expect.stringContaining("正确格式示例"),
-        read_tool_scope_denied: expect.stringContaining("正确格式示例"),
-        bash_tool_scope_denied: expect.stringContaining("正确格式示例"),
-        write_tool_scope_denied: expect.stringContaining("正确格式示例"),
-        bash_runtime_failure: expect.stringContaining("正确格式示例"),
-        tool_schema_invalid_arguments: expect.stringContaining("edits 必须是真 JSON 数组"),
-        read_tool_invalid_arguments: expect.stringContaining("正确格式示例"),
-        edit_target_not_found: expect.stringContaining("正确格式示例"),
-        tool_not_enabled: expect.stringContaining("正确格式示例"),
-        tool_invalid_arguments: expect.stringContaining("正确格式示例")
-      },
-      systemInstruction: expect.stringContaining("文件工具"),
-      windowInstructionLines: expect.arrayContaining([
-        expect.stringContaining("NO_UPDATE"),
-        expect.stringContaining("outputFileName")
-      ])
-    });
-    const hints = getDefaultConfig().toolLoopDefaults.recoverableToolErrorHints;
-    for (const hint of Object.values(hints)) {
-      expect(hint).toContain("正确格式示例");
-      expect(hint).toContain("mark_no_update");
-      expect(hint).not.toContain("upsert_report_section");
-      expect(hint).not.toContain("read_report_excerpt");
-    }
-    expect(hints.tool_schema_invalid_arguments).toContain('"path":"[报告]NPC性格与代表事件.md"');
-    expect(hints.tool_schema_invalid_arguments).toContain("edits 必须是真 JSON 数组");
-    expect(getDefaultConfig().toolLoopDefaults.windowInstructionLines.join("\n")).toContain(
-      "mark_no_update"
-    );
-    const windowInstructions = getDefaultConfig().toolLoopDefaults.windowInstructionLines.join("\n");
-    expect(windowInstructions).toContain("不要调用 read_report_excerpt 或 upsert_report_section");
-    expect(windowInstructions).not.toContain("优先用 read_report_excerpt");
-    expect(windowInstructions).not.toContain("直接用 upsert_report_section");
-    expect(windowInstructions).not.toContain("add_card");
-    expect(windowInstructions).not.toContain("add_field");
-    expect(windowInstructions).not.toContain("replace_field");
-    expect(windowInstructions).toContain("卡片名");
-    expect(windowInstructions).toContain("字段名");
-    expect(windowInstructions).toContain(
-      "grep 定位关键词/字段 -> read_file offset/limit 读取命中附近上下文 -> edit_file / multi_edit 精确替换"
-    );
-    expect(windowInstructions).toContain("grep");
-    expect(windowInstructions).toContain("offset/limit");
-    expect(windowInstructions).toContain("read_file");
-    expect(windowInstructions).toContain("edit_file");
-    expect(windowInstructions).toContain("multi_edit");
-    expect(windowInstructions).toContain("write_file");
-    expect(windowInstructions).toContain("edits");
-    expect(windowInstructions).not.toContain("updates");
-    expect(windowInstructions).toContain("真 JSON 数组");
-    expect(windowInstructions).toContain("不要把数组写成字符串");
-    expect(windowInstructions).not.toContain("ls");
-    expect(windowInstructions).not.toContain("glob");
-    expect(windowInstructions).not.toContain("bash");
-    expect(windowInstructions).toContain("待创建报告");
-  });
-
-  it("guides missing report recovery through whole-file creation", () => {
-    const hint = getDefaultConfig().toolLoopDefaults.recoverableToolErrorHints.edit_target_not_found;
-
-    expect(hint).toContain("write_file");
-    expect(hint).toContain("完整且合规的报告正文");
-    expect(hint).not.toContain("upsert_report_section");
-    expect(hint).not.toContain("operation=add_card");
-    expect(hint).not.toContain("operation=add_field");
-  });
-
   it("provides configurable extraction batching defaults", () => {
     const config = getDefaultConfig();
 
@@ -295,7 +149,7 @@ describe("default config", () => {
     );
   });
 
-  it("provides template profile, outcome, coverage, path and quantity policy defaults", () => {
+  it("provides template profile, coverage, path and quantity policy defaults", () => {
     const config = getDefaultConfig();
 
     expect(config.templatePromptProfileDefaults).toMatchObject({
@@ -305,12 +159,6 @@ describe("default config", () => {
       placeholderPatterns: expect.arrayContaining([expect.stringContaining("待补充")]),
       alwaysKeepHeadingPatterns: expect.arrayContaining([expect.stringContaining("字段")]),
       minProfileChars: expect.any(Number)
-    });
-    expect(config.batchOutcomeDefaults).toEqual({
-      outcomeKeyMode: "outputFileName",
-      noUpdateToolName: "mark_no_update",
-      missingOutcomeCorrectionTemplate: expect.stringContaining("{{missingOutputFileNames}}"),
-      maxCorrectionRounds: expect.any(Number)
     });
     expect(config.coverageIndexDefaults).toEqual({
       relativePath: "metadata/coverage/coverage-index.json",
@@ -339,20 +187,12 @@ describe("default config", () => {
     });
   });
 
-  it("describes tool loop prompts as processing the current template batch", () => {
-    const windowInstructionLines = getDefaultConfig().toolLoopDefaults.windowInstructionLines;
-
-    expect(windowInstructionLines).toEqual(expect.arrayContaining([expect.stringContaining("本批次")]));
-    expect(windowInstructionLines.join("\n")).not.toContain("所有选中模板作为同一批次处理");
-  });
-
   it("returns mutable copies of nested extraction rule defaults", () => {
     const config = getDefaultConfig();
 
     config.extractionRuleDefaults.routeFailurePolicy.maxRetries = 3;
     config.extractionRuleDefaults.ruleSections.commonExtractionRules.push("调用方可追加运行期规则。");
     config.extractionRuleDefaults.templateBatching.nonMergeableTemplateTags.push("solo");
-    config.toolLoopDefaults.enabledToolNames.push("read_file");
     config.templatePromptProfileDefaults.exampleSectionPatterns.push("custom-example");
     config.coverageIndexDefaults.keyFields.push("customKey");
 
@@ -363,14 +203,6 @@ describe("default config", () => {
     expect(
       getDefaultConfig().extractionRuleDefaults.templateBatching.nonMergeableTemplateTags
     ).not.toContain("solo");
-    expect(getDefaultConfig().toolLoopDefaults.enabledToolNames).toEqual([
-      "read_file",
-      "grep",
-      "write_file",
-      "edit_file",
-      "multi_edit",
-      "mark_no_update"
-    ]);
     expect(getDefaultConfig().templatePromptProfileDefaults.exampleSectionPatterns).not.toContain(
       "custom-example"
     );
@@ -399,7 +231,6 @@ describe("default config", () => {
       failureRetryIntervalMs: 300000
     });
     expect(getDefaultConfig().llmFailurePolicyDefaults).toEqual({
-      autoSwitchModelOnSensitiveInputByDefault: true,
       nonRetryableContextLimitFragments: expect.arrayContaining([
         "context_length_exceeded",
         "maximum context length",

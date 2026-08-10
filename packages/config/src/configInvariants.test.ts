@@ -3,35 +3,11 @@ import { getDefaultConfig } from "./defaults";
 import { ConfigInvariantError, assertValidConfigInvariants } from "./configInvariants";
 import type { NovelExtractorConfig } from "./schema";
 
-interface ToolRecoverableErrorHintsTestShape {
-  replacement_text_not_found: string;
-  replacement_text_not_unique: string;
-  read_tool_target_not_found: string;
-  read_tool_scope_denied: string;
-  bash_tool_scope_denied: string;
-  write_tool_scope_denied: string;
-  bash_runtime_failure: string;
-  tool_schema_invalid_arguments: string;
-  read_tool_invalid_arguments: string;
-  edit_target_not_found: string;
-  tool_not_enabled: string;
-  tool_invalid_arguments: string;
-}
-
-interface ToolLoopDefaultsTestShape {
-  enabledToolNames: string[];
-  maxRepeatedRecoverableToolErrors: number;
-  recoverableToolErrorHints: ToolRecoverableErrorHintsTestShape;
-  systemInstruction: string;
-  windowInstructionLines: string[];
-}
-
 interface JobFailureRetryDefaultsTestShape {
   failureRetryIntervalMs: number;
 }
 
 interface LlmFailurePolicyDefaultsTestShape {
-  autoSwitchModelOnSensitiveInputByDefault: boolean;
   nonRetryableContextLimitFragments: string[];
   sensitiveInputHttpStatuses: number[];
   sensitiveInputErrorCodes: string[];
@@ -42,56 +18,9 @@ interface LlmFailurePolicyDefaultsTestShape {
   maxAutoFallbackRoundsPerWindow: number;
 }
 
-const TOOL_ERROR_FORMAT_EXAMPLE =
-  '正确格式示例：edit_file 参数 {"path":"[报告]NPC性格与代表事件.md","old_string":"旧","new_string":"新"}。';
-
 function expectInvariantViolation(config: NovelExtractorConfig, messagePattern: RegExp): void {
   expect(() => assertValidConfigInvariants(config)).toThrow(ConfigInvariantError);
   expect(() => assertValidConfigInvariants(config)).toThrow(messagePattern);
-}
-
-function withToolLoopDefaults(
-  overrides: Partial<ToolLoopDefaultsTestShape> = {}
-): NovelExtractorConfig {
-  const config = getDefaultConfig();
-  (config as unknown as { toolLoopDefaults: ToolLoopDefaultsTestShape }).toolLoopDefaults = {
-    enabledToolNames: [
-      "bash",
-      "bash_output",
-      "edit_file",
-      "glob",
-      "grep",
-      "kill_shell",
-      "ls",
-      "multi_edit",
-      "read_file",
-      "read_report_excerpt",
-      "upsert_report_section",
-      "wait",
-      "write_file",
-      "mark_no_update"
-    ],
-    maxRepeatedRecoverableToolErrors: 3,
-    recoverableToolErrorHints: {
-      replacement_text_not_found: `old_string 必须精确匹配文件中的原文。${TOOL_ERROR_FORMAT_EXAMPLE}`,
-      replacement_text_not_unique: `old_string 在文件中匹配到多处。${TOOL_ERROR_FORMAT_EXAMPLE}`,
-      read_tool_target_not_found: `读取目标不存在。${TOOL_ERROR_FORMAT_EXAMPLE}`,
-      read_tool_scope_denied: `读工具路径不在允许范围内。${TOOL_ERROR_FORMAT_EXAMPLE}`,
-      bash_tool_scope_denied: `bash 路径不在允许范围内。${TOOL_ERROR_FORMAT_EXAMPLE}`,
-      write_tool_scope_denied: `写工具路径不在允许范围内。${TOOL_ERROR_FORMAT_EXAMPLE}`,
-      bash_runtime_failure: `bash 命令执行失败。${TOOL_ERROR_FORMAT_EXAMPLE}`,
-      tool_schema_invalid_arguments: `工具参数结构不符合 schema。${TOOL_ERROR_FORMAT_EXAMPLE}`,
-      read_tool_invalid_arguments: `读取工具参数无效。${TOOL_ERROR_FORMAT_EXAMPLE}`,
-      edit_target_not_found: `目标报告不存在。${TOOL_ERROR_FORMAT_EXAMPLE}`,
-      tool_not_enabled: `只能调用工具清单中列出的工具。${TOOL_ERROR_FORMAT_EXAMPLE}`,
-      tool_invalid_arguments: `工具参数无效。${TOOL_ERROR_FORMAT_EXAMPLE}`
-    },
-    systemInstruction: "必须通过文件工具写入或返回 NO_UPDATE。",
-    windowInstructionLines: ["写工具 path 必须使用模板 outputFileName。", "无更新时只返回 NO_UPDATE。"],
-    ...overrides
-  };
-
-  return config;
 }
 
 describe("config invariants", () => {
@@ -337,24 +266,6 @@ describe("config invariants", () => {
     expectInvariantViolation(invalidMinChars, /template prompt profile min chars/i);
   });
 
-  it("requires batch outcome defaults to be configured", () => {
-    const missingDefaults = getDefaultConfig();
-    delete (missingDefaults as unknown as Record<string, unknown>).batchOutcomeDefaults;
-    expectInvariantViolation(missingDefaults, /batch outcome defaults/i);
-
-    const invalidKeyMode = getDefaultConfig();
-    invalidKeyMode.batchOutcomeDefaults.outcomeKeyMode = "fileName" as never;
-    expectInvariantViolation(invalidKeyMode, /batch outcome key mode/i);
-
-    const invalidNoUpdateTool = getDefaultConfig();
-    invalidNoUpdateTool.batchOutcomeDefaults.noUpdateToolName = "noop" as never;
-    expectInvariantViolation(invalidNoUpdateTool, /no-update tool name/i);
-
-    const invalidCorrectionRounds = getDefaultConfig();
-    invalidCorrectionRounds.batchOutcomeDefaults.maxCorrectionRounds = 0;
-    expectInvariantViolation(invalidCorrectionRounds, /batch outcome max correction rounds/i);
-  });
-
   it("requires coverage index defaults to be outside model-readable reports paths", () => {
     const missingDefaults = getDefaultConfig();
     delete (missingDefaults as unknown as Record<string, unknown>).coverageIndexDefaults;
@@ -431,117 +342,6 @@ describe("config invariants", () => {
     const invalidQuantityPolicy = getDefaultConfig();
     invalidQuantityPolicy.quantityPolicyDefaults.defaultMinItemsWhenEvidenceExists = -1;
     expectInvariantViolation(invalidQuantityPolicy, /quantity policy default minimum/i);
-  });
-
-  it("requires raw window report defaults and prefixes to be present", () => {
-    const missingDefaults = getDefaultConfig();
-    delete (missingDefaults as unknown as Record<string, unknown>).rawWindowReportDefaults;
-    expectInvariantViolation(missingDefaults, /raw window report defaults/i);
-
-    const missingFileNamePrefix = getDefaultConfig();
-    (missingFileNamePrefix as unknown as Record<string, unknown>).rawWindowReportDefaults = {
-      displayNamePrefix: "原始窗口"
-    };
-    expectInvariantViolation(missingFileNamePrefix, /raw window report file name prefix/i);
-
-    const missingDisplayNamePrefix = getDefaultConfig();
-    (missingDisplayNamePrefix as unknown as Record<string, unknown>).rawWindowReportDefaults = {
-      fileNamePrefix: "raw-window"
-    };
-    expectInvariantViolation(missingDisplayNamePrefix, /raw window report display name prefix/i);
-  });
-
-  it("requires raw window report prefixes to be non-empty and file-name safe", () => {
-    for (const invalidPrefix of [
-      "",
-      " ",
-      "raw/window",
-      "raw\\window",
-      "C:raw-window",
-      "\0raw-window",
-      "raw-window.md",
-      "raw-window.MD "
-    ]) {
-      const config = getDefaultConfig();
-      config.rawWindowReportDefaults.fileNamePrefix = invalidPrefix;
-      expectInvariantViolation(config, /raw window report file name prefix/i);
-    }
-
-    const missingDisplayNamePrefix = getDefaultConfig();
-    missingDisplayNamePrefix.rawWindowReportDefaults.displayNamePrefix = " ";
-    expectInvariantViolation(
-      missingDisplayNamePrefix,
-      /raw window report display name prefix/i
-    );
-  });
-
-  it("requires tool loop defaults to be configured and internally valid", () => {
-    const missingDefaults = getDefaultConfig();
-    delete (missingDefaults as unknown as Record<string, unknown>).toolLoopDefaults;
-    expectInvariantViolation(missingDefaults, /tool loop defaults/i);
-
-    expectInvariantViolation(
-      withToolLoopDefaults({ enabledToolNames: [] }),
-      /tool loop enabled tool names/i
-    );
-    expectInvariantViolation(
-      withToolLoopDefaults({ enabledToolNames: ["read_file", "read_file"] }),
-      /tool loop enabled tool names/i
-    );
-    expectInvariantViolation(
-      withToolLoopDefaults({ enabledToolNames: ["read_file", "move_file"] }),
-      /tool loop enabled tool name/i
-    );
-    expectInvariantViolation(
-      withToolLoopDefaults({ systemInstruction: " " }),
-      /tool loop system instruction/i
-    );
-    expectInvariantViolation(
-      withToolLoopDefaults({ windowInstructionLines: [] }),
-      /tool loop window instruction lines/i
-    );
-    expectInvariantViolation(
-      withToolLoopDefaults({ windowInstructionLines: [" "] }),
-      /tool loop window instruction lines/i
-    );
-
-    const missingRepeatLimit = getDefaultConfig();
-    delete (
-      missingRepeatLimit.toolLoopDefaults as unknown as Record<string, unknown>
-    ).maxRepeatedRecoverableToolErrors;
-    expectInvariantViolation(missingRepeatLimit, /recoverable tool errors/i);
-
-    const zeroRepeatLimit = getDefaultConfig();
-    zeroRepeatLimit.toolLoopDefaults.maxRepeatedRecoverableToolErrors = 0;
-    expectInvariantViolation(zeroRepeatLimit, /recoverable tool errors/i);
-
-    const fractionalRepeatLimit = getDefaultConfig();
-    fractionalRepeatLimit.toolLoopDefaults.maxRepeatedRecoverableToolErrors = 1.5;
-    expectInvariantViolation(fractionalRepeatLimit, /recoverable tool errors/i);
-
-    const missingHints = getDefaultConfig();
-    delete (
-      missingHints.toolLoopDefaults as unknown as Record<string, unknown>
-    ).recoverableToolErrorHints;
-    expectInvariantViolation(missingHints, /recoverable tool error hints/i);
-
-    const missingHintKey = getDefaultConfig();
-    delete (
-      missingHintKey.toolLoopDefaults.recoverableToolErrorHints as unknown as Record<
-        string,
-        unknown
-      >
-    ).replacement_text_not_found;
-    expectInvariantViolation(missingHintKey, /replacement_text_not_found/i);
-
-    const emptyHint = getDefaultConfig();
-    emptyHint.toolLoopDefaults.recoverableToolErrorHints.tool_invalid_arguments = " ";
-    expectInvariantViolation(emptyHint, /tool_invalid_arguments/i);
-
-    const missingFormatExample = getDefaultConfig();
-    missingFormatExample.toolLoopDefaults.recoverableToolErrorHints.tool_invalid_arguments =
-      "工具参数无效，请根据错误消息修正参数后重试。";
-    expectInvariantViolation(missingFormatExample, /正确格式示例/i);
   });
 
   it("requires valid job scheduler concurrency limits", () => {
@@ -644,10 +444,6 @@ describe("config invariants", () => {
       /max auto fallback rounds/i
     );
 
-    const invalidSensitiveFallbackDefault = getDefaultConfig();
-    invalidSensitiveFallbackDefault.llmFailurePolicyDefaults.autoSwitchModelOnSensitiveInputByDefault =
-      "true" as unknown as boolean;
-    expectInvariantViolation(invalidSensitiveFallbackDefault, /model fallback default/i);
   });
 });
 
@@ -684,7 +480,6 @@ function withLlmFailurePolicyDefaults(
   const config = getDefaultConfig();
   (config as unknown as { llmFailurePolicyDefaults: LlmFailurePolicyDefaultsTestShape })
     .llmFailurePolicyDefaults = {
-      autoSwitchModelOnSensitiveInputByDefault: true,
       nonRetryableContextLimitFragments: ["context_length_exceeded", "maximum context length"],
       sensitiveInputHttpStatuses: [400, 403],
       sensitiveInputErrorCodes: ["image_content_policy_violation"],

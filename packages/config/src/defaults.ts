@@ -69,13 +69,6 @@ const TEMPLATE_EXAMPLE_EVIDENCE_RULE =
   "模板示例、字段说明、示例事件链和通用术语只作为格式参考；只有当前窗口原文或已读取既有报告明确证实时才可写入正式报告，未证实的分析结论必须写原文未说明或不写。";
 const SENSITIVE_CONTENT_NEUTRALIZATION_RULE =
   "这是小说资料整理任务。涉及性化描写、未成年人、服毒、自伤或暴力的内容时，不复述原文细节，只保留与当前模板字段直接相关的中性事实；与当前模板无关的敏感内容直接忽略；不得输出露骨身体描写、敏感行为过程或煽情措辞，统一使用简短、客观、非图像化的语言归纳。";
-const TOOL_ERROR_FORMAT_EXAMPLES =
-  "正确格式示例：read_file 参数 {\"path\":\"[报告]NPC性格与代表事件.md\"}；" +
-  "write_file 参数 {\"path\":\"[报告]NPC性格与代表事件.md\",\"content\":\"# NPC性格与代表事件\\n\\n### 韩立\\n\\n- 核心性格：谨慎行事。\"}；" +
-  "edit_file 参数 {\"path\":\"[报告]NPC性格与代表事件.md\",\"old_string\":\"- 核心性格：旧内容\",\"new_string\":\"- 核心性格：谨慎行事。\"}；" +
-  "multi_edit 参数 {\"path\":\"[报告]NPC性格与代表事件.md\",\"edits\":[{\"old_string\":\"- 核心性格：旧内容\",\"new_string\":\"- 核心性格：谨慎行事。\"}]}；" +
-  "mark_no_update 参数 {\"path\":\"[报告]NPC性格与代表事件.md\",\"reason\":\"当前窗口无新增信息\"}。edits 必须是真 JSON 数组；不要把数组写成字符串、Markdown 代码块或多层转义文本。";
-
 const DEFAULT_CONFIG_SOURCE = defineNovelExtractorConfig({
   providerPresets: createCcSwitchProviderPresets(),
   builtInTemplates: [
@@ -126,10 +119,6 @@ const DEFAULT_CONFIG_SOURCE = defineNovelExtractorConfig({
     },
     maxFullTemplatesPerCall: 1
   },
-  rawWindowReportDefaults: {
-    fileNamePrefix: "raw-window",
-    displayNamePrefix: "原始窗口"
-  },
   stagedCardFlowDefaults: {
     flowVersion: "staged-card-v1",
     summaryTargetChars: 200,
@@ -174,61 +163,6 @@ const DEFAULT_CONFIG_SOURCE = defineNovelExtractorConfig({
       }
     }
   },
-  toolLoopDefaults: {
-    enabledToolNames: [
-      "read_file",
-      "grep",
-      "write_file",
-      "edit_file",
-      "multi_edit",
-      "mark_no_update"
-    ],
-    maxRepeatedRecoverableToolErrors: 3,
-    recoverableToolErrorHints: {
-      replacement_text_not_found:
-        `old_string 必须精确匹配文件中的原文；更新既有报告先用 grep 定位关键词或字段，再用 read_file 的 offset/limit 读取命中附近上下文，最后用 edit_file 或 multi_edit 精确替换。${TOOL_ERROR_FORMAT_EXAMPLES}`,
-      replacement_text_not_unique:
-        `old_string 在文件中匹配到多处；请用 grep 定位更具体的关键词或字段，再用 read_file 的 offset/limit 读取更多上下文，把 old_string 扩大到唯一片段后再用 edit_file 或 multi_edit。${TOOL_ERROR_FORMAT_EXAMPLES}`,
-      read_tool_target_not_found:
-        `读取目标不存在；请改用当前窗口文本、reports 目录或本批选中报告文件名。${TOOL_ERROR_FORMAT_EXAMPLES}`,
-      read_tool_scope_denied:
-        `只能读取当前窗口文本、当前书籍 reports 目录或本批选中输出报告；请改用窗口文件路径、reports 或选中报告文件名。${TOOL_ERROR_FORMAT_EXAMPLES}`,
-      bash_tool_scope_denied:
-        `桌面端 bash 只能在当前书籍 reports 目录内执行；不要读取 source、runs、rules、项目根路径、绝对路径或通过 .. 跳出 reports。${TOOL_ERROR_FORMAT_EXAMPLES}`,
-      write_tool_scope_denied:
-        `写工具只能写入本批允许的输出报告；path 必须使用模板 outputFileName 或对应报告文件名。${TOOL_ERROR_FORMAT_EXAMPLES}`,
-      bash_runtime_failure:
-        `bash 命令执行失败；请根据 stderr/stdout 调整命令、参数或先用文件工具确认目标。${TOOL_ERROR_FORMAT_EXAMPLES}`,
-      tool_schema_invalid_arguments:
-        `工具参数结构不符合 schema；请只传入该工具支持的字段，并确保 path/content/old_string/new_string/edits/reason 等字段类型正确。${TOOL_ERROR_FORMAT_EXAMPLES}`,
-      read_tool_invalid_arguments:
-        `读取工具参数无效；请检查 path、offset 或 limit 是否符合工具 schema，并缩小读取范围。${TOOL_ERROR_FORMAT_EXAMPLES}`,
-      edit_target_not_found:
-        `目标报告不存在；如果需要创建报告内容，请改用 write_file 写入完整且合规的报告正文。${TOOL_ERROR_FORMAT_EXAMPLES}`,
-      tool_not_enabled:
-        `只能调用当前请求 tools 清单中列出的工具；不要调用未列出的 shell、搜索、目录列出或编辑工具。${TOOL_ERROR_FORMAT_EXAMPLES}`,
-      tool_invalid_arguments:
-        `工具参数无效；请根据错误消息修正参数后重试，必要时先读取文件确认当前状态。${TOOL_ERROR_FORMAT_EXAMPLES}`
-    },
-    systemInstruction:
-      "你是小说资料抽取助手。必须通过文件工具写入或更新正式模板 Markdown；如果本窗口没有任何可写入的新信息，最终文本必须严格返回 NO_UPDATE。最终文本只简短说明本窗口处理结果，不要放完整报告正文。",
-    windowInstructionLines: [
-      "写工具的 path 必须使用选中模板的 outputFileName 原样，不要添加目录或改名。",
-      "正式报告文件名由宿主给出的 outputFileName 决定：如果模板文件名包含“模板”，正式文档不存在时宿主会把 outputFileName 派生为去掉“模板”并添加 `[报告]` 前缀的正式报告名；模型必须使用 outputFileName 原样。",
-      "模板正文只作为结构、字段和写作规则参考，不是正式报告正文。",
-      "正式报告标题必须使用 outputFileName 去掉扩展名后的报告名，不要保留或添加“模板”。",
-      "正式报告正文必须按模板案例的卡片样式组织：每张卡片用 `### 卡片名` 开头，卡片内字段统一写成 `- 字段名：内容说明`；必要子项缩进写在对应字段下，不要写成无卡片或无字段名的连续正文。",
-      NO_WHOLE_BOOK_PRIOR_KNOWLEDGE_RULE,
-      TEMPLATE_EXAMPLE_EVIDENCE_RULE,
-      SENSITIVE_CONTENT_NEUTRALIZATION_RULE,
-      "待创建报告有可写入信息时，直接用 write_file 创建并写入完整报告正文；不要先创建空文件或模板占位正文。",
-      "修改已有报告必须遵循固定流程：grep 定位关键词/字段 -> read_file offset/limit 读取命中附近上下文 -> edit_file / multi_edit 精确替换；old_string 必须来自已读取原文且唯一匹配。",
-      "不要调用 read_report_excerpt 或 upsert_report_section；本轮默认使用通用文件读写工具。",
-      "工具参数必须严格按 schema 传入原生 JSON 值：edits 等数组字段必须是真 JSON 数组（[...]），不要把数组写成字符串、Markdown 代码块或多层转义文本。",
-      "如果本批次只有部分模板无新增信息，必须对这些模板调用 mark_no_update，并继续为其他模板写入或更新报告。",
-      "如果当前窗口没有可写入的新信息，且未执行写工具，最终文本必须严格返回 NO_UPDATE。"
-    ]
-  },
   templatePromptProfileDefaults: {
     compressionVersion: "template-profile-v1",
     exampleSectionPatterns: ["^#{1,6}\\s*示例", "^#{1,6}\\s*案例", "^示例[:：]", "^案例\\d*[:：]"],
@@ -236,13 +170,6 @@ const DEFAULT_CONFIG_SOURCE = defineNovelExtractorConfig({
     placeholderPatterns: ["^状态[:：]\\s*模板", "待补充", "原文未说明", "\\{\\{[^}]+\\}\\}", "<[^>]+>"],
     alwaysKeepHeadingPatterns: ["^#{1,6}\\s*字段", "^#{1,6}\\s*输出", "^#{1,6}\\s*禁止", "^#{1,6}\\s*规则"],
     minProfileChars: 120
-  },
-  batchOutcomeDefaults: {
-    outcomeKeyMode: "outputFileName",
-    noUpdateToolName: "mark_no_update",
-    missingOutcomeCorrectionTemplate:
-      "上一轮尚未为本批次所有选中模板提供处理结果，缺少 outputFileName：{{missingOutputFileNames}}。",
-    maxCorrectionRounds: 3
   },
   coverageIndexDefaults: {
     relativePath: "metadata/coverage/coverage-index.json",
@@ -310,7 +237,6 @@ const DEFAULT_CONFIG_SOURCE = defineNovelExtractorConfig({
     retrySafetyBufferMs: 30000
   },
   llmFailurePolicyDefaults: {
-    autoSwitchModelOnSensitiveInputByDefault: true,
     nonRetryableContextLimitFragments: [
       "context_length_exceeded",
       "maximum context length",

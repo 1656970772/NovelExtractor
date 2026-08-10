@@ -441,6 +441,7 @@ function mergeSystem(
   return [
     "你负责把当前唯一一张中间候选卡片合并进它已匹配的正式报告卡片。",
     "保留仍有效的旧事实，只用当前候选证据补充或修正；不得写入内部证据摘录、运行路径、candidateId、Hash 或流程状态。",
+    "正式卡片标题是宿主保护字段：宿主从 matchedCards 中每张正式卡的 cardName 生成 user payload 的 protectedCardTitles，逐项给出 targetCardId 与 exactTitle 的唯一精确映射，exactTitle 是对应目标卡片的唯一标题。处理任何目标卡片时，必须按 targetCardId 使用对应 exactTitle 并逐字保留，不得同义改写、纠正或引入错别字，也不得用 candidate.cardName 覆盖；whole_card 返回的完整卡片标题必须与 exactTitle 完全一致，field_batch 不得重建或修改卡片标题。",
     `当前模式：${mergeMode}。本阶段只能在 ${applyTool} 与 ${skipTool} 中选择一个，不能调用任何通用文件工具。`,
     mergeMode === "field_batch"
       ? "只能修改 currentBatch.fields 中确实需要变化的完整字段；未进入当前批次的字段禁止修改。字段的操作类型、字段名、批次边界和 Hash 由宿主根据 fieldId 自动确定。"
@@ -467,6 +468,10 @@ export function buildWholeCardMergeStageContext(
   const { candidateId: _candidateId, ...candidate } = input.candidate;
   const payload = {
     candidate,
+    protectedCardTitles: input.matchedCards.map((card) => ({
+      targetCardId: card.cardId,
+      exactTitle: card.cardName
+    })),
     matchedCards: input.matchedCards.map(({ cardHash: _cardHash, ...card }) => card)
   };
   const messages: ChatCompletionMessage[] = [
@@ -519,6 +524,10 @@ export function buildFieldBatchMergeStageContext(
   const { candidateId: _candidateId, ...candidate } = input.candidate;
   const payload = {
     candidate,
+    protectedCardTitles: input.matchedCards.map((card) => ({
+      targetCardId: card.cardId,
+      exactTitle: card.cardName
+    })),
     matchedCards: input.matchedCards,
     fieldManifest: input.fieldManifest,
     completedBatches: input.completedBatches.map(({ resultingReportHash: _resultingReportHash, ...batch }) => batch),

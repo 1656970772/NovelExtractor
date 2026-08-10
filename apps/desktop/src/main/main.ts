@@ -110,7 +110,6 @@ void app.whenReady().then(async () => {
   });
   const initialSettings = await settingsStore.getSettings();
   let projectStorageDirectory = initialSettings.effectiveProjectStorageDirectory;
-  let autoSwitchModelOnSensitiveInput = initialSettings.autoSwitchModelOnSensitiveInput;
   const credentialStore = createFileCredentialStore({
     filePath: join(appPaths.credentialsRoot, "api-keys.json"),
     ...createSafeStorageCredentialCodec()
@@ -128,7 +127,6 @@ void app.whenReady().then(async () => {
       workspaceRoot: appPaths.userDataDir,
       projectsRoot: () => projectStorageDirectory,
       getAppVersion: () => app.getVersion(),
-      isSensitiveModelFallbackEnabled: () => autoSwitchModelOnSensitiveInput,
       shell,
       onJobUpdated: notifyRendererJobUpdated
     }),
@@ -143,7 +141,6 @@ void app.whenReady().then(async () => {
       chooseProjectDirectory,
       onSettingsSaved: (settings) => {
         projectStorageDirectory = settings.effectiveProjectStorageDirectory;
-        autoSwitchModelOnSensitiveInput = settings.autoSwitchModelOnSensitiveInput;
       }
     })
   });

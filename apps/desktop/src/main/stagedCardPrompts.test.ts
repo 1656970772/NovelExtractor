@@ -131,7 +131,11 @@ describe("staged card prompt contexts", () => {
       outputFileName: "[报告]角色卡.md",
       reportHash: "report-hash",
       indexHash: "index-hash",
-      candidate,
+      candidate: {
+        ...candidate,
+        cardName: "韩立候选补充",
+        cardMarkdown: "### 韩立候选补充\n\n- 身份：修炼者\n"
+      },
       matchedCards: [
         { ...indexCards[0], cardMarkdown: "### 韩立\n\n- 身份：旧身份\n" },
         { ...indexCards[1], cardMarkdown: "### 银月\n\n- 关系：旧关系\n" }
@@ -141,6 +145,20 @@ describe("staged card prompt contexts", () => {
     });
 
     const body = JSON.stringify(context.messages);
+    const systemPrompt = context.messages[0]?.content ?? "";
+    const payload = JSON.parse(context.messages[1]?.content ?? "{}") as {
+      candidate?: { cardName?: string };
+      protectedCardTitles?: Array<{ targetCardId: string; exactTitle: string }>;
+    };
+    expect(payload.candidate?.cardName).toBe("韩立候选补充");
+    expect(payload.protectedCardTitles).toEqual([
+      { targetCardId: "character:han-li:0001", exactTitle: "韩立" },
+      { targetCardId: "character:yin-yue:0001", exactTitle: "银月" }
+    ]);
+    expect(systemPrompt).toContain("protectedCardTitles");
+    expect(systemPrompt).toContain("targetCardId 与 exactTitle 的唯一精确映射");
+    expect(systemPrompt).toContain("不得用 candidate.cardName 覆盖");
+    expect(systemPrompt).toContain("whole_card 返回的完整卡片标题必须与 exactTitle 完全一致");
     expect(body).toContain("旧身份");
     expect(body).toContain("旧关系");
     expect(body).toContain(candidate.evidence[0].excerpt);
@@ -186,7 +204,7 @@ describe("staged card prompt contexts", () => {
       reportHash: "report-hash",
       indexHash: "index-hash",
       candidate,
-      matchedCards: [indexCards[0]],
+      matchedCards: indexCards,
       fieldManifest,
       completedBatches: [],
       totalBatchCount: 2,
@@ -222,12 +240,21 @@ describe("staged card prompt contexts", () => {
     const secondBody = second.messages.map((message) => message.content).join("\n");
     const firstPayload = JSON.parse(first.messages[1]?.content ?? "{}") as {
       candidate?: { cardMarkdown?: string };
+      protectedCardTitles?: Array<{ targetCardId: string; exactTitle: string }>;
     };
     const secondPayload = JSON.parse(second.messages[1]?.content ?? "{}") as {
       candidate?: { cardMarkdown?: string };
+      protectedCardTitles?: Array<{ targetCardId: string; exactTitle: string }>;
     };
     expect(firstPayload.candidate?.cardMarkdown).toBe(candidate.cardMarkdown);
     expect(secondPayload.candidate?.cardMarkdown).toBe(candidate.cardMarkdown);
+    expect(firstPayload.protectedCardTitles).toEqual([
+      { targetCardId: "character:han-li:0001", exactTitle: "韩立" },
+      { targetCardId: "character:yin-yue:0001", exactTitle: "银月" }
+    ]);
+    expect(secondPayload.protectedCardTitles).toEqual(firstPayload.protectedCardTitles);
+    expect(first.messages[0]?.content).toContain("field_batch 不得重建或修改卡片标题");
+    expect(first.messages[0]?.content).toContain("不得同义改写、纠正或引入错别字");
     expect(firstBody).toContain("character:han-li:relation");
     expect(firstBody).toContain("ONLY-FIRST");
     expect(firstBody).not.toContain("ONLY-SECOND");
