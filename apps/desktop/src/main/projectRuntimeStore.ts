@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import {
-  LEGACY_DIRECT_FLOW_VERSION,
+  STAGED_CARD_FLOW_VERSION,
   getDefaultConfig,
   type ExtractionFlowVersion
 } from "@novel-extractor/config";
@@ -59,7 +59,7 @@ export interface ProjectRuntimeJobRecord {
 }
 
 type PersistedProjectRuntimeJobRecord = Omit<ProjectRuntimeJobRecord, "flowVersion"> & {
-  flowVersion?: ExtractionFlowVersion;
+  flowVersion?: ExtractionFlowVersion | "legacy-direct-v1";
 };
 
 export interface ProjectRuntimeState {
@@ -242,7 +242,9 @@ function isTokenUsage(value: unknown): value is TokenUsage {
   );
 }
 
-function isExtractionFlowVersion(value: unknown): value is ExtractionFlowVersion {
+function isPersistedExtractionFlowVersion(
+  value: unknown
+): value is PersistedProjectRuntimeJobRecord["flowVersion"] {
   return value === "legacy-direct-v1" || value === "staged-card-v1";
 }
 
@@ -251,7 +253,7 @@ function isJob(value: unknown): value is PersistedProjectRuntimeJobRecord {
     isPlainRecord(value) &&
     typeof value.id === "string" &&
     typeof value.bookId === "string" &&
-    (value.flowVersion === undefined || isExtractionFlowVersion(value.flowVersion)) &&
+    (value.flowVersion === undefined || isPersistedExtractionFlowVersion(value.flowVersion)) &&
     isJobStatus(value.status) &&
     typeof value.progressText === "string" &&
     (value.progress === undefined || isJobProgress(value.progress)) &&
@@ -298,7 +300,7 @@ function migrateLegacyTokenUsage(job: PersistedProjectRuntimeJobRecord): TokenUs
 
 function normalizeInterruptedJob(job: PersistedProjectRuntimeJobRecord): ProjectRuntimeJobRecord {
   const input = normalizeJobInput(job.input);
-  const flowVersion = job.flowVersion ?? LEGACY_DIRECT_FLOW_VERSION;
+  const flowVersion = STAGED_CARD_FLOW_VERSION;
   const baseJob: ProjectRuntimeJobRecord = {
     ...job,
     flowVersion,

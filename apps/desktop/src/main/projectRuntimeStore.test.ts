@@ -217,7 +217,7 @@ describe("project runtime store", () => {
     expect(persisted.jobs[0].usage?.totalTokens).toBe(100);
   });
 
-  it("normalizes legacy jobs without a flow version to the legacy direct flow", async () => {
+  it("migrates jobs without a flow version to the staged card flow", async () => {
     const filePath = path.join(tempRoot, "state", "project-runtime.json");
     const legacyJob = {
       ...createRunningJob(),
@@ -244,11 +244,42 @@ describe("project runtime store", () => {
     const store = createFileProjectRuntimeStore({ projectRoot: tempRoot });
     const state = await store.load();
 
-    expect(state.jobs[0].flowVersion).toBe("legacy-direct-v1");
+    expect(state.jobs[0].flowVersion).toBe("staged-card-v1");
     const persisted = JSON.parse(await fs.readFile(filePath, "utf8")) as {
       jobs: ProjectRuntimeJobRecord[];
     };
-    expect(persisted.jobs[0].flowVersion).toBe("legacy-direct-v1");
+    expect(persisted.jobs[0].flowVersion).toBe("staged-card-v1");
+  });
+
+  it("migrates persisted legacy-direct jobs to the staged card flow without dropping them", async () => {
+    const filePath = path.join(tempRoot, "state", "project-runtime.json");
+    const legacyJob = {
+      ...createRunningJob(),
+      status: "completed",
+      flowVersion: "legacy-direct-v1"
+    };
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    await fs.writeFile(
+      filePath,
+      `${JSON.stringify({
+        schemaVersion: 1,
+        books: [],
+        jobs: [legacyJob],
+        reports: [],
+        reportPathById: {}
+      }, null, 2)}\n`,
+      "utf8"
+    );
+
+    const store = createFileProjectRuntimeStore({ projectRoot: tempRoot });
+    const state = await store.load();
+
+    expect(state.jobs).toHaveLength(1);
+    expect(state.jobs[0]).toMatchObject({ id: legacyJob.id, flowVersion: "staged-card-v1" });
+    const persisted = JSON.parse(await fs.readFile(filePath, "utf8")) as {
+      jobs: ProjectRuntimeJobRecord[];
+    };
+    expect(persisted.jobs[0].flowVersion).toBe("staged-card-v1");
   });
 
   it("normalizes legacy job model selection and retry policy fields", async () => {

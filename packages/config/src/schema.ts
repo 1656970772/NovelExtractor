@@ -113,17 +113,9 @@ export interface ExtractionRuleDefaults {
   maxFullTemplatesPerCall: number;
 }
 
-export interface RawWindowReportDefaults {
-  fileNamePrefix: string;
-  displayNamePrefix: string;
-}
-
-export const LEGACY_DIRECT_FLOW_VERSION = "legacy-direct-v1" as const;
 export const STAGED_CARD_FLOW_VERSION = "staged-card-v1" as const;
 
-export type ExtractionFlowVersion =
-  | typeof LEGACY_DIRECT_FLOW_VERSION
-  | typeof STAGED_CARD_FLOW_VERSION;
+export type ExtractionFlowVersion = typeof STAGED_CARD_FLOW_VERSION;
 
 export type StagedCardFieldStrategy = "markdown-fields" | "level-four-sections";
 
@@ -179,45 +171,6 @@ export interface StagedCardFlowDefaults {
   };
 }
 
-export type ToolLoopToolName =
-  | "read_file"
-  | "read_report_excerpt"
-  | "upsert_report_section"
-  | "grep"
-  | "glob"
-  | "ls"
-  | "write_file"
-  | "edit_file"
-  | "multi_edit"
-  | "bash"
-  | "bash_output"
-  | "wait"
-  | "kill_shell"
-  | "mark_no_update";
-
-export interface ToolLoopDefaults {
-  enabledToolNames: ToolLoopToolName[];
-  maxRepeatedRecoverableToolErrors: number;
-  recoverableToolErrorHints: ToolRecoverableErrorHints;
-  systemInstruction: string;
-  windowInstructionLines: string[];
-}
-
-export interface ToolRecoverableErrorHints {
-  replacement_text_not_found: string;
-  replacement_text_not_unique: string;
-  read_tool_target_not_found: string;
-  read_tool_scope_denied: string;
-  bash_tool_scope_denied: string;
-  write_tool_scope_denied: string;
-  bash_runtime_failure: string;
-  tool_schema_invalid_arguments: string;
-  read_tool_invalid_arguments: string;
-  edit_target_not_found: string;
-  tool_not_enabled: string;
-  tool_invalid_arguments: string;
-}
-
 export interface TemplatePromptProfileDefaults {
   compressionVersion: string;
   exampleSectionPatterns: string[];
@@ -225,15 +178,6 @@ export interface TemplatePromptProfileDefaults {
   placeholderPatterns: string[];
   alwaysKeepHeadingPatterns: string[];
   minProfileChars: number;
-}
-
-export type BatchOutcomeKeyMode = "outputFileName" | "templateIdAndOutputFileName";
-
-export interface BatchOutcomeDefaults {
-  outcomeKeyMode: BatchOutcomeKeyMode;
-  noUpdateToolName: "mark_no_update";
-  missingOutcomeCorrectionTemplate: string;
-  maxCorrectionRounds: number;
 }
 
 export type CoverageIndexCorruptionStrategy = "fail" | "conservative-rerun";
@@ -292,7 +236,6 @@ export interface MiniMaxTokenPlanWaitDefaults {
 }
 
 export interface LlmFailurePolicyDefaults {
-  autoSwitchModelOnSensitiveInputByDefault: boolean;
   nonRetryableContextLimitFragments: string[];
   sensitiveInputHttpStatuses: number[];
   sensitiveInputErrorCodes: string[];
@@ -407,11 +350,8 @@ export interface NovelExtractorConfig {
   builtInTemplates: BuiltInTemplate[];
   extractionParameterDefaults: ExtractionParameterDefaults;
   extractionRuleDefaults: ExtractionRuleDefaults;
-  rawWindowReportDefaults: RawWindowReportDefaults;
   stagedCardFlowDefaults: StagedCardFlowDefaults;
-  toolLoopDefaults: ToolLoopDefaults;
   templatePromptProfileDefaults: TemplatePromptProfileDefaults;
-  batchOutcomeDefaults: BatchOutcomeDefaults;
   coverageIndexDefaults: CoverageIndexDefaults;
   reportPathPolicyDefaults: ReportPathPolicyDefaults;
   ruleLayerDefaults: RuleLayerDefaults;

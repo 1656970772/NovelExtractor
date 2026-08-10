@@ -1,4 +1,3 @@
-import type { ToolRecoverableErrorHints } from "@novel-extractor/config/schema";
 import { ToolExecutionError } from "@novel-extractor/tools";
 
 export type ToolErrorCategory =
@@ -21,6 +20,8 @@ export type RecoverableToolErrorReason =
   | "edit_target_not_found"
   | "tool_not_enabled"
   | "tool_invalid_arguments";
+
+export type ToolRecoverableErrorHints = Record<RecoverableToolErrorReason, string>;
 
 export type ToolLoopRoundReason =
   | "report_discovery_rejected"

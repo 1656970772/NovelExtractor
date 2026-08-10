@@ -1,5 +1,4 @@
 import type {
-  BatchOutcomeKeyMode,
   CoverageIndexCorruptionStrategy,
   MenuItemConfig,
   NovelExtractorConfig,
@@ -9,8 +8,7 @@ import type {
   QuantityPolicyDefaults,
   ReportPathPolicyMode,
   TaskAction,
-  TemplateGroupFallbackStrategy,
-  ToolLoopToolName
+  TemplateGroupFallbackStrategy
 } from "./schema";
 
 export class ConfigInvariantError extends Error {
@@ -61,10 +59,6 @@ const ALLOWED_TEMPLATE_GROUP_FALLBACK_STRATEGIES = new Set<TemplateGroupFallback
   "one-template-per-group",
   "by-output-file"
 ]);
-const ALLOWED_BATCH_OUTCOME_KEY_MODES = new Set<BatchOutcomeKeyMode>([
-  "outputFileName",
-  "templateIdAndOutputFileName"
-]);
 const ALLOWED_COVERAGE_INDEX_CORRUPTION_STRATEGIES = new Set<CoverageIndexCorruptionStrategy>([
   "fail",
   "conservative-rerun"
@@ -74,36 +68,6 @@ const ALLOWED_QUANTITY_EVIDENCE_SCOPES = new Set<QuantityPolicyDefaults["evidenc
   "current-window"
 ]);
 const ALLOWED_STAGED_CARD_FIELD_STRATEGIES = new Set(["markdown-fields", "level-four-sections"]);
-const ALLOWED_TOOL_LOOP_TOOL_NAMES = new Set<ToolLoopToolName>([
-  "read_file",
-  "read_report_excerpt",
-  "upsert_report_section",
-  "grep",
-  "glob",
-  "ls",
-  "write_file",
-  "edit_file",
-  "multi_edit",
-  "bash",
-  "bash_output",
-  "wait",
-  "kill_shell",
-  "mark_no_update"
-]);
-const REQUIRED_RECOVERABLE_TOOL_ERROR_HINT_KEYS = [
-  "replacement_text_not_found",
-  "replacement_text_not_unique",
-  "read_tool_target_not_found",
-  "read_tool_scope_denied",
-  "bash_tool_scope_denied",
-  "write_tool_scope_denied",
-  "bash_runtime_failure",
-  "tool_schema_invalid_arguments",
-  "read_tool_invalid_arguments",
-  "edit_target_not_found",
-  "tool_not_enabled",
-  "tool_invalid_arguments"
-] as const;
 const WINDOWS_DRIVE_PATH_PREFIX = /^[A-Za-z]:/;
 
 function assertNonEmpty(value: unknown, label: string): asserts value is string {
@@ -274,24 +238,6 @@ function assertProviderPresets(config: NovelExtractorConfig): void {
   }
 }
 
-function assertSafeRawWindowReportFileNamePrefix(value: unknown): void {
-  const label = "raw window report file name prefix";
-  assertNonEmpty(value, label);
-
-  if (value.includes("\0")) {
-    throw new ConfigInvariantError(`${label} must not contain null characters.`);
-  }
-  if (/[\\/]/.test(value)) {
-    throw new ConfigInvariantError(`${label} must not contain path separators.`);
-  }
-  if (WINDOWS_DRIVE_PATH_PREFIX.test(value.trim())) {
-    throw new ConfigInvariantError(`${label} must not use absolute path semantics.`);
-  }
-  if (value.trim().toLowerCase().endsWith(".md")) {
-    throw new ConfigInvariantError(`${label} must not include a .md suffix.`);
-  }
-}
-
 function assertSafeRelativePath(value: unknown, label: string): asserts value is string {
   assertNonEmpty(value, label);
 
@@ -307,23 +253,6 @@ function assertSafeRelativePath(value: unknown, label: string): asserts value is
   ) {
     throw new ConfigInvariantError(`${label} must not traverse directories.`);
   }
-}
-
-function assertRawWindowReportDefaults(config: NovelExtractorConfig): void {
-  const rawWindowReportDefaults = (config as { rawWindowReportDefaults?: unknown })
-    .rawWindowReportDefaults;
-
-  if (
-    rawWindowReportDefaults === null ||
-    typeof rawWindowReportDefaults !== "object" ||
-    Array.isArray(rawWindowReportDefaults)
-  ) {
-    throw new ConfigInvariantError("raw window report defaults must be configured.");
-  }
-
-  const defaults = rawWindowReportDefaults as Record<string, unknown>;
-  assertSafeRawWindowReportFileNamePrefix(defaults.fileNamePrefix);
-  assertNonEmpty(defaults.displayNamePrefix, "raw window report display name prefix");
 }
 
 function assertSafeDirectoryName(value: unknown, label: string): void {
@@ -446,59 +375,6 @@ function assertStagedCardFlowDefaults(config: NovelExtractorConfig): void {
   }
 }
 
-function assertToolLoopDefaults(config: NovelExtractorConfig): void {
-  const toolLoopDefaults = (config as { toolLoopDefaults?: unknown }).toolLoopDefaults;
-
-  if (
-    toolLoopDefaults === null ||
-    typeof toolLoopDefaults !== "object" ||
-    Array.isArray(toolLoopDefaults)
-  ) {
-    throw new ConfigInvariantError("tool loop defaults must be configured.");
-  }
-
-  const defaults = toolLoopDefaults as Record<string, unknown>;
-  assertNonEmptyStringArray(defaults.enabledToolNames, "tool loop enabled tool names");
-  assertUnique(defaults.enabledToolNames, "tool loop enabled tool names");
-  defaults.enabledToolNames.forEach((toolName) => {
-    assertAllowedValue(
-      toolName,
-      ALLOWED_TOOL_LOOP_TOOL_NAMES as Set<string>,
-      "tool loop enabled tool name"
-    );
-  });
-  assertNonEmpty(defaults.systemInstruction, "tool loop system instruction");
-  assertNonEmptyStringArray(defaults.windowInstructionLines, "tool loop window instruction lines");
-
-  if (typeof defaults.maxRepeatedRecoverableToolErrors !== "number") {
-    throw new ConfigInvariantError(
-      "tool loop max repeated recoverable tool errors must be a positive integer."
-    );
-  }
-  assertPositiveInteger(
-    defaults.maxRepeatedRecoverableToolErrors,
-    "tool loop max repeated recoverable tool errors"
-  );
-  assertRequiredRecoverableToolErrorHints(defaults.recoverableToolErrorHints);
-}
-
-function assertRequiredRecoverableToolErrorHints(value: unknown): void {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    throw new ConfigInvariantError("tool loop recoverable tool error hints must be configured.");
-  }
-
-  const hints = value as Record<string, unknown>;
-  REQUIRED_RECOVERABLE_TOOL_ERROR_HINT_KEYS.forEach((key) => {
-    const hint = hints[key];
-    assertNonEmpty(hint, `tool loop recoverable tool error hint ${key}`);
-    if (!hint.includes("正确格式示例")) {
-      throw new ConfigInvariantError(
-        `tool loop recoverable tool error hint ${key} must include 正确格式示例.`
-      );
-    }
-  });
-}
-
 function assertTemplatePromptProfileDefaults(config: NovelExtractorConfig): void {
   assertConfigObject(config.templatePromptProfileDefaults, "template prompt profile defaults");
   const defaults = config.templatePromptProfileDefaults as Record<string, unknown>;
@@ -524,28 +400,6 @@ function assertTemplatePromptProfileDefaults(config: NovelExtractorConfig): void
     throw new ConfigInvariantError("template prompt profile min chars must be a positive integer.");
   }
   assertPositiveInteger(defaults.minProfileChars, "template prompt profile min chars");
-}
-
-function assertBatchOutcomeDefaults(config: NovelExtractorConfig): void {
-  assertConfigObject(config.batchOutcomeDefaults, "batch outcome defaults");
-  const defaults = config.batchOutcomeDefaults as Record<string, unknown>;
-
-  assertAllowedValue(
-    String(defaults.outcomeKeyMode),
-    ALLOWED_BATCH_OUTCOME_KEY_MODES as Set<string>,
-    "batch outcome key mode"
-  );
-  if (defaults.noUpdateToolName !== "mark_no_update") {
-    throw new ConfigInvariantError("batch outcome no-update tool name must be mark_no_update.");
-  }
-  assertNonEmpty(
-    defaults.missingOutcomeCorrectionTemplate,
-    "batch outcome missing correction template"
-  );
-  if (typeof defaults.maxCorrectionRounds !== "number") {
-    throw new ConfigInvariantError("batch outcome max correction rounds must be a positive integer.");
-  }
-  assertPositiveInteger(defaults.maxCorrectionRounds, "batch outcome max correction rounds");
 }
 
 function assertCoverageIndexDefaults(config: NovelExtractorConfig): void {
@@ -710,12 +564,6 @@ function assertLlmFailurePolicyDefaults(config: NovelExtractorConfig): void {
   const defaults = config.llmFailurePolicyDefaults;
   assertConfigObject(defaults, "llm failure policy defaults");
 
-  if (typeof defaults.autoSwitchModelOnSensitiveInputByDefault !== "boolean") {
-    throw new ConfigInvariantError(
-      "sensitive-input model fallback default must be a boolean."
-    );
-  }
-
   assertNonEmptyStringArray(
     defaults.nonRetryableContextLimitFragments,
     "non-retryable context limit fragments"
@@ -870,11 +718,8 @@ export function assertValidConfigInvariants(config: NovelExtractorConfig): void 
       "max full templates per call must match template batching max templates per call."
     );
   }
-  assertRawWindowReportDefaults(config);
   assertStagedCardFlowDefaults(config);
-  assertToolLoopDefaults(config);
   assertTemplatePromptProfileDefaults(config);
-  assertBatchOutcomeDefaults(config);
   assertCoverageIndexDefaults(config);
   assertReportPathPolicyDefaults(config);
   assertRuleLayerDefaults(config);

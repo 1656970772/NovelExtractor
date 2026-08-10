@@ -162,6 +162,34 @@ export interface StagedMergeToolParameterErrorEvent {
   parameterRules: Record<string, unknown>;
 }
 
+export interface StagedRetryExhaustedEvent {
+  retryPolicy:
+    | "structured_response_correction"
+    | "tool_call_correction"
+    | "merge_tool_correction";
+  stage: Exclude<StagedCardStage, "repair">;
+  attempts: number;
+  candidateId?: string;
+  mergeMode?: "whole_card" | "field_batch";
+  batchId?: string;
+  errorCode: string;
+  errorMessage: string;
+}
+
+export interface StagedRetryModelFallbackSession {
+  maxSwitchesPerRetrySequence: number;
+  switchModel(event: StagedRetryExhaustedEvent): Promise<boolean> | boolean;
+}
+
+export interface StagedRetryModelFallback {
+  createSession(): StagedRetryModelFallbackSession;
+}
+
+interface StagedRetryModelFallbackState {
+  session?: StagedRetryModelFallbackSession;
+  switchCount: number;
+}
+
 export interface StagedCardReportIndexChangeEvent {
   changeKind: "created" | "updated";
   status: EnsureReportCardIndexResult["status"];
@@ -217,6 +245,12 @@ export interface StagedCardPipelineInput {
   onContextManifest?: (manifest: StagedContextManifest) => Promise<void> | void;
   onReportCardIndexChanged?: (event: StagedCardReportIndexChangeEvent) => Promise<void> | void;
   onMergeToolParameterError?: (event: StagedMergeToolParameterErrorEvent) => Promise<void> | void;
+  /**
+   * Generic bridge from an exhausted staged retry policy to the host's model
+   * fallback mechanism. Each retry sequence owns its switch budget so a model
+   * change restarts correction attempts without creating an unbounded cycle.
+   */
+  retryModelFallback?: StagedRetryModelFallback;
   executeMergeTool?: (input: StagedCardMergeToolExecutionInput) => Promise<string | unknown>;
   /**
    * Optional persistence boundary used by integration hosts and interruption
@@ -599,6 +633,24 @@ function validateSingleToolCall<T>(input: {
   }
 }
 
+async function trySwitchModelAfterRetryExhaustion(input: {
+  pipeline: StagedCardPipelineInput;
+  state: StagedRetryModelFallbackState;
+  event: StagedRetryExhaustedEvent;
+}): Promise<boolean> {
+  const session =
+    input.state.session ?? input.pipeline.retryModelFallback?.createSession();
+  input.state.session = session;
+  const maxSwitches = Math.max(
+    0,
+    Math.floor(session?.maxSwitchesPerRetrySequence ?? 0)
+  );
+  if (!session || input.state.switchCount >= maxSwitches) return false;
+  const switched = await session.switchModel(input.event);
+  if (switched) input.state.switchCount += 1;
+  return switched;
+}
+
 async function requestValidatedSingleToolCallWithCorrection<T>(input: {
   pipeline: StagedCardPipelineInput;
   initialContext: StagedStageContext;
@@ -609,36 +661,62 @@ async function requestValidatedSingleToolCallWithCorrection<T>(input: {
   exhaustedMessage: string;
   usage?: StagedCardPipelineResult["usage"];
 }): Promise<T> {
-  let context = input.initialContext;
   const maxAttempts = input.pipeline.defaults.maxStructuredCorrectionRounds + 1;
-  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    const response = await requestModel(input.pipeline, context, input.usage);
-    try {
-      return validateSingleToolCall({
-        response,
-        allowedToolNames: input.allowedToolNames,
-        validateArguments: input.validateArguments
-      });
-    } catch (error) {
-      if (!(error instanceof CorrectableToolCallError)) throw error;
-      if (attempt === maxAttempts) {
-        throw new StagedCardPipelineError(input.exhaustedErrorCode, input.exhaustedMessage, {
-          cause: error
+  const fallbackState: StagedRetryModelFallbackState = { switchCount: 0 };
+  for (;;) {
+    let context = input.initialContext;
+    let switchedAfterExhaustion = false;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      const response = await requestModel(input.pipeline, context, input.usage);
+      try {
+        return validateSingleToolCall({
+          response,
+          allowedToolNames: input.allowedToolNames,
+          validateArguments: input.validateArguments
         });
+      } catch (error) {
+        if (!(error instanceof CorrectableToolCallError)) throw error;
+        if (attempt === maxAttempts) {
+          switchedAfterExhaustion = await trySwitchModelAfterRetryExhaustion({
+            pipeline: input.pipeline,
+            state: fallbackState,
+            event: {
+              retryPolicy: "tool_call_correction",
+              stage: input.initialContext.manifest.stage as Exclude<StagedCardStage, "repair">,
+              attempts: maxAttempts,
+              ...(input.initialContext.manifest.candidateId === undefined
+                ? {}
+                : { candidateId: input.initialContext.manifest.candidateId }),
+              ...(input.initialContext.manifest.mergeMode === undefined
+                ? {}
+                : { mergeMode: input.initialContext.manifest.mergeMode }),
+              ...(input.initialContext.manifest.batchId === undefined
+                ? {}
+                : { batchId: input.initialContext.manifest.batchId }),
+              errorCode: error.code,
+              errorMessage: error.message
+            }
+          });
+          if (switchedAfterExhaustion) break;
+          throw new StagedCardPipelineError(input.exhaustedErrorCode, input.exhaustedMessage, {
+            cause: error
+          });
+        }
+        context = decorateContext(
+          input.pipeline,
+          buildToolCallCorrectionStageContext({
+            previousContext: context,
+            assistantContent: response.content,
+            toolCalls: response.toolCalls ?? [],
+            errorCode: error.code,
+            errorMessage: error.message,
+            parameterRules: input.parameterRules,
+            budgetChars: input.pipeline.defaults.modelInteractionMaxChars
+          })
+        );
       }
-      context = decorateContext(
-        input.pipeline,
-        buildToolCallCorrectionStageContext({
-          previousContext: context,
-          assistantContent: response.content,
-          toolCalls: response.toolCalls ?? [],
-          errorCode: error.code,
-          errorMessage: error.message,
-          parameterRules: input.parameterRules,
-          budgetChars: input.pipeline.defaults.modelInteractionMaxChars
-        })
-      );
     }
+    if (!switchedAfterExhaustion) break;
   }
   throw new StagedCardPipelineError(input.exhaustedErrorCode, input.exhaustedMessage);
 }
@@ -646,39 +724,78 @@ async function requestValidatedSingleToolCallWithCorrection<T>(input: {
 async function parseStructuredWithRepair<T>(input: {
   pipeline: StagedCardPipelineInput;
   sourceStage: Exclude<StagedCardStage, "repair">;
-  initialContent: string;
+  initialContext: StagedStageContext;
   contract: StructuredResponseContract;
   validate(value: unknown): T;
   usage?: StagedCardPipelineResult["usage"];
 }): Promise<T> {
-  let content = input.initialContent;
-  let validationErrors: string[] = [];
-  for (let round = 0; round <= input.pipeline.defaults.maxStructuredCorrectionRounds; round += 1) {
-    try {
-      return input.validate(parseStagedJsonResponse(content));
-    } catch (error) {
-      validationErrors = [error instanceof Error ? error.message : String(error)];
-      if (round === input.pipeline.defaults.maxStructuredCorrectionRounds) {
-        throw new StagedCardPipelineError(
-          "STAGED_RESPONSE_REPAIR_EXHAUSTED",
-          `${input.sourceStage} response remained invalid after structured repairs`,
-          { cause: error }
-        );
+  const maxAttempts = input.pipeline.defaults.maxStructuredCorrectionRounds + 1;
+  const fallbackState: StagedRetryModelFallbackState = { switchCount: 0 };
+  for (;;) {
+    let content = (await requestModel(input.pipeline, input.initialContext, input.usage)).content;
+    let switchedAfterExhaustion = false;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      let validationErrors: string[];
+      try {
+        return input.validate(parseStagedJsonResponse(content));
+      } catch (error) {
+        validationErrors = [error instanceof Error ? error.message : String(error)];
+        if (attempt === maxAttempts) {
+          switchedAfterExhaustion = await trySwitchModelAfterRetryExhaustion({
+            pipeline: input.pipeline,
+            state: fallbackState,
+            event: {
+              retryPolicy: "structured_response_correction",
+              stage: input.sourceStage,
+              attempts: maxAttempts,
+              ...(input.initialContext.manifest.candidateId === undefined
+                ? {}
+                : { candidateId: input.initialContext.manifest.candidateId }),
+              ...(input.initialContext.manifest.mergeMode === undefined
+                ? {}
+                : { mergeMode: input.initialContext.manifest.mergeMode }),
+              ...(input.initialContext.manifest.batchId === undefined
+                ? {}
+                : { batchId: input.initialContext.manifest.batchId }),
+              errorCode: "STAGED_RESPONSE_REPAIR_EXHAUSTED",
+              errorMessage: validationErrors.join("; ")
+            }
+          });
+          if (switchedAfterExhaustion) break;
+          throw new StagedCardPipelineError(
+            "STAGED_RESPONSE_REPAIR_EXHAUSTED",
+            `${input.sourceStage} response remained invalid after structured repairs`,
+            { cause: error }
+          );
+        }
       }
+      const builtRepairContext = buildStructuredRepairStageContext({
+          stage: input.sourceStage,
+          invalidOutput: content,
+          schema: input.contract.schema,
+          validOutputExample: input.contract.validOutputExample,
+          validationErrors,
+          summaryTargetChars: input.pipeline.defaults.summaryTargetChars,
+          budgetChars: input.pipeline.defaults.modelInteractionMaxChars
+        });
+      const repairContext = decorateContext(input.pipeline, {
+        ...builtRepairContext,
+        manifest: {
+          ...builtRepairContext.manifest,
+          ...(input.initialContext.manifest.candidateId === undefined
+            ? {}
+            : { candidateId: input.initialContext.manifest.candidateId }),
+          ...(input.initialContext.manifest.mergeMode === undefined
+            ? {}
+            : { mergeMode: input.initialContext.manifest.mergeMode }),
+          ...(input.initialContext.manifest.batchId === undefined
+            ? {}
+            : { batchId: input.initialContext.manifest.batchId })
+        }
+      });
+      content = (await requestModel(input.pipeline, repairContext, input.usage)).content;
     }
-    const repairContext = decorateContext(
-      input.pipeline,
-      buildStructuredRepairStageContext({
-        stage: input.sourceStage,
-        invalidOutput: content,
-        schema: input.contract.schema,
-        validOutputExample: input.contract.validOutputExample,
-        validationErrors,
-        summaryTargetChars: input.pipeline.defaults.summaryTargetChars,
-        budgetChars: input.pipeline.defaults.modelInteractionMaxChars
-      })
-    );
-    content = (await requestModel(input.pipeline, repairContext, input.usage)).content;
+    if (!switchedAfterExhaustion) break;
   }
   throw new StagedCardPipelineError("STAGED_RESPONSE_INVALID", "unreachable structured response state");
 }
@@ -995,11 +1112,10 @@ async function summarizeNormalIndexBatch(
   usage?: StagedCardPipelineResult["usage"]
 ): Promise<ReportCardIndexSummaryResponse[]> {
   const context = createIndexContext(input, reportHash, requests);
-  const response = await requestModel(input, context, usage);
   return parseStructuredWithRepair({
     pipeline: input,
     sourceStage: "index",
-    initialContent: response.content,
+    initialContext: context,
     contract: createSummaryResponseContract(input.defaults.summaryMaxChars),
     validate: (value) => validateSummaries(value, requests, input.defaults.summaryMaxChars),
     usage
@@ -1053,11 +1169,10 @@ async function summarizeOversizedIndexCard(
       budgetChars: input.defaults.modelInteractionMaxChars
     })
   );
-  const response = await requestModel(input, finalContext, usage);
   const [summary] = await parseStructuredWithRepair({
     pipeline: input,
     sourceStage: "index",
-    initialContent: response.content,
+    initialContext: finalContext,
     contract: createSummaryResponseContract(input.defaults.summaryMaxChars),
     validate: (value) => validateSummaries(value, [request], input.defaults.summaryMaxChars),
     usage
@@ -1191,12 +1306,11 @@ export async function extractStagedCardArtifact(
       budgetChars: input.defaults.modelInteractionMaxChars
     })
   );
-  const response = await requestModel(input, context, usage);
   const createdAt = input.now();
   const artifact = await parseStructuredWithRepair({
     pipeline: input,
     sourceStage: "extract",
-    initialContent: response.content,
+    initialContext: context,
     contract: createExtractionResponseContract(input.defaults.summaryMaxChars),
     validate: (value) =>
       createStagedCardFile(
@@ -1401,72 +1515,108 @@ async function executeMergeDecisionWithCorrection(input: {
 }): Promise<MergeToolResult> {
   let context = input.initialContext;
   const maxAttempts = input.pipeline.defaults.maxStructuredCorrectionRounds + 1;
-  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    const response = await requestModel(input.pipeline, context, input.usage);
-    const parameterRules = createMergeToolParameterRules(input);
-    let toolCall: StagedCardPipelineToolCall;
-    try {
-      toolCall = validateSingleToolCall({
-        response,
-        allowedToolNames: stageTools(input.pipeline, "merge", input.scope.mergeMode),
-        validateArguments: (call) => call
-      });
-    } catch (error) {
-      if (!(error instanceof CorrectableToolCallError)) throw error;
-      if (attempt === maxAttempts) {
-        throw new StagedCardPipelineError(
-          "STAGED_MERGE_TOOL_CALL_INVALID",
-          "merge stage did not produce exactly one allowed tool call after corrections",
-          { cause: error }
-        );
-      }
-      context = decorateContext(
-        input.pipeline,
-        buildToolCallCorrectionStageContext({
-          previousContext: context,
-          assistantContent: response.content,
-          toolCalls: response.toolCalls ?? [],
-          errorCode: error.code,
-          errorMessage: error.message,
-          parameterRules,
-          budgetChars: input.pipeline.defaults.modelInteractionMaxChars
-        })
-      );
-      continue;
-    }
-    try {
-      return await executeMergeTool(input.pipeline, toolCall, input.scope);
-    } catch (error) {
-      if (!isModelCorrectableMergeToolError(error)) throw error;
-      const willRetry = attempt < maxAttempts;
-      await input.pipeline.onMergeToolParameterError?.({
-        toolName: toolCall.name,
+  const fallbackState: StagedRetryModelFallbackState = { switchCount: 0 };
+
+  const trySwitchModel = async (errorCode: string, errorMessage: string): Promise<boolean> => {
+    return trySwitchModelAfterRetryExhaustion({
+      pipeline: input.pipeline,
+      state: fallbackState,
+      event: {
+        retryPolicy: "merge_tool_correction",
+        stage: "merge",
+        attempts: maxAttempts,
         candidateId: input.scope.candidateId,
         mergeMode: input.scope.mergeMode,
         ...(input.scope.batchId === undefined ? {} : { batchId: input.scope.batchId }),
-        correctionRound: attempt,
-        maxCorrectionRounds: maxAttempts,
-        willRetry,
-        errorCode: error.code,
-        errorMessage: error.message,
-        parameterRules
-      });
-      if (!willRetry) throw error;
-      context = decorateContext(
-        input.pipeline,
-        buildMergeToolCorrectionStageContext({
-          previousContext: context,
-          assistantContent: response.content,
-          toolCall,
+        errorCode,
+        errorMessage
+      }
+    });
+  };
+
+  for (;;) {
+    let switchedAfterExhaustion = false;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      const response = await requestModel(input.pipeline, context, input.usage);
+      const parameterRules = createMergeToolParameterRules(input);
+      let toolCall: StagedCardPipelineToolCall;
+      try {
+        toolCall = validateSingleToolCall({
+          response,
+          allowedToolNames: stageTools(input.pipeline, "merge", input.scope.mergeMode),
+          validateArguments: (call) => call
+        });
+      } catch (error) {
+        if (!(error instanceof CorrectableToolCallError)) throw error;
+        if (attempt === maxAttempts) {
+          switchedAfterExhaustion = await trySwitchModel(error.code, error.message);
+          if (switchedAfterExhaustion) break;
+          throw new StagedCardPipelineError(
+            "STAGED_MERGE_TOOL_CALL_INVALID",
+            "merge stage did not produce exactly one allowed tool call after corrections",
+            { cause: error }
+          );
+        }
+        context = decorateContext(
+          input.pipeline,
+          buildToolCallCorrectionStageContext({
+            previousContext: context,
+            assistantContent: response.content,
+            toolCalls: response.toolCalls ?? [],
+            errorCode: error.code,
+            errorMessage: error.message,
+            parameterRules,
+            budgetChars: input.pipeline.defaults.modelInteractionMaxChars
+          })
+        );
+        continue;
+      }
+      try {
+        return await executeMergeTool(input.pipeline, toolCall, input.scope);
+      } catch (error) {
+        if (!isModelCorrectableMergeToolError(error)) throw error;
+        switchedAfterExhaustion =
+          attempt === maxAttempts && (await trySwitchModel(error.code, error.message));
+        const willRetry = attempt < maxAttempts || switchedAfterExhaustion;
+        await input.pipeline.onMergeToolParameterError?.({
+          toolName: toolCall.name,
+          candidateId: input.scope.candidateId,
+          mergeMode: input.scope.mergeMode,
+          ...(input.scope.batchId === undefined ? {} : { batchId: input.scope.batchId }),
+          correctionRound: attempt,
+          maxCorrectionRounds: maxAttempts,
+          willRetry,
           errorCode: error.code,
           errorMessage: error.message,
-          parameterRules,
-          budgetChars: input.pipeline.defaults.modelInteractionMaxChars
-        })
+          parameterRules
+        });
+        if (!willRetry) throw error;
+        if (switchedAfterExhaustion) break;
+        context = decorateContext(
+          input.pipeline,
+          buildMergeToolCorrectionStageContext({
+            previousContext: context,
+            assistantContent: response.content,
+            toolCall,
+            errorCode: error.code,
+            errorMessage: error.message,
+            parameterRules,
+            budgetChars: input.pipeline.defaults.modelInteractionMaxChars
+          })
+        );
+      }
+    }
+    if (!switchedAfterExhaustion) {
+      throw new StagedCardPipelineError(
+        "STAGED_MERGE_TOOL_CALL_INVALID",
+        "unreachable merge correction state"
       );
     }
+    // A different model starts from the original merge contract. Carrying the
+    // exhausted model's correction transcript would bias the fallback model
+    // toward repeating the same malformed call.
+    context = input.initialContext;
   }
-  throw new StagedCardPipelineError("STAGED_MERGE_TOOL_CALL_INVALID", "unreachable merge correction state");
 }
 
 async function executeMergeTool(
@@ -1966,7 +2116,6 @@ async function finalizeFieldSummaries(input: {
       }),
       { candidateId: input.candidate.candidateId, matchedCardIds: [cardId] }
     );
-    const response = await requestModel(input.pipeline, context, input.usage);
     const request: ReportCardIndexSummaryRequest = {
       cardId,
       cardName: card.cardName,
@@ -1977,7 +2126,7 @@ async function finalizeFieldSummaries(input: {
     const [summary] = await parseStructuredWithRepair({
       pipeline: input.pipeline,
       sourceStage: "index",
-      initialContent: response.content,
+      initialContext: context,
       contract: createSummaryResponseContract(input.pipeline.defaults.summaryMaxChars),
       validate: (value) => validateSummaries(value, [request], input.pipeline.defaults.summaryMaxChars),
       usage: input.usage

@@ -6,7 +6,6 @@ import {
   getDefaultConfig,
   getTaskStatusConfig,
   type TaskAction,
-  type ExtractionFlowVersion,
   type TemplateGroupFallbackStrategy,
   type NovelExtractorConfig
 } from "@novel-extractor/config";
@@ -110,15 +109,7 @@ export interface P0IpcHandlersOptions {
   fetch?: FetchLike;
   getAppVersion?: () => string;
   estimateRandom?: () => number;
-  isSensitiveModelFallbackEnabled?: () => boolean | Promise<boolean>;
   onJobUpdated?: (job: JobDto) => void;
-  enabledToolNames?: readonly string[];
-  /**
-   * Construction-time compatibility seam for resuming/testing older jobs.
-   * IPC callers cannot select it; ordinary new jobs still snapshot the
-   * configured staged flow by default.
-   */
-  initialJobFlowVersion?: ExtractionFlowVersion;
   jobSchedulerDefaults?: Partial<NovelExtractorConfig["jobSchedulerDefaults"]>;
   failureRetryIntervalMs?: number;
   templateBatchFailureRetryIntervalMs?: number;
@@ -720,8 +711,7 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
   const createInitialWindowEstimateMs = () => createRandomInitialWindowEstimateMs(options.estimateRandom);
   const idGenerator = options.idGenerator ?? createSequentialIdGenerator();
   const defaultConfig = getDefaultConfig();
-  const initialJobFlowVersion =
-    options.initialJobFlowVersion ?? defaultConfig.stagedCardFlowDefaults.flowVersion;
+  const initialJobFlowVersion = defaultConfig.stagedCardFlowDefaults.flowVersion;
   const workspaceRoot =
     options.workspaceRoot ??
     process.env.NOVEL_EXTRACTOR_E2E_DATA_DIR ??
@@ -1816,7 +1806,6 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
           );
         },
         idGenerator,
-        isSensitiveModelFallbackEnabled: options.isSensitiveModelFallbackEnabled,
         onRuntimeCreated({ jobId, runtime }) {
           activeWindowRuntimes.set(jobId, runtime);
         },
@@ -1883,7 +1872,6 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
           );
         },
         providerStore,
-        enabledToolNames: options.enabledToolNames,
         templateBatchFailureRetryIntervalMs,
         tokenPlanWaitGate,
         taskLogger,
