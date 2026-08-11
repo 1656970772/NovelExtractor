@@ -14,11 +14,20 @@ const GEMINI_SCHEMA_INTENT_KEYS = [
   "additionalProperties",
   "patternProperties",
   "required",
+  "minItems",
+  "maxItems",
+  "minLength",
+  "maxLength",
   "not",
   "if",
   "then",
   "else",
 ];
+
+const OPENAI_BOOLEAN_SCHEMA_KEYWORDS = new Set([
+  "additionalProperties",
+  "uniqueItems",
+]);
 
 function hasCombiner(schema: unknown): boolean {
   return (
@@ -77,7 +86,7 @@ function sanitizeOpenAiNode(value: unknown): unknown {
   const result: Record<string, unknown> = Object.fromEntries(
     Object.entries(value).map(([key, item]) => [
       key,
-      key === "additionalProperties" ? item : sanitizeOpenAiNode(item),
+      OPENAI_BOOLEAN_SCHEMA_KEYWORDS.has(key) ? item : sanitizeOpenAiNode(item),
     ]),
   );
 
@@ -177,10 +186,13 @@ function projectGeminiNode(value: unknown): Record<string, unknown> | undefined 
             ? undefined
             : projectGeminiNode(value.items),
       ],
+      ["minItems", value.minItems],
+      ["maxItems", value.maxItems],
       ["allOf", Array.isArray(value.allOf) ? projectNodeList(value.allOf) : undefined],
       ["anyOf", Array.isArray(value.anyOf) ? projectNodeList(value.anyOf) : undefined],
       ["oneOf", Array.isArray(value.oneOf) ? projectNodeList(value.oneOf) : undefined],
       ["minLength", value.minLength],
+      ["maxLength", value.maxLength],
     ]),
   );
 }

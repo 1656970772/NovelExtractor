@@ -8,7 +8,7 @@ import type {
 import type { ToolDefinition } from "../toolDefinition";
 import { asRecord } from "./shared";
 import { projectToolSchema } from "./toolSchemaProjection";
-import type { LlmProtocolAdapter } from "./types";
+import type { LlmProtocolAdapter, ToolChoice } from "./types";
 
 interface BedrockTextBlock {
   text: string;
@@ -137,6 +137,22 @@ function lowerTools(tools: ToolDefinition[]): { tools: BedrockToolSpec[] } | und
   return tools.length ? { tools: tools.map(lowerTool) } : undefined;
 }
 
+function lowerToolChoice(toolChoice: ToolChoice): Record<string, unknown> {
+  if (toolChoice === "auto") {
+    return { auto: {} };
+  }
+
+  if (toolChoice === "required") {
+    return { any: {} };
+  }
+
+  if (typeof toolChoice === "object") {
+    return { tool: { name: toolChoice.name } };
+  }
+
+  throw new Error("Bedrock Converse does not support toolChoice=none with tools");
+}
+
 function parseContent(content: unknown): { text: string[]; toolCalls: ToolCall[] } {
   if (!Array.isArray(content)) {
     return { text: [], toolCalls: [] };
@@ -169,12 +185,18 @@ export const bedrockConverseAdapter: LlmProtocolAdapter = {
   path: ({ modelId }) => `/model/${encodeURIComponent(modelId)}/converse`,
   buildBody(input) {
     const system = lowerSystem(input.messages);
-    const toolConfig = lowerTools(input.tools);
+    const tools = input.toolChoice === "none" ? [] : input.tools;
+    const toolConfig = lowerTools(tools);
+    const toolChoice = toolConfig && input.toolChoice !== undefined
+      ? lowerToolChoice(input.toolChoice)
+      : undefined;
 
     return {
       ...(system ? { system } : {}),
       messages: lowerMessages(input.messages),
-      ...(toolConfig ? { toolConfig } : {}),
+      ...(toolConfig
+        ? { toolConfig: { ...toolConfig, ...(toolChoice ? { toolChoice } : {}) } }
+        : {}),
     };
   },
   parseResponse(responseBody) {

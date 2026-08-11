@@ -10,6 +10,17 @@ import type {
   TaskAction,
   TemplateGroupFallbackStrategy
 } from "./schema";
+import {
+  DEFAULT_STAGED_PROMPT_CONTRACT_VERSION,
+  STAGED_PROMPT_CONTRACT_VERSIONS,
+  STAGED_PROMPT_KINDS,
+  STAGED_PROMPT_TEMPLATE_MODES,
+  STAGED_TEMPLATE_FREE_SYSTEMS_V2,
+  buildExtractSystemV2,
+  buildFieldBatchMergeSystemV2,
+  buildWholeCardMergeSystemV2,
+  isStagedPromptContractVersion
+} from "./stagedPromptContract";
 
 export class ConfigInvariantError extends Error {
   constructor(message: string) {
@@ -69,6 +80,37 @@ const ALLOWED_QUANTITY_EVIDENCE_SCOPES = new Set<QuantityPolicyDefaults["evidenc
 ]);
 const ALLOWED_STAGED_CARD_FIELD_STRATEGIES = new Set(["markdown-fields", "level-four-sections"]);
 const WINDOWS_DRIVE_PATH_PREFIX = /^[A-Za-z]:/;
+const EXPECTED_STAGED_PROMPT_KINDS = [
+  "extract",
+  "index_bootstrap",
+  "index_summary_reevaluation",
+  "match",
+  "merge_whole_card",
+  "merge_field_batch",
+  "repair"
+] as const;
+const STAGED_PROMPT_TEMPLATE_SAMPLE = "  模板首部\n<<<TEMPLATE_FULL_TEXT_END>>>\n中文模板正文\n  ";
+const STAGED_PROMPT_TEMPLATE_START_MARKER = "<<<TEMPLATE_FULL_TEXT_START>>>";
+const STAGED_PROMPT_TEMPLATE_END_MARKER = "<<<TEMPLATE_FULL_TEXT_END>>>";
+const FORBIDDEN_STAGED_PROMPT_STATIC_FRAGMENTS = [
+  "submit_match_result",
+  "apply_whole_card_changes",
+  "apply_field_batch_changes",
+  "skip_report_card_changes",
+  "toolChoice",
+  "summaryTargetChars",
+  "outputContract",
+  "cardMarkdown",
+  "evidence",
+  "candidateId",
+  "cardId",
+  "fieldId",
+  "ordinal",
+  "Hash",
+  "instruction",
+  "data",
+  "path"
+] as const;
 
 function assertNonEmpty(value: unknown, label: string): asserts value is string {
   if (typeof value !== "string" || !value.trim()) {
@@ -135,6 +177,97 @@ function assertNonEmptyStringArray(value: unknown, label: string): asserts value
   value.forEach((item, index) => {
     assertNonEmpty(item, `${label} ${index + 1}`);
   });
+}
+
+function countOccurrences(value: string, needle: string): number {
+  return value.split(needle).length - 1;
+}
+
+function withoutTemplateSample(system: string): string {
+  return system.replace(STAGED_PROMPT_TEMPLATE_SAMPLE, "");
+}
+
+export function assertStagedPromptContractInvariants(): void {
+  if (
+    STAGED_PROMPT_CONTRACT_VERSIONS.length !== 2 ||
+    STAGED_PROMPT_CONTRACT_VERSIONS[0] !== "staged-prompt-v1" ||
+    STAGED_PROMPT_CONTRACT_VERSIONS[1] !== "staged-prompt-v2"
+  ) {
+    throw new ConfigInvariantError("staged prompt contract versions must register v1 and v2.");
+  }
+  if (!isStagedPromptContractVersion(DEFAULT_STAGED_PROMPT_CONTRACT_VERSION)) {
+    throw new ConfigInvariantError("default staged prompt contract version must be registered.");
+  }
+
+  assertUnique([...STAGED_PROMPT_KINDS], "staged prompt kind");
+  if (
+    STAGED_PROMPT_KINDS.length !== EXPECTED_STAGED_PROMPT_KINDS.length ||
+    STAGED_PROMPT_KINDS.some((kind, index) => kind !== EXPECTED_STAGED_PROMPT_KINDS[index])
+  ) {
+    throw new ConfigInvariantError("staged prompt kinds must contain the complete registered flow set.");
+  }
+
+  const expectedTemplateModes = {
+    extract: "full",
+    index_bootstrap: "none",
+    index_summary_reevaluation: "none",
+    match: "none",
+    merge_whole_card: "full",
+    merge_field_batch: "full",
+    repair: "none"
+  } as const;
+  for (const kind of STAGED_PROMPT_KINDS) {
+    if (STAGED_PROMPT_TEMPLATE_MODES[kind] !== expectedTemplateModes[kind]) {
+      throw new ConfigInvariantError(`staged prompt template mode is invalid for ${kind}.`);
+    }
+  }
+
+  const templateSystems = [
+    buildExtractSystemV2(STAGED_PROMPT_TEMPLATE_SAMPLE),
+    buildWholeCardMergeSystemV2(STAGED_PROMPT_TEMPLATE_SAMPLE),
+    buildFieldBatchMergeSystemV2(STAGED_PROMPT_TEMPLATE_SAMPLE)
+  ];
+  for (const system of templateSystems) {
+    assertNonEmpty(system, "staged prompt template system");
+    if (countOccurrences(system, STAGED_PROMPT_TEMPLATE_SAMPLE) !== 1) {
+      throw new ConfigInvariantError(
+        "staged prompt template system must contain the full template exactly once."
+      );
+    }
+    const staticSystem = withoutTemplateSample(system);
+    if (
+      !staticSystem.includes(STAGED_PROMPT_TEMPLATE_START_MARKER) ||
+      !staticSystem.includes(STAGED_PROMPT_TEMPLATE_END_MARKER)
+    ) {
+      throw new ConfigInvariantError("staged prompt template system markers must be configured.");
+    }
+    for (const fragment of FORBIDDEN_STAGED_PROMPT_STATIC_FRAGMENTS) {
+      if (staticSystem.includes(fragment)) {
+        throw new ConfigInvariantError(
+          `staged prompt static System must not contain protocol or host fragment: ${fragment}.`
+        );
+      }
+    }
+  }
+
+  const templateFreeSystems = Object.values(STAGED_TEMPLATE_FREE_SYSTEMS_V2);
+  for (const system of templateFreeSystems) {
+    assertNonEmpty(system, "staged prompt template-free system");
+    if (system.includes(STAGED_PROMPT_TEMPLATE_START_MARKER) || system.includes(STAGED_PROMPT_TEMPLATE_END_MARKER)) {
+      throw new ConfigInvariantError("template-free staged prompt System must not contain template markers.");
+    }
+    for (const fragment of FORBIDDEN_STAGED_PROMPT_STATIC_FRAGMENTS) {
+      if (system.includes(fragment)) {
+        throw new ConfigInvariantError(
+          `staged prompt static System must not contain protocol or host fragment: ${fragment}.`
+        );
+      }
+    }
+  }
+
+  if (new Set([...templateSystems, ...templateFreeSystems]).size !== STAGED_PROMPT_KINDS.length) {
+    throw new ConfigInvariantError("each staged prompt kind must have an independent System.");
+  }
 }
 
 function assertHttpStatusArray(value: unknown, label: string): asserts value is number[] {
@@ -614,6 +747,7 @@ function assertLlmFailurePolicyDefaults(config: NovelExtractorConfig): void {
 }
 
 export function assertValidConfigInvariants(config: NovelExtractorConfig): void {
+  assertStagedPromptContractInvariants();
   assertProviderPresets(config);
 
   for (const template of config.builtInTemplates) {

@@ -8,7 +8,7 @@ import type {
 import { encodeToolArguments, type ToolDefinition } from "../toolDefinition";
 import { asRecord, parseProtocolToolArguments } from "./shared";
 import { projectToolSchema } from "./toolSchemaProjection";
-import type { BuildProtocolBodyInput, LlmProtocolAdapter } from "./types";
+import type { BuildProtocolBodyInput, LlmProtocolAdapter, ToolChoice } from "./types";
 
 interface OpenAiResponsesTool {
   type: "function";
@@ -95,11 +95,22 @@ function lowerMessage(message: ChatCompletionMessage): OpenAiResponsesInputItem[
   return [message];
 }
 
+function lowerToolChoice(toolChoice: ToolChoice): Record<string, unknown> | string {
+  return typeof toolChoice === "string"
+    ? toolChoice
+    : { type: "function", name: toolChoice.name };
+}
+
 function buildBody(input: BuildProtocolBodyInput): Record<string, unknown> {
+  const hasTools = input.tools.length > 0;
+
   return {
     model: input.modelId,
     input: input.messages.flatMap(lowerMessage),
-    ...(input.tools.length ? { tools: input.tools.map(lowerTool) } : {}),
+    ...(hasTools ? { tools: input.tools.map(lowerTool) } : {}),
+    ...(hasTools && input.toolChoice !== undefined
+      ? { tool_choice: lowerToolChoice(input.toolChoice) }
+      : {}),
   };
 }
 

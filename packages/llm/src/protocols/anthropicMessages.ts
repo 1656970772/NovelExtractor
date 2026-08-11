@@ -8,7 +8,7 @@ import type {
 import type { ToolDefinition } from "../toolDefinition";
 import { asRecord } from "./shared";
 import { projectToolSchema } from "./toolSchemaProjection";
-import type { BuildProtocolBodyInput, LlmProtocolAdapter } from "./types";
+import type { BuildProtocolBodyInput, LlmProtocolAdapter, ToolChoice } from "./types";
 
 interface AnthropicTextBlock {
   type: "text";
@@ -133,17 +133,41 @@ function lowerProviderOptions(providerOptions: Record<string, unknown>): Record<
     : {};
 }
 
+function lowerToolChoice(toolChoice: ToolChoice): Record<string, unknown> {
+  if (toolChoice === "auto") {
+    return { type: "auto" };
+  }
+
+  if (toolChoice === "required") {
+    return { type: "any" };
+  }
+
+  if (toolChoice === "none") {
+    return { type: "none" };
+  }
+
+  if (typeof toolChoice === "object") {
+    return { type: "tool", name: toolChoice.name };
+  }
+
+  throw new Error("Unsupported Anthropic Messages tool choice");
+}
+
 function buildBody(input: BuildProtocolBodyInput): Record<string, unknown> {
   const { system, messages } = splitSystemMessages(input.messages);
   const tools = input.tools.map(lowerTool);
   const providerOptions = lowerProviderOptions(input.providerOptions);
+  const hasTools = tools.length > 0;
 
   return {
     model: input.modelId,
     ...providerOptions,
     ...(system ? { system } : {}),
     messages: messages.map(lowerMessage),
-    ...(tools.length ? { tools } : {}),
+    ...(hasTools ? { tools } : {}),
+    ...(hasTools && input.toolChoice !== undefined
+      ? { tool_choice: lowerToolChoice(input.toolChoice) }
+      : {}),
   };
 }
 

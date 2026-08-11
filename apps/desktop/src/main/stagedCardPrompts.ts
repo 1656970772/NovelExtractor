@@ -1,4 +1,8 @@
 import { createHash } from "node:crypto";
+import type {
+  StagedPromptContractVersion,
+  StagedPromptKind
+} from "@novel-extractor/config";
 import type { ChatCompletionMessage, ToolCallArguments } from "@novel-extractor/llm";
 import { reportCardMergeToolNames, STAGED_CARD_MATCH_TOOL_NAME } from "@novel-extractor/tools";
 
@@ -46,6 +50,13 @@ export interface StagedIncludedArtifact {
 
 export interface StagedContextManifest {
   stage: StagedCardStage;
+  promptContractVersion?: StagedPromptContractVersion;
+  promptKind?: StagedPromptKind;
+  systemPromptHash?: string;
+  payloadProtocolVersion?: "staged-prompt-v2";
+  templateContentHash?: string;
+  templateChars?: number;
+  templatePlacement?: "system_full_text";
   windowId?: string;
   templateId?: string;
   candidateId?: string;
@@ -74,20 +85,20 @@ export interface StagedStageContext {
   manifest: StagedContextManifest;
 }
 
-interface StageContextOptions {
+export interface StageContextOptions {
   budgetChars?: number;
   estimatedOutputChars?: number;
 }
 
-function unicodeLength(value: string): number {
+export function unicodeLength(value: string): number {
   return Array.from(value).length;
 }
 
-function serialize(value: unknown): string {
+export function serialize(value: unknown): string {
   return JSON.stringify(value, undefined, 2);
 }
 
-function artifact(name: string, value: unknown): StagedIncludedArtifact {
+export function artifact(name: string, value: unknown): StagedIncludedArtifact {
   const serialized = typeof value === "string" ? value : serialize(value);
   return {
     name,
@@ -96,8 +107,10 @@ function artifact(name: string, value: unknown): StagedIncludedArtifact {
   };
 }
 
-function createContext(input: {
+export function createContext(input: {
   stage: StagedCardStage;
+  promptContractVersion?: NonNullable<StagedContextManifest["promptContractVersion"]>;
+  promptKind?: NonNullable<StagedContextManifest["promptKind"]>;
   messages: ChatCompletionMessage[];
   toolNames: string[];
   includedArtifacts: StagedIncludedArtifact[];
@@ -107,6 +120,10 @@ function createContext(input: {
   batchId?: string;
   options?: StageContextOptions;
 }): StagedStageContext {
+  const systemContent = input.messages.find((message) => message.role === "system")?.content;
+  const systemPromptHash = typeof systemContent === "string"
+    ? createHash("sha256").update(systemContent).digest("hex")
+    : undefined;
   const inputChars = input.messages.reduce(
     (total, message) => {
       const contentChars = unicodeLength(typeof message.content === "string" ? message.content : "");
@@ -126,6 +143,11 @@ function createContext(input: {
     toolNames: [...input.toolNames],
     manifest: {
       stage: input.stage,
+      ...(input.promptContractVersion === undefined
+        ? {}
+        : { promptContractVersion: input.promptContractVersion }),
+      ...(input.promptKind === undefined ? {} : { promptKind: input.promptKind }),
+      ...(systemPromptHash === undefined ? {} : { systemPromptHash }),
       ...(input.candidateId === undefined ? {} : { candidateId: input.candidateId }),
       ...(input.mergeMode === undefined ? {} : { mergeMode: input.mergeMode }),
       ...(input.batchId === undefined ? {} : { batchId: input.batchId }),
@@ -193,7 +215,18 @@ export function buildToolCallCorrectionStageContext(input: {
         })
   };
   const correctionMessages: ChatCompletionMessage[] = input.toolCalls.length === 0
-    ? [{ role: "user", content: serialize(toolError) }]
+    ? [{
+        role: "user",
+        content: serialize(
+          input.previousContext.manifest.promptContractVersion === "staged-prompt-v2"
+            ? {
+                protocolVersion: "staged-prompt-v2",
+                instruction: toolError,
+                data: {}
+              }
+            : toolError
+        )
+      }]
     : input.toolCalls.map((toolCall) => ({
         role: "tool",
         toolCallId: toolCall.id,
@@ -207,6 +240,8 @@ export function buildToolCallCorrectionStageContext(input: {
   ];
   const corrected = createContext({
     stage: input.previousContext.manifest.stage,
+    promptContractVersion: input.previousContext.manifest.promptContractVersion,
+    promptKind: input.previousContext.manifest.promptKind,
     messages,
     toolNames: [...input.previousContext.toolNames],
     includedArtifacts: [
@@ -273,6 +308,8 @@ export function buildExtractStageContext(
   ];
   return createContext({
     stage: "extract",
+    promptContractVersion: "staged-prompt-v1",
+    promptKind: "extract",
     messages,
     toolNames: [],
     includedArtifacts: [
@@ -317,6 +354,8 @@ export function buildIndexStageContext(
   ];
   return createContext({
     stage: "index",
+    promptContractVersion: "staged-prompt-v1",
+    promptKind: "index_bootstrap",
     messages,
     toolNames: [],
     includedArtifacts: [artifact("reportCardBatch", input.cards)],
@@ -370,6 +409,8 @@ export function buildIndexSummaryReevaluationStageContext(
   ];
   return createContext({
     stage: "index",
+    promptContractVersion: "staged-prompt-v1",
+    promptKind: "index_summary_reevaluation",
     messages,
     toolNames: [],
     includedArtifacts: [artifact("summaryReevaluation", payload)],
@@ -419,6 +460,8 @@ export function buildMatchStageContext(
   ];
   return createContext({
     stage: "match",
+    promptContractVersion: "staged-prompt-v1",
+    promptKind: "match",
     messages,
     toolNames: [STAGED_CARD_MATCH_TOOL_NAME],
     includedArtifacts: [artifact("candidate", candidateWithoutEvidence), artifact("cardIndex", indexCards)],
@@ -483,6 +526,8 @@ export function buildWholeCardMergeStageContext(
   ];
   return createContext({
     stage: "merge",
+    promptContractVersion: "staged-prompt-v1",
+    promptKind: "merge_whole_card",
     messages,
     toolNames: [...reportCardMergeToolNames("whole_card")],
     includedArtifacts: [artifact("candidate", input.candidate), artifact("matchedCards", input.matchedCards)],
@@ -547,6 +592,8 @@ export function buildFieldBatchMergeStageContext(
   ];
   return createContext({
     stage: "merge",
+    promptContractVersion: "staged-prompt-v1",
+    promptKind: "merge_field_batch",
     messages,
     toolNames: [...reportCardMergeToolNames("field_batch")],
     includedArtifacts: [
@@ -593,6 +640,8 @@ export function buildStructuredRepairStageContext(input: {
   ];
   const context = createContext({
     stage: "repair",
+    promptContractVersion: "staged-prompt-v1",
+    promptKind: "repair",
     messages,
     toolNames: [],
     includedArtifacts: [

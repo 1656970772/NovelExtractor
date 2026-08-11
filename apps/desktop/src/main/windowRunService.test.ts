@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { ApiKeyRef, ProviderConfig } from "@novel-extractor/domain";
+import * as templatePromptProfile from "@novel-extractor/extraction/templatePromptProfile";
 import type { JobRuntime, JobRuntimeState } from "@novel-extractor/jobs";
 import { hashReportContent, parseReportCards } from "@novel-extractor/tools";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -1554,8 +1555,85 @@ describe("window run parallel template batches", () => {
     const batchSimpleLogFile = (await fs.readdir(batchLogDir)).find((fileName) => fileName.endsWith(".simple.txt"));
     expect(batchSimpleLogFile).toBeDefined();
     const batchSimpleLog = await fs.readFile(path.join(batchLogDir, batchSimpleLogFile!), "utf8");
-    expect(batchSimpleLog).toContain("大模型请求/上下文清单：已记录");
+    expect(batchSimpleLog).toContain("上下文清单：阶段=extract");
+    expect(batchSimpleLog).toContain("Prompt合同版本=staged-prompt-v1");
+    expect(batchSimpleLog).toContain("Prompt流程=extract");
+    expect(batchSimpleLog).toContain("System Hash=");
+    expect(batchSimpleLog).not.toContain(templates[0].body);
   }, 20000);
+
+  it("accepts toolChoice none and forwards required staged tool calls to the provider", async () => {
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-staged-tool-choice-"));
+    scratchDirs.push(projectRoot);
+    await writeSingleWindowText(projectRoot);
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+    const apiKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-1",
+      apiKey: "sk-test"
+    });
+    const requestBodies: Record<string, unknown>[] = [];
+    const service = createWindowRunService({
+      clock: { now: () => "2026-08-11T00:00:00.000Z" },
+      credentialStore,
+      fetch: vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+        requestBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return new Response(JSON.stringify(createChatCompletionResponse({ content: "{}" })), {
+          headers: { "Content-Type": "application/json" },
+          status: 200
+        });
+      }),
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      onRuntimeState: async () => {},
+      providerStore: createProviderStore(createProviderConfig(apiKeyRef)),
+      registerReport: () => {},
+      taskLogger: { append: vi.fn(async () => {}), setSecrets: vi.fn() } as any,
+      runStagedCardPipeline: async (input) => {
+        await input.model.complete({
+          stage: "extract",
+          context: {
+            messages: [{ role: "user", content: "tool-free extract" }],
+            manifest: { stage: "extract", inputChars: 17, estimatedOutputChars: 10 }
+          } as any,
+          toolNames: [],
+          toolChoice: "none"
+        });
+        await input.model.complete({
+          stage: "match",
+          context: {
+            messages: [{ role: "user", content: "required match" }],
+            manifest: { stage: "match", inputChars: 14, estimatedOutputChars: 10 }
+          } as any,
+          toolNames: ["submit_match_result"],
+          toolChoice: "required"
+        });
+        return {
+          status: "completed",
+          coverageOutcome: "no_update",
+          reportIndexConsistent: true
+        };
+      }
+    });
+
+    await expect(
+      service.runJobWindows({
+        artifacts: createWindowArtifacts({
+          projectRoot,
+          templates: [createTemplate({ id: "template-1", name: "人物", fileName: "人物.md" })]
+        }),
+        job: createWindowRunJob({ templateIds: ["template-1"] })
+      })
+    ).resolves.toMatchObject({ ok: true });
+
+    expect(requestBodies).toHaveLength(2);
+    // OpenAI-compatible 协议在没有 tools 时省略 tool_choice；runtime 已接受并校验 none。
+    expect(requestBodies[0]).not.toHaveProperty("tools");
+    expect(requestBodies[0]).not.toHaveProperty("tool_choice");
+    expect(requestBodies[1]).toMatchObject({
+      tool_choice: "required",
+      tools: [expect.objectContaining({ function: expect.objectContaining({ name: "submit_match_result" }) })]
+    });
+  });
 
   it("routes staged-card-v1 to the staged pipeline and records coverage only after its final consistency gate", async () => {
     const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-staged-runtime-route-"));
@@ -1694,7 +1772,8 @@ describe("window run parallel template batches", () => {
               estimatedOutputChars: 10
             }
           } as any,
-          toolNames: []
+          toolNames: [],
+          toolChoice: "none"
         });
         return {
           status: "completed",
@@ -1837,7 +1916,8 @@ describe("window run parallel template batches", () => {
             messages: [{ role: "user", content: "fallback probe" }],
             manifest: { stage: "extract", inputChars: 14, estimatedOutputChars: 10 }
           } as any,
-          toolNames: []
+          toolNames: [],
+          toolChoice: "none"
         });
         return { status: "completed", coverageOutcome: "no_update", reportIndexConsistent: true };
       }
@@ -3098,6 +3178,237 @@ describe("window run parallel template batches", () => {
     expect(coverage.records[0]?.rulesSemanticHash).not.toBe("legacy-base-hash");
   });
 
+  it("keeps the historical v1 semantic hash and makes v2 template content hashing explicit", async () => {
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-staged-prompt-hash-"));
+    scratchDirs.push(projectRoot);
+    await writeSingleWindowText(projectRoot);
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+    const apiKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-1",
+      apiKey: "sk-test"
+    });
+    const semanticHashes: string[] = [];
+    const service = createWindowRunService({
+      clock: { now: () => "2026-08-11T00:00:00.000Z" },
+      credentialStore,
+      createRulesSemanticHash: () => "stable-base-hash",
+      fetch: vi.fn(async () => {
+        throw new Error("staged pipeline mock should receive this request");
+      }),
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      onRuntimeState: async () => {},
+      providerStore: createProviderStore(createProviderConfig(apiKeyRef)),
+      registerReport: () => {},
+      taskLogger: { append: vi.fn(async () => {}), setSecrets: vi.fn() } as any,
+      runStagedCardPipeline: async (input) => {
+        if (!input.rulesSemanticHash) {
+          throw new Error("staged pipeline input must include a rules semantic hash");
+        }
+        semanticHashes.push(input.rulesSemanticHash);
+        return {
+          status: "completed",
+          coverageOutcome: "no_update",
+          reportIndexConsistent: true
+        };
+      }
+    });
+
+    const hashFor = async (
+      body: string,
+      promptContractVersion: "staged-prompt-v1" | "staged-prompt-v2"
+    ): Promise<string> => {
+      semanticHashes.length = 0;
+      const template = createTemplate({
+        id: "template-1",
+        name: "人物",
+        fileName: "人物.md",
+        body
+      });
+      await expect(
+        service.runJobWindows({
+          artifacts: createWindowArtifacts({ projectRoot, templates: [template] }),
+          job: {
+            ...createWindowRunJob({ templateIds: [template.id] }),
+            flowVersion: "staged-card-v1",
+            promptContractVersion
+          }
+        })
+      ).resolves.toMatchObject({ ok: true });
+      expect(semanticHashes).toHaveLength(1);
+      return semanticHashes[0]!;
+    };
+
+    const v2First = await hashFor("冻结模板正文-A", "staged-prompt-v2");
+    const v2Repeated = await hashFor("冻结模板正文-A", "staged-prompt-v2");
+    const v2ChangedBody = await hashFor("冻结模板正文-B", "staged-prompt-v2");
+    const v1 = await hashFor("冻结模板正文-A", "staged-prompt-v1");
+
+    expect(v2Repeated).toBe(v2First);
+    expect(v2ChangedBody).not.toBe(v2First);
+    expect(v1).toBe("9fa2cb21dec346bbc8ee4e15e131e47c95945d0730affdebc4f75ead4983b1c8");
+    expect(v1).not.toBe(v2First);
+  });
+
+  it("builds compressed template fields only for v1 staged jobs", async () => {
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-staged-template-profile-"));
+    scratchDirs.push(projectRoot);
+    await writeSingleWindowText(projectRoot);
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+    const apiKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-1",
+      apiKey: "sk-test"
+    });
+    const pipelineInputs: Array<{
+      promptContractVersion: "staged-prompt-v1" | "staged-prompt-v2";
+      template: { promptProfile: string; mergeRules: string };
+    }> = [];
+    const promptProfileSpy = vi.spyOn(templatePromptProfile, "buildTemplatePromptProfile");
+    const service = createWindowRunService({
+      clock: { now: () => "2026-08-11T00:00:00.000Z" },
+      credentialStore,
+      fetch: vi.fn(async () => {
+        throw new Error("injected staged pipeline must not call the provider");
+      }),
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      onRuntimeState: async () => {},
+      providerStore: createProviderStore(createProviderConfig(apiKeyRef)),
+      registerReport: () => {},
+      taskLogger: { append: vi.fn(async () => {}), setSecrets: vi.fn() } as any,
+      runStagedCardPipeline: async (input) => {
+        pipelineInputs.push({
+          promptContractVersion: input.promptContractVersion,
+          template: {
+            promptProfile: input.template.promptProfile,
+            mergeRules: input.template.mergeRules
+          }
+        });
+        return {
+          status: "completed",
+          coverageOutcome: "no_update",
+          reportIndexConsistent: true
+        };
+      }
+    });
+    const artifacts = createWindowArtifacts({
+      projectRoot,
+      templates: [createTemplate({ id: "template-1", name: "人物", fileName: "人物.md" })]
+    });
+
+    try {
+      await expect(
+        service.runJobWindows({
+          artifacts,
+          job: {
+            ...createWindowRunJob({ templateIds: ["template-1"] }),
+            promptContractVersion: "staged-prompt-v2"
+          }
+        })
+      ).resolves.toMatchObject({ ok: true });
+      expect(pipelineInputs[0]).toEqual({
+        promptContractVersion: "staged-prompt-v2",
+        template: { promptProfile: "", mergeRules: "" }
+      });
+      expect(promptProfileSpy).not.toHaveBeenCalled();
+
+      await expect(
+        service.runJobWindows({
+          artifacts,
+          job: {
+            ...createWindowRunJob({ templateIds: ["template-1"] }),
+            promptContractVersion: "staged-prompt-v1"
+          }
+        })
+      ).resolves.toMatchObject({ ok: true });
+      expect(pipelineInputs[1]).toMatchObject({
+        promptContractVersion: "staged-prompt-v1",
+        template: {
+          promptProfile: expect.stringContaining("templateId:"),
+          mergeRules: expect.stringContaining("模板")
+        }
+      });
+      expect(promptProfileSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      promptProfileSpy.mockRestore();
+    }
+  });
+
+  it("does not build compressed template fields while v2 bootstraps a covered report index", async () => {
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-v2-index-template-profile-"));
+    scratchDirs.push(projectRoot);
+    await writeSingleWindowText(projectRoot);
+    const template = createTemplate({ id: "template-1", name: "人物", fileName: "人物.md" });
+    const artifacts = createWindowArtifacts({ projectRoot, templates: [template] });
+    const reportPath = path.join(projectRoot, "assets", "books", "book-1", "reports", template.fileName);
+    await fs.mkdir(path.dirname(reportPath), { recursive: true });
+    await fs.writeFile(reportPath, "### 韩立\n\n- 身份：修士\n", "utf8");
+    await writeCoverageIndexForArtifacts({
+      artifacts,
+      projectRoot,
+      semanticHashForTemplate: () => "legacy-base-hash"
+    });
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+    const apiKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-1",
+      apiKey: "sk-test"
+    });
+    const promptProfileSpy = vi.spyOn(templatePromptProfile, "buildTemplatePromptProfile");
+    const requestBodies: Record<string, unknown>[] = [];
+    const service = createWindowRunService({
+      clock: { now: () => "2026-08-11T00:00:00.000Z" },
+      credentialStore,
+      createRulesSemanticHash: () => "legacy-base-hash",
+      fetch: vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        requestBodies.push(body);
+        const payload = JSON.parse(
+          String(messagesOf(body).find((message) => message.role === "user")?.content ?? "{}")
+        ) as {
+          protocolVersion?: string;
+          data?: { cards?: Array<{ cardId: string }> };
+        };
+        expect(payload.protocolVersion).toBe("staged-prompt-v2");
+        return new Response(
+          JSON.stringify(
+            createChatCompletionResponse({
+              content: JSON.stringify({
+                summaries: (payload.data?.cards ?? []).map((card) => ({
+                  cardId: card.cardId,
+                  summary: "韩立是谨慎行事的修士。"
+                }))
+              })
+            })
+          ),
+          { headers: { "Content-Type": "application/json" }, status: 200 }
+        );
+      }),
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      onRuntimeState: async () => {},
+      providerStore: createProviderStore(createProviderConfig(apiKeyRef)),
+      registerReport: () => {},
+      taskLogger: { append: vi.fn(async () => {}), setSecrets: vi.fn() } as any
+    });
+
+    try {
+      await expect(
+        service.runJobWindows({
+          artifacts,
+          job: {
+            ...createWindowRunJob({ skipAlreadyExtracted: true, templateIds: [template.id] }),
+            flowVersion: "staged-card-v1",
+            promptContractVersion: "staged-prompt-v2"
+          }
+        })
+      ).resolves.toMatchObject({ ok: true });
+      expect(requestBodies).toHaveLength(1);
+      expect(promptProfileSpy).not.toHaveBeenCalled();
+    } finally {
+      promptProfileSpy.mockRestore();
+    }
+  });
+
   it("bootstraps a legacy report card index without sending window raw text or changing covered work", async () => {
     const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-legacy-index-bootstrap-"));
     scratchDirs.push(projectRoot);
@@ -4055,14 +4366,14 @@ function createProviderStore(providerConfig: ProviderConfig | ProviderConfig[]) 
   };
 }
 
-function createTemplate(input: { fileName: string; id: string; name: string }) {
+function createTemplate(input: { body?: string; fileName: string; id: string; name: string }) {
   return {
     id: input.id,
     scope: "project" as const,
     projectId: "project-1",
     name: input.name,
     fileName: input.fileName,
-    body: `记录${input.name}变化。`,
+    body: input.body ?? `记录${input.name}变化。`,
     createdAt: "2026-07-01T00:00:00.000Z",
     updatedAt: "2026-07-01T00:00:00.000Z"
   };

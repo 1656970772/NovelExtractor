@@ -35,6 +35,13 @@ describe("task text logger", () => {
   it("logs staged requests as a compact context manifest unless detailed logging is enabled", () => {
     const manifest = {
       stage: "merge" as const,
+      promptContractVersion: "staged-prompt-v2" as const,
+      promptKind: "merge_field_batch" as const,
+      systemPromptHash: "system-prompt-hash",
+      payloadProtocolVersion: "staged-prompt-v2" as const,
+      templateContentHash: "template-content-hash",
+      templateChars: 28,
+      templatePlacement: "system_full_text" as const,
       candidateId: "candidate-0001",
       mergeMode: "field_batch" as const,
       batchId: "batch-0002",
@@ -64,6 +71,108 @@ describe("task text logger", () => {
     });
     expect(JSON.stringify(detailed)).toContain("VERY-LARGE-FIELD-BODY");
     expect(detailed.contextManifest).toEqual(manifest);
+  });
+
+  it("keeps staged audit fields in compact logs without copying the complete System or template", async () => {
+    const templateText = "TEMPLATE-FULL-TEXT-不得出现在简化日志";
+    const manifest = {
+      stage: "extract" as const,
+      promptContractVersion: "staged-prompt-v2" as const,
+      promptKind: "extract" as const,
+      systemPromptHash: "system-hash",
+      payloadProtocolVersion: "staged-prompt-v2" as const,
+      templateContentHash: "template-hash",
+      templateChars: Array.from(templateText).length,
+      templatePlacement: "system_full_text" as const,
+      includedArtifacts: [],
+      containsRawNovelText: true,
+      enabledTools: [],
+      inputChars: 200,
+      estimatedOutputChars: 80,
+      interactionChars: 280
+    };
+    const messages: ChatCompletionMessage[] = [
+      { role: "system", content: `独立 System\n${templateText}` },
+      { role: "user", content: "用户数据" }
+    ];
+    const providerBody = {
+      messages,
+      tools: [{ description: `工具 Schema 不应出现在简化日志 ${templateText}` }]
+    };
+
+    const compact = serializeStagedModelRequestForTaskLog({
+      manifest,
+      messages,
+      providerBody
+    });
+
+    expect(compact.contextManifest).toEqual(manifest);
+    expect(JSON.stringify(compact)).toContain("system-hash");
+    expect(JSON.stringify(compact)).toContain("template-hash");
+    expect(JSON.stringify(compact)).toContain("system_full_text");
+    expect(JSON.stringify(compact)).not.toContain(templateText);
+    expect(compact).not.toHaveProperty("messages");
+    expect(compact).not.toHaveProperty("providerBody");
+
+    const detailed = serializeStagedModelRequestForTaskLog({
+      manifest,
+      messages,
+      providerBody,
+      includeDetailedBody: true
+    });
+
+    expect(detailed.messages).toEqual(messages);
+    expect(detailed.providerBody).toEqual(providerBody);
+    expect(JSON.stringify(detailed)).toContain(templateText);
+  });
+
+  it("writes staged audit fields to the simple log without exposing template text", async () => {
+    const templateText = "TEMPLATE-FULL-TEXT-SIMPLE-LOG";
+    const logger = await createTaskTextLogger({
+      clock: createSequenceClock(["2026-06-30T15:30:12.000Z"]),
+      jobId: "job-audit",
+      projectRoot: tempRoot,
+      taskInfo: "任务 job-audit"
+    });
+    const manifest = {
+      stage: "merge" as const,
+      promptContractVersion: "staged-prompt-v2" as const,
+      promptKind: "merge_whole_card" as const,
+      systemPromptHash: "simple-system-hash",
+      payloadProtocolVersion: "staged-prompt-v2" as const,
+      templateContentHash: "simple-template-hash",
+      templateChars: Array.from(templateText).length,
+      templatePlacement: "system_full_text" as const,
+      includedArtifacts: [],
+      containsRawNovelText: false,
+      enabledTools: ["apply_whole_card_changes"],
+      inputChars: 40,
+      estimatedOutputChars: 30,
+      interactionChars: 70
+    };
+
+    await logger.append(
+      ["大模型请求", "上下文清单"],
+      serializeStagedModelRequestForTaskLog({
+        manifest,
+        messages: [{ role: "system", content: templateText }],
+        providerBody: { messages: [{ role: "system", content: templateText }] }
+      })
+    );
+
+    const fullLog = await fs.readFile(path.join(tempRoot, logger.relativePath), "utf8");
+    const simpleLog = await fs.readFile(path.join(tempRoot, logger.simpleRelativePath), "utf8");
+
+    expect(fullLog).toContain("promptContractVersion: staged-prompt-v2");
+    expect(fullLog).toContain("templateContentHash: simple-template-hash");
+    expect(fullLog).not.toContain(templateText);
+    expect(simpleLog).toContain("Prompt合同版本=staged-prompt-v2");
+    expect(simpleLog).toContain("Prompt流程=merge_whole_card");
+    expect(simpleLog).toContain("System Hash=simple-system-hash");
+    expect(simpleLog).toContain("模板正文 Hash=simple-template-hash");
+    expect(simpleLog).toContain(`模板字符数=${Array.from(templateText).length}`);
+    expect(simpleLog).toContain("模板放置=system_full_text");
+    expect(simpleLog).not.toContain(templateText);
   });
 
   it("writes timestamped plain-text entries with readable tags and redacted secrets", async () => {

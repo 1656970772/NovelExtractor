@@ -3,7 +3,9 @@ import path from "node:path";
 import {
   STAGED_CARD_FLOW_VERSION,
   getDefaultConfig,
-  type ExtractionFlowVersion
+  isStagedPromptContractVersion,
+  type ExtractionFlowVersion,
+  type StagedPromptContractVersion
 } from "@novel-extractor/config";
 import type { Book, ReportAsset } from "@novel-extractor/domain";
 import type { JobStatus } from "@novel-extractor/domain/job";
@@ -45,6 +47,7 @@ export interface ProjectRuntimeJobRecord {
   id: string;
   bookId: string;
   flowVersion: ExtractionFlowVersion;
+  promptContractVersion: StagedPromptContractVersion;
   status: JobStatus;
   progressText: string;
   progress?: ProjectRuntimeJobProgressRecord;
@@ -58,8 +61,12 @@ export interface ProjectRuntimeJobRecord {
   updatedAt: string;
 }
 
-type PersistedProjectRuntimeJobRecord = Omit<ProjectRuntimeJobRecord, "flowVersion"> & {
+type PersistedProjectRuntimeJobRecord = Omit<
+  ProjectRuntimeJobRecord,
+  "flowVersion" | "promptContractVersion"
+> & {
   flowVersion?: ExtractionFlowVersion | "legacy-direct-v1";
+  promptContractVersion?: StagedPromptContractVersion;
 };
 
 export interface ProjectRuntimeState {
@@ -254,6 +261,7 @@ function isJob(value: unknown): value is PersistedProjectRuntimeJobRecord {
     typeof value.id === "string" &&
     typeof value.bookId === "string" &&
     (value.flowVersion === undefined || isPersistedExtractionFlowVersion(value.flowVersion)) &&
+    (value.promptContractVersion === undefined || isStagedPromptContractVersion(value.promptContractVersion)) &&
     isJobStatus(value.status) &&
     typeof value.progressText === "string" &&
     (value.progress === undefined || isJobProgress(value.progress)) &&
@@ -301,9 +309,12 @@ function migrateLegacyTokenUsage(job: PersistedProjectRuntimeJobRecord): TokenUs
 function normalizeInterruptedJob(job: PersistedProjectRuntimeJobRecord): ProjectRuntimeJobRecord {
   const input = normalizeJobInput(job.input);
   const flowVersion = STAGED_CARD_FLOW_VERSION;
+  const promptContractVersion =
+    job.promptContractVersion ?? ("staged-prompt-v1" satisfies StagedPromptContractVersion);
   const baseJob: ProjectRuntimeJobRecord = {
     ...job,
     flowVersion,
+    promptContractVersion,
     input,
     usage: migrateLegacyTokenUsage(job)
   };
@@ -393,7 +404,8 @@ function normalizeState(value: unknown): { changed: boolean; state: ProjectRunti
           job.input.modelSelectionMode !== sourceJob.input.modelSelectionMode ||
           job.input.autoRetryOnFailure !== sourceJob.input.autoRetryOnFailure ||
           job.input.templateBatchSize !== sourceJob.input.templateBatchSize ||
-          job.flowVersion !== sourceJob.flowVersion
+          job.flowVersion !== sourceJob.flowVersion ||
+          job.promptContractVersion !== sourceJob.promptContractVersion
         );
       }) ||
       Object.prototype.hasOwnProperty.call(value, "chaptersByBookId"),

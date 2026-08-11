@@ -1,7 +1,50 @@
 import { describe, expect, it } from "vitest";
 import { openAiChatAdapter } from "./openaiChat";
+import type { ToolChoice } from "./types";
+
+const toolChoiceCases: Array<[string, ToolChoice, unknown]> = [
+  ["auto", "auto", "auto"],
+  ["none", "none", "none"],
+  ["required", "required", "required"],
+  [
+    "named",
+    { name: "extract_cards" },
+    { type: "function", function: { name: "extract_cards" } },
+  ],
+];
 
 describe("openAiChatAdapter", () => {
+  it.each(toolChoiceCases)("maps %s tool choice to OpenAI Chat", (_label, toolChoice, expected) => {
+    const body = openAiChatAdapter.buildBody({
+      modelId: "gpt-4.1-mini",
+      messages: [{ role: "user", content: "Extract facts." }],
+      providerOptions: {},
+      tools: [
+        {
+          name: "extract_cards",
+          description: "Extract structured cards.",
+          inputSchema: { type: "object" },
+        },
+      ],
+      toolChoice,
+    });
+
+    expect(body).toMatchObject({ tool_choice: expected });
+  });
+
+  it("omits tools and tool_choice when the tool list is empty", () => {
+    const body = openAiChatAdapter.buildBody({
+      modelId: "gpt-4.1-mini",
+      messages: [{ role: "user", content: "Extract facts." }],
+      providerOptions: {},
+      tools: [],
+      toolChoice: "required",
+    });
+
+    expect(body).not.toHaveProperty("tools");
+    expect(body).not.toHaveProperty("tool_choice");
+  });
+
   it("builds OpenAI Chat function tools with projected nested parameters", () => {
     const body = openAiChatAdapter.buildBody({
       modelId: "gpt-4.1-mini",

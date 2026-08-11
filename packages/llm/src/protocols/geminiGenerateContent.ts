@@ -8,7 +8,7 @@ import type {
 import type { ToolDefinition } from "../toolDefinition";
 import { asRecord } from "./shared";
 import { projectToolSchema } from "./toolSchemaProjection";
-import type { BuildProtocolBodyInput, LlmProtocolAdapter } from "./types";
+import type { BuildProtocolBodyInput, LlmProtocolAdapter, ToolChoice } from "./types";
 
 interface GeminiFunctionDeclaration {
   name: string;
@@ -134,14 +134,43 @@ function lowerTools(tools: ToolDefinition[]): Array<{ functionDeclarations: Gemi
   return [{ functionDeclarations: tools.map(lowerTool) }];
 }
 
+function lowerToolConfig(toolChoice: ToolChoice, hasTools: boolean): Record<string, unknown> | undefined {
+  if (!hasTools) {
+    return undefined;
+  }
+
+  if (toolChoice === "auto") {
+    return { functionCallingConfig: { mode: "AUTO" } };
+  }
+
+  if (toolChoice === "none") {
+    return { functionCallingConfig: { mode: "NONE" } };
+  }
+
+  if (toolChoice === "required") {
+    return { functionCallingConfig: { mode: "ANY" } };
+  }
+
+  return {
+    functionCallingConfig: {
+      mode: "ANY",
+      allowedFunctionNames: [toolChoice.name],
+    },
+  };
+}
+
 function buildBody(input: BuildProtocolBodyInput): Record<string, unknown> {
   const systemInstruction = lowerSystemInstruction(input.messages);
   const tools = lowerTools(input.tools);
+  const toolConfig = input.toolChoice === undefined
+    ? undefined
+    : lowerToolConfig(input.toolChoice, input.tools.length > 0);
 
   return {
     ...(systemInstruction ? { systemInstruction } : {}),
     contents: input.messages.flatMap(lowerMessage),
     ...(tools ? { tools } : {}),
+    ...(toolConfig ? { toolConfig } : {}),
   };
 }
 

@@ -43,6 +43,7 @@ export interface GenerateExtractionRulesInput {
   routeFailurePolicy: RouteFailurePolicy;
   ruleSections: ExtractionRuleSections;
   generatedAt?: string;
+  snapshotWriteMode?: "create" | "replace-corrupted";
 }
 
 export interface GenerateExtractionRulesResult {
@@ -110,8 +111,12 @@ export async function generateExtractionRules(input: GenerateExtractionRulesInpu
 
   await fs.mkdir(path.dirname(snapshotAbsolutePath), { recursive: true });
   await fs.mkdir(path.dirname(latestAbsolutePath), { recursive: true });
-  await writeImmutableSnapshot(snapshotAbsolutePath, content);
-  await fs.writeFile(latestAbsolutePath, content, "utf8");
+  if ((input.snapshotWriteMode ?? "create") === "replace-corrupted") {
+    await writeLatestAtomically(snapshotAbsolutePath, content);
+  } else {
+    await writeImmutableSnapshot(snapshotAbsolutePath, content);
+  }
+  await writeLatestAtomically(latestAbsolutePath, content);
 
   return {
     rulesSnapshotPath,
@@ -123,9 +128,32 @@ export async function generateExtractionRules(input: GenerateExtractionRulesInpu
   };
 }
 
-async function writeImmutableSnapshot(snapshotAbsolutePath: string, content: string): Promise<void> {
+async function writeLatestAtomically(latestAbsolutePath: string, content: string): Promise<void> {
+  const tempPath = `${latestAbsolutePath}.${process.pid}.${Date.now()}.${Math.random()
+    .toString(36)
+    .slice(2)}.tmp`;
+  let tempWritten = false;
   try {
-    await fs.writeFile(snapshotAbsolutePath, content, { encoding: "utf8", flag: "wx" });
+    await fs.writeFile(tempPath, content, "utf8");
+    tempWritten = true;
+    await fs.rename(tempPath, latestAbsolutePath);
+  } catch (error) {
+    if (tempWritten) {
+      await fs.unlink(tempPath).catch(() => undefined);
+    }
+    throw error;
+  }
+}
+
+async function writeImmutableSnapshot(snapshotAbsolutePath: string, content: string): Promise<void> {
+  const tempPath = `${snapshotAbsolutePath}.${process.pid}.${Date.now()}.${Math.random()
+    .toString(36)
+    .slice(2)}.tmp`;
+  let tempWritten = false;
+  try {
+    await fs.writeFile(tempPath, content, { encoding: "utf8", flag: "wx" });
+    tempWritten = true;
+    await fs.link(tempPath, snapshotAbsolutePath);
   } catch (error) {
     if (error instanceof Error && "code" in error && error.code === "EEXIST") {
       throw new ExtractionRulesError(
@@ -134,6 +162,10 @@ async function writeImmutableSnapshot(snapshotAbsolutePath: string, content: str
       );
     }
     throw error;
+  } finally {
+    if (tempWritten) {
+      await fs.unlink(tempPath).catch(() => undefined);
+    }
   }
 }
 

@@ -1,12 +1,15 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { StagedCardFlowDefaults } from "@novel-extractor/config";
+import type {
+  StagedCardFlowDefaults,
+  StagedPromptContractVersion
+} from "@novel-extractor/config";
 import {
   createStagedCardFile,
   type StagedCardCandidate
 } from "@novel-extractor/extraction";
-import type { ChatCompletionMessage } from "@novel-extractor/llm";
+import type { ChatCompletionMessage, ToolChoice } from "@novel-extractor/llm";
 import {
   applyWholeCardChanges,
   buildReportFieldManifest,
@@ -65,6 +68,16 @@ import {
   type StagedCardStage
 } from "./stagedCardPrompts";
 import {
+  buildExtractStageContextV2,
+  buildFieldBatchMergeStageContextV2,
+  buildIndexStageContextV2,
+  buildIndexSummaryReevaluationStageContextV2,
+  buildMatchStageContextV2,
+  buildStructuredRepairStageContextV2,
+  buildWholeCardMergeStageContextV2,
+  type StagedJsonOutputContract
+} from "./stagedCardPromptsV2";
+import {
   createStagedSensitiveInputError,
   isStagedSensitiveInputError,
   resolveStagedSensitiveFailure,
@@ -113,6 +126,7 @@ export interface StagedCardPipelineModelRequest {
   stage: StagedCardStage;
   context: StagedStageContext;
   toolNames: readonly string[];
+  toolChoice: ToolChoice;
 }
 
 export interface StagedCardPipelineModelResponse {
@@ -200,6 +214,7 @@ export interface StagedCardReportIndexChangeEvent {
 }
 
 export interface StagedCardPipelineInput {
+  promptContractVersion: StagedPromptContractVersion;
   projectRoot: string;
   jobId: string;
   bookId: string;
@@ -214,6 +229,7 @@ export interface StagedCardPipelineInput {
     templateId: string;
     templateHash: string;
     outputFileName: string;
+    templateFullText: string;
     promptProfile: string;
     mergeRules: string;
     boundaryProfile?: ReportCardBoundaryProfile;
@@ -385,6 +401,31 @@ function hashJson(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
+function usesV2PromptContract(input: StagedCardPipelineInput): boolean {
+  switch (input.promptContractVersion) {
+    case "staged-prompt-v1":
+      return false;
+    case "staged-prompt-v2":
+      return true;
+    default:
+      return assertNeverPromptContractVersion(input.promptContractVersion);
+  }
+}
+
+function assertNeverPromptContractVersion(value: never): never {
+  throw new Error(`unsupported staged prompt contract version: ${String(value)}`);
+}
+
+function toV2JsonOutputContract(contract: StructuredResponseContract): StagedJsonOutputContract {
+  return {
+    kind: "json",
+    schema: contract.schema,
+    ...(contract.validOutputExample === undefined
+      ? {}
+      : { validOutputExample: contract.validOutputExample })
+  };
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -501,6 +542,7 @@ function decorateContext(
     toolNames: configuredTools,
     manifest: {
       ...context.manifest,
+      promptContractVersion: input.promptContractVersion,
       windowId: input.window.windowId,
       templateId: input.template.templateId,
       enabledTools: configuredTools,
@@ -544,7 +586,10 @@ async function requestModel(
   if (preparedContext.manifest.inputChars > (preparedContext.manifest.budgetChars ?? 0)) {
     throw new StagedCardPipelineError(
       "MODEL_INTERACTION_CONTEXT_BUDGET_EXCEEDED",
-      `${preparedContext.manifest.stage} request exceeds the unified model interaction limit`
+      `${preparedContext.manifest.stage} request exceeds the unified model interaction limit` +
+        (preparedContext.manifest.templateChars === undefined
+          ? ""
+          : ` (templateChars=${preparedContext.manifest.templateChars}, inputChars=${preparedContext.manifest.inputChars}, budgetChars=${preparedContext.manifest.budgetChars ?? 0})`)
     );
   }
   await input.onContextManifest?.(preparedContext.manifest);
@@ -553,7 +598,8 @@ async function requestModel(
     response = await input.model.complete({
       stage: preparedContext.manifest.stage,
       context: preparedContext,
-      toolNames: preparedContext.toolNames
+      toolNames: preparedContext.toolNames,
+      toolChoice: preparedContext.toolNames.length === 0 ? "none" : "required"
     });
   } catch (error) {
     if (!input.sensitiveInput) {
@@ -769,15 +815,24 @@ async function parseStructuredWithRepair<T>(input: {
           );
         }
       }
-      const builtRepairContext = buildStructuredRepairStageContext({
-          stage: input.sourceStage,
-          invalidOutput: content,
-          schema: input.contract.schema,
-          validOutputExample: input.contract.validOutputExample,
-          validationErrors,
-          summaryTargetChars: input.pipeline.defaults.summaryTargetChars,
-          budgetChars: input.pipeline.defaults.modelInteractionMaxChars
-        });
+      const builtRepairContext = usesV2PromptContract(input.pipeline)
+        ? buildStructuredRepairStageContextV2({
+            sourceStage: input.sourceStage,
+            invalidOutput: content,
+            outputContract: toV2JsonOutputContract(input.contract),
+            validationErrors,
+            summaryTargetChars: input.pipeline.defaults.summaryTargetChars,
+            budgetChars: input.pipeline.defaults.modelInteractionMaxChars
+          })
+        : buildStructuredRepairStageContext({
+            stage: input.sourceStage,
+            invalidOutput: content,
+            schema: input.contract.schema,
+            validOutputExample: input.contract.validOutputExample,
+            validationErrors,
+            summaryTargetChars: input.pipeline.defaults.summaryTargetChars,
+            budgetChars: input.pipeline.defaults.modelInteractionMaxChars
+          });
       const repairContext = decorateContext(input.pipeline, {
         ...builtRepairContext,
         manifest: {
@@ -1042,20 +1097,29 @@ function createIndexContext(
   reportHash: string,
   requests: readonly ReportCardIndexSummaryRequest[]
 ): StagedStageContext {
+  const contract = createSummaryResponseContract(input.defaults.summaryMaxChars);
+  const cards = requests.map((request) => ({
+    cardId: request.cardId,
+    cardName: request.cardName,
+    cardMarkdown: request.cardMarkdown,
+    previousSummary: request.previousSummary
+  }));
   return decorateContext(
     input,
-    buildIndexStageContext({
-      outputFileName: input.template.outputFileName,
-      reportHash,
-      cards: requests.map((request) => ({
-        cardId: request.cardId,
-        cardName: request.cardName,
-        cardMarkdown: request.cardMarkdown,
-        previousSummary: request.previousSummary
-      })),
-      summaryTargetChars: input.defaults.summaryTargetChars,
-      budgetChars: input.defaults.modelInteractionMaxChars
-    })
+    usesV2PromptContract(input)
+      ? buildIndexStageContextV2({
+          cards,
+          summaryTargetChars: input.defaults.summaryTargetChars,
+          outputContract: toV2JsonOutputContract(contract),
+          budgetChars: input.defaults.modelInteractionMaxChars
+        })
+      : buildIndexStageContext({
+          outputFileName: input.template.outputFileName,
+          reportHash,
+          cards,
+          summaryTargetChars: input.defaults.summaryTargetChars,
+          budgetChars: input.defaults.modelInteractionMaxChars
+        })
   );
 }
 
@@ -1158,16 +1222,28 @@ async function summarizeOversizedIndexCard(
   }
   const finalContext = decorateContext(
     input,
-    buildIndexSummaryReevaluationStageContext({
-      outputFileName: input.template.outputFileName,
-      reportHash,
-      cardId: request.cardId,
-      cardName: request.cardName,
-      previousSummary: request.previousSummary,
-      partialSummaries,
-      summaryTargetChars: input.defaults.summaryTargetChars,
-      budgetChars: input.defaults.modelInteractionMaxChars
-    })
+    usesV2PromptContract(input)
+      ? buildIndexSummaryReevaluationStageContextV2({
+          cardId: request.cardId,
+          cardName: request.cardName,
+          previousSummary: request.previousSummary,
+          partialSummaries,
+          summaryTargetChars: input.defaults.summaryTargetChars,
+          outputContract: toV2JsonOutputContract(
+            createSummaryResponseContract(input.defaults.summaryMaxChars)
+          ),
+          budgetChars: input.defaults.modelInteractionMaxChars
+        })
+      : buildIndexSummaryReevaluationStageContext({
+          outputFileName: input.template.outputFileName,
+          reportHash,
+          cardId: request.cardId,
+          cardName: request.cardName,
+          previousSummary: request.previousSummary,
+          partialSummaries,
+          summaryTargetChars: input.defaults.summaryTargetChars,
+          budgetChars: input.defaults.modelInteractionMaxChars
+        })
   );
   const [summary] = await parseStructuredWithRepair({
     pipeline: input,
@@ -1290,28 +1366,40 @@ export async function extractStagedCardArtifact(
     return { reused: true, artifact: existing, paths };
   }
 
+  const responseContract = createExtractionResponseContract(input.defaults.summaryMaxChars);
   const context = decorateContext(
     input,
-    buildExtractStageContext({
-      bookId: input.bookId,
-      windowId: input.window.windowId,
-      chapterRange: input.window.chapterRange,
-      chapterTitles: input.window.chapterTitles,
-      currentDate: input.now().slice(0, 10),
-      templateId: input.template.templateId,
-      outputFileName: input.template.outputFileName,
-      promptProfile: input.template.promptProfile,
-      rawNovelText: input.window.rawNovelText,
-      summaryTargetChars: input.defaults.summaryTargetChars,
-      budgetChars: input.defaults.modelInteractionMaxChars
-    })
+    usesV2PromptContract(input)
+      ? buildExtractStageContextV2({
+          chapterRange: input.window.chapterRange,
+          chapterTitles: input.window.chapterTitles,
+          currentDate: input.now().slice(0, 10),
+          templateFullText: input.template.templateFullText,
+          rawNovelText: input.window.rawNovelText,
+          summaryTargetChars: input.defaults.summaryTargetChars,
+          outputContract: toV2JsonOutputContract(responseContract),
+          budgetChars: input.defaults.modelInteractionMaxChars
+        })
+      : buildExtractStageContext({
+          bookId: input.bookId,
+          windowId: input.window.windowId,
+          chapterRange: input.window.chapterRange,
+          chapterTitles: input.window.chapterTitles,
+          currentDate: input.now().slice(0, 10),
+          templateId: input.template.templateId,
+          outputFileName: input.template.outputFileName,
+          promptProfile: input.template.promptProfile,
+          rawNovelText: input.window.rawNovelText,
+          summaryTargetChars: input.defaults.summaryTargetChars,
+          budgetChars: input.defaults.modelInteractionMaxChars
+        })
   );
   const createdAt = input.now();
   const artifact = await parseStructuredWithRepair({
     pipeline: input,
     sourceStage: "extract",
     initialContext: context,
-    contract: createExtractionResponseContract(input.defaults.summaryMaxChars),
+    contract: responseContract,
     validate: (value) =>
       createStagedCardFile(
         {
@@ -1350,13 +1438,19 @@ async function matchCandidate(
 ): Promise<MatchResponse> {
   const context = decorateContext(
     input,
-    buildMatchStageContext({
-      outputFileName: input.template.outputFileName,
-      indexHash: hashJson(index),
-      candidate,
-      indexCards: indexPromptCards(index),
-      budgetChars: input.defaults.modelInteractionMaxChars
-    }),
+    usesV2PromptContract(input)
+      ? buildMatchStageContextV2({
+          candidate,
+          indexCards: indexPromptCards(index),
+          budgetChars: input.defaults.modelInteractionMaxChars
+        })
+      : buildMatchStageContext({
+          outputFileName: input.template.outputFileName,
+          indexHash: hashJson(index),
+          candidate,
+          indexCards: indexPromptCards(index),
+          budgetChars: input.defaults.modelInteractionMaxChars
+        }),
     { candidateId: candidate.candidateId }
   );
   const allowedToolNames = stageTools(input, "match");
@@ -1856,35 +1950,62 @@ function createFieldBatchMergeContext(input: {
 }): StagedStageContext {
   return decorateContext(
     input.pipeline,
-    buildFieldBatchMergeStageContext({
-      outputFileName: input.pipeline.template.outputFileName,
-      reportHash: input.reportHash,
-      indexHash: hashJson(input.index),
-      candidate: input.candidate,
-      matchedCards: input.matched.map((card) => ({
-        cardId: card.cardId,
-        cardName: card.cardName,
-        cardHash: card.cardHash,
-        summary: input.index.cards.find((item) => item.cardId === card.cardId)?.summary ?? ""
-      })),
-      fieldManifest: input.fieldManifest.map((field) => ({
-        fieldId: field.fieldId,
-        ...(field.cardId ? { targetCardId: field.cardId } : {}),
-        matchedCardIds: [...field.targetCardIds],
-        fieldName: field.fieldName,
-        source: field.source,
-        charCount: field.charCount,
-        status: field.status
-      })),
-      completedBatches: [...input.completedBatches],
-      batchId: input.batchId,
-      batchOrdinal: input.batchOrdinal,
-      totalBatchCount: input.totalBatchCount,
-      fields: [...input.fields],
-      templateRules: input.pipeline.template.mergeRules,
-      summaryTargetChars: input.pipeline.defaults.summaryTargetChars,
-      budgetChars: input.pipeline.defaults.modelInteractionMaxChars
-    }),
+    usesV2PromptContract(input.pipeline)
+      ? buildFieldBatchMergeStageContextV2({
+          candidate: input.candidate,
+          matchedCards: input.matched.map((card) => ({
+            cardId: card.cardId,
+            cardName: card.cardName,
+            cardHash: card.cardHash,
+            summary: input.index.cards.find((item) => item.cardId === card.cardId)?.summary ?? ""
+          })),
+          fieldManifest: input.fieldManifest.map((field) => ({
+            fieldId: field.fieldId,
+            ...(field.cardId ? { targetCardId: field.cardId } : {}),
+            matchedCardIds: [...field.targetCardIds],
+            fieldName: field.fieldName,
+            source: field.source,
+            charCount: field.charCount,
+            status: field.status
+          })),
+          completedBatches: [...input.completedBatches],
+          batchId: input.batchId,
+          batchOrdinal: input.batchOrdinal,
+          totalBatchCount: input.totalBatchCount,
+          fields: [...input.fields],
+          templateFullText: input.pipeline.template.templateFullText,
+          summaryTargetChars: input.pipeline.defaults.summaryTargetChars,
+          budgetChars: input.pipeline.defaults.modelInteractionMaxChars
+        })
+      : buildFieldBatchMergeStageContext({
+          outputFileName: input.pipeline.template.outputFileName,
+          reportHash: input.reportHash,
+          indexHash: hashJson(input.index),
+          candidate: input.candidate,
+          matchedCards: input.matched.map((card) => ({
+            cardId: card.cardId,
+            cardName: card.cardName,
+            cardHash: card.cardHash,
+            summary: input.index.cards.find((item) => item.cardId === card.cardId)?.summary ?? ""
+          })),
+          fieldManifest: input.fieldManifest.map((field) => ({
+            fieldId: field.fieldId,
+            ...(field.cardId ? { targetCardId: field.cardId } : {}),
+            matchedCardIds: [...field.targetCardIds],
+            fieldName: field.fieldName,
+            source: field.source,
+            charCount: field.charCount,
+            status: field.status
+          })),
+          completedBatches: [...input.completedBatches],
+          batchId: input.batchId,
+          batchOrdinal: input.batchOrdinal,
+          totalBatchCount: input.totalBatchCount,
+          fields: [...input.fields],
+          templateRules: input.pipeline.template.mergeRules,
+          summaryTargetChars: input.pipeline.defaults.summaryTargetChars,
+          budgetChars: input.pipeline.defaults.modelInteractionMaxChars
+        }),
     {
       candidateId: input.candidate.candidateId,
       mergeMode: "field_batch",
@@ -1998,22 +2119,36 @@ async function mergeWholeCard(input: {
   const matched = currentMatchedCards(input.pipeline, input.candidateState.matchedCardIds ?? [], content);
   const context = decorateContext(
     input.pipeline,
-    buildWholeCardMergeStageContext({
-      outputFileName: input.pipeline.template.outputFileName,
-      reportHash: parsed.reportHash,
-      indexHash: hashJson(input.index),
-      candidate: input.candidate,
-      matchedCards: matched.map((card) => ({
-        cardId: card.cardId,
-        cardName: card.cardName,
-        cardHash: card.cardHash,
-        summary: input.index.cards.find((item) => item.cardId === card.cardId)?.summary ?? "",
-        cardMarkdown: card.cardMarkdown
-      })),
-      templateRules: input.pipeline.template.mergeRules,
-      summaryTargetChars: input.pipeline.defaults.summaryTargetChars,
-      budgetChars: input.pipeline.defaults.modelInteractionMaxChars
-    }),
+    usesV2PromptContract(input.pipeline)
+      ? buildWholeCardMergeStageContextV2({
+          candidate: input.candidate,
+          matchedCards: matched.map((card) => ({
+            cardId: card.cardId,
+            cardName: card.cardName,
+            cardHash: card.cardHash,
+            summary: input.index.cards.find((item) => item.cardId === card.cardId)?.summary ?? "",
+            cardMarkdown: card.cardMarkdown
+          })),
+          templateFullText: input.pipeline.template.templateFullText,
+          summaryTargetChars: input.pipeline.defaults.summaryTargetChars,
+          budgetChars: input.pipeline.defaults.modelInteractionMaxChars
+        })
+      : buildWholeCardMergeStageContext({
+          outputFileName: input.pipeline.template.outputFileName,
+          reportHash: parsed.reportHash,
+          indexHash: hashJson(input.index),
+          candidate: input.candidate,
+          matchedCards: matched.map((card) => ({
+            cardId: card.cardId,
+            cardName: card.cardName,
+            cardHash: card.cardHash,
+            summary: input.index.cards.find((item) => item.cardId === card.cardId)?.summary ?? "",
+            cardMarkdown: card.cardMarkdown
+          })),
+          templateRules: input.pipeline.template.mergeRules,
+          summaryTargetChars: input.pipeline.defaults.summaryTargetChars,
+          budgetChars: input.pipeline.defaults.modelInteractionMaxChars
+        }),
     {
       candidateId: input.candidate.candidateId,
       mergeMode: "whole_card",
@@ -2103,17 +2238,30 @@ async function finalizeFieldSummaries(input: {
     const old = input.index.cards.find((item) => item.cardId === cardId);
     const context = decorateContext(
       input.pipeline,
-      buildIndexSummaryReevaluationStageContext({
-        outputFileName: input.pipeline.template.outputFileName,
-        reportHash: parsed.reportHash,
-        cardId,
-        cardName: card.cardName,
-        previousSummary: old?.summary,
-        candidateSummary: input.candidate.summary,
-        cardChangeSummaries,
-        summaryTargetChars: input.pipeline.defaults.summaryTargetChars,
-        budgetChars: input.pipeline.defaults.modelInteractionMaxChars
-      }),
+      usesV2PromptContract(input.pipeline)
+        ? buildIndexSummaryReevaluationStageContextV2({
+            cardId,
+            cardName: card.cardName,
+            previousSummary: old?.summary,
+            candidateSummary: input.candidate.summary,
+            cardChangeSummaries,
+            summaryTargetChars: input.pipeline.defaults.summaryTargetChars,
+            outputContract: toV2JsonOutputContract(
+              createSummaryResponseContract(input.pipeline.defaults.summaryMaxChars)
+            ),
+            budgetChars: input.pipeline.defaults.modelInteractionMaxChars
+          })
+        : buildIndexSummaryReevaluationStageContext({
+            outputFileName: input.pipeline.template.outputFileName,
+            reportHash: parsed.reportHash,
+            cardId,
+            cardName: card.cardName,
+            previousSummary: old?.summary,
+            candidateSummary: input.candidate.summary,
+            cardChangeSummaries,
+            summaryTargetChars: input.pipeline.defaults.summaryTargetChars,
+            budgetChars: input.pipeline.defaults.modelInteractionMaxChars
+          }),
       { candidateId: input.candidate.candidateId, matchedCardIds: [cardId] }
     );
     const request: ReportCardIndexSummaryRequest = {
@@ -2419,22 +2567,31 @@ function selectMergeMode(
     reportRelativePath: input.reportRelativePath,
     boundaryProfile: boundaryProfile(input)
   });
-  const context = buildWholeCardMergeStageContext({
-    outputFileName: input.template.outputFileName,
-    reportHash: parsed.reportHash,
-    indexHash: hashJson(index),
-    candidate,
-    matchedCards: matched.map((card) => ({
-      cardId: card.cardId,
-      cardName: card.cardName,
-      cardHash: card.cardHash,
-      summary: index.cards.find((item) => item.cardId === card.cardId)?.summary ?? "",
-      cardMarkdown: card.cardMarkdown
-    })),
-    templateRules: input.template.mergeRules,
-    summaryTargetChars: input.defaults.summaryTargetChars,
-    budgetChars: input.defaults.modelInteractionMaxChars
-  });
+  const matchedCards = matched.map((card) => ({
+    cardId: card.cardId,
+    cardName: card.cardName,
+    cardHash: card.cardHash,
+    summary: index.cards.find((item) => item.cardId === card.cardId)?.summary ?? "",
+    cardMarkdown: card.cardMarkdown
+  }));
+  const context = usesV2PromptContract(input)
+    ? buildWholeCardMergeStageContextV2({
+        candidate,
+        matchedCards,
+        templateFullText: input.template.templateFullText,
+        summaryTargetChars: input.defaults.summaryTargetChars,
+        budgetChars: input.defaults.modelInteractionMaxChars
+      })
+    : buildWholeCardMergeStageContext({
+        outputFileName: input.template.outputFileName,
+        reportHash: parsed.reportHash,
+        indexHash: hashJson(index),
+        candidate,
+        matchedCards,
+        templateRules: input.template.mergeRules,
+        summaryTargetChars: input.defaults.summaryTargetChars,
+        budgetChars: input.defaults.modelInteractionMaxChars
+      });
   const prepared = withResolvedInteractionBudget(input, decorateContext(input, context));
   const decision = decideMergeContextMode({
     wholeCardInteractionChars: prepared.manifest.interactionChars,
