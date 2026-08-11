@@ -2,9 +2,11 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import {
+  DEFAULT_STAGED_PROMPT_CONTRACT_VERSION,
   getBuiltInTemplates,
   getDefaultConfig,
   getTaskStatusConfig,
+  type StagedPromptContractVersion,
   type TaskAction,
   type TemplateGroupFallbackStrategy,
   type NovelExtractorConfig
@@ -12,7 +14,6 @@ import {
 import type { Book, Clock, IdGenerator, Project, ReportAsset } from "@novel-extractor/domain";
 import { toTaskStatus, type JobStatus } from "@novel-extractor/domain/job";
 import {
-  ExtractionRulesError,
   generateExtractionRules,
   type GenerateExtractionRulesResult,
   type TemplateGroupRulesSnapshot,
@@ -121,6 +122,17 @@ export interface P0IpcHandlersOptions {
 
 const TASK_STATUS_CONFIG = getTaskStatusConfig();
 const RULES_FILE_NAME = "提取规则.md";
+const RULES_TEMPLATE_SNAPSHOT_FILE_NAME = "templates.snapshot.json";
+const RULES_TEMPLATE_SNAPSHOT_VERSION = 1;
+const REQUIRED_RULES_SNAPSHOT_SECTIONS = [
+  "## 通用抽取规则",
+  "## 模板路由规则",
+  "## 模板组快照",
+  "## 路由失败策略",
+  "## 路由模型返回格式",
+  "## 写入规则",
+  "## 跳过已提取策略"
+] as const;
 const JOB_ID_COLLISION_RETRY_LIMIT = 50;
 const JOB_TIMING_DEFAULTS = getDefaultConfig().jobTimingDefaults;
 
@@ -200,6 +212,278 @@ function normalizeTemplateName(name: string): string {
 
 function normalizeTemplateBody(body: string): string {
   return body.normalize("NFC");
+}
+
+function rulesTemplateSnapshotAbsolutePath(projectRoot: string, jobId: string): string {
+  return path.join(projectRoot, "runs", jobId, "rules", RULES_TEMPLATE_SNAPSHOT_FILE_NAME);
+}
+
+function frozenTemplateSnapshotIdentity(input: {
+  promptContractVersion: StagedPromptContractVersion;
+  templates: readonly TemplateDto[];
+}): {
+  promptContractVersion: StagedPromptContractVersion;
+  templateContentHashes: Record<string, string>;
+  templates: readonly TemplateDto[];
+} {
+  return {
+    promptContractVersion: input.promptContractVersion,
+    templateContentHashes: Object.fromEntries(
+      input.templates.map((template) => [template.id, sha256(template.body)])
+    ),
+    templates: input.templates
+  };
+}
+
+function toFrozenTemplateSnapshotDocument(input: {
+  promptContractVersion: StagedPromptContractVersion;
+  templates: readonly TemplateDto[];
+}): string {
+  const identity = frozenTemplateSnapshotIdentity(input);
+  return `${JSON.stringify(
+    {
+      version: RULES_TEMPLATE_SNAPSHOT_VERSION,
+      ...identity,
+      snapshotHash: sha256(stableJson(identity))
+    },
+    null,
+    2
+  )}\n`;
+}
+
+function parseFrozenTemplateSnapshotDocument(input: {
+  content: string;
+  expectedTemplateIds: readonly string[];
+  expectedPromptContractVersion: StagedPromptContractVersion;
+}): TemplateDto[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(input.content) as unknown;
+  } catch (error) {
+    throw new Error(
+      `运行级模板快照格式无效：${error instanceof Error ? error.message : String(error)}`
+    );
+  }
+
+  if (!parsed || typeof parsed !== "object") {
+    throw new Error("运行级模板快照格式无效：缺少对象内容");
+  }
+
+  const document = parsed as {
+    version?: unknown;
+    promptContractVersion?: unknown;
+    templateContentHashes?: unknown;
+    templates?: unknown;
+    snapshotHash?: unknown;
+  };
+  if (
+    document.version !== RULES_TEMPLATE_SNAPSHOT_VERSION ||
+    document.promptContractVersion !== input.expectedPromptContractVersion ||
+    !document.templateContentHashes ||
+    typeof document.templateContentHashes !== "object" ||
+    Array.isArray(document.templateContentHashes) ||
+    !Array.isArray(document.templates) ||
+    typeof document.snapshotHash !== "string"
+  ) {
+    throw new Error("运行级模板快照格式无效：版本或模板列表不匹配");
+  }
+
+  const templates = document.templates.map((template, index) => {
+    if (!template || typeof template !== "object") {
+      throw new Error(`运行级模板快照格式无效：第 ${index + 1} 个模板不是对象`);
+    }
+    const candidate = template as Partial<TemplateDto>;
+    if (
+      typeof candidate.id !== "string" ||
+      typeof candidate.name !== "string" ||
+      typeof candidate.fileName !== "string" ||
+      typeof candidate.body !== "string" ||
+      (candidate.scope !== "global" && candidate.scope !== "project") ||
+      typeof candidate.createdAt !== "string" ||
+      typeof candidate.updatedAt !== "string"
+    ) {
+      throw new Error(`运行级模板快照格式无效：第 ${index + 1} 个模板字段不完整`);
+    }
+    if (candidate.scope === "project" && typeof candidate.projectId !== "string") {
+      throw new Error(`运行级模板快照格式无效：第 ${index + 1} 个项目模板缺少项目 ID`);
+    }
+    return candidate as TemplateDto;
+  });
+
+  const expectedIds = [...input.expectedTemplateIds];
+  if (
+    templates.length !== expectedIds.length ||
+    new Set(templates.map((template) => template.id)).size !== templates.length ||
+    expectedIds.some((templateId) => !templates.some((template) => template.id === templateId))
+  ) {
+    throw new Error("运行级模板快照与任务选中的模板不一致");
+  }
+
+  const templatesById = new Map(templates.map((template) => [template.id, template]));
+  const orderedTemplates = expectedIds.map((templateId) => templatesById.get(templateId)!);
+  const identity = frozenTemplateSnapshotIdentity({
+    promptContractVersion: input.expectedPromptContractVersion,
+    templates: orderedTemplates
+  });
+  if (
+    stableJson(document.templateContentHashes) !== stableJson(identity.templateContentHashes) ||
+    document.snapshotHash !== sha256(stableJson(identity))
+  ) {
+    throw new Error("运行级模板快照格式无效：模板正文 Hash 不匹配");
+  }
+  return orderedTemplates;
+}
+
+function parseLegacyTemplatesFromRulesSnapshot(input: {
+  content: string;
+  expectedTemplateIds: readonly string[];
+  fallbackTemplates: readonly TemplateDto[];
+  projectId: string;
+  snapshotCreatedAt: string;
+}): TemplateDto[] {
+  const fallbackById = new Map(input.fallbackTemplates.map((template) => [template.id, template]));
+  const normalized = input.content.replace(/\r\n?/gu, "\n");
+  const templateSectionStart = normalized.indexOf("## 模板组快照\n");
+  const templateSectionEnd = normalized.indexOf("\n## 路由失败策略\n", templateSectionStart);
+  const templateSection =
+    templateSectionStart === -1
+      ? ""
+      : normalized.slice(
+          templateSectionStart + "## 模板组快照\n".length,
+          templateSectionEnd === -1 ? undefined : templateSectionEnd
+        );
+  const blocks = templateSection.split(/^#### /mu).slice(1);
+  const templatesById = new Map<string, TemplateDto>();
+
+  for (const entry of blocks) {
+    const blockSeparator = entry.indexOf("\n\n");
+    if (blockSeparator === -1) {
+      continue;
+    }
+    const templateName = entry.slice(0, blockSeparator).trim();
+    const block = entry.slice(blockSeparator + 2);
+    const templateId = /^- templateId: ([^\n]*)$/mu.exec(block)?.[1]?.trim();
+    const outputFileName = /^- outputFileName: ([^\n]*)$/mu.exec(block)?.[1]?.trim();
+    const bodyStart = block.indexOf("- templateBody:\n");
+    if (!templateId || !outputFileName || bodyStart === -1) {
+      continue;
+    }
+
+    const indentedLines = block.slice(bodyStart + "- templateBody:\n".length).split("\n");
+    const bodyLines: string[] = [];
+    for (const line of indentedLines) {
+      if (!line.startsWith("    ")) {
+        break;
+      }
+      bodyLines.push(line.slice(4));
+    }
+    const fallback = fallbackById.get(templateId);
+    templatesById.set(templateId, {
+      id: templateId,
+      scope: fallback?.scope ?? "project",
+      ...(fallback?.scope === "project" || fallback === undefined
+        ? { projectId: fallback?.projectId ?? input.projectId }
+        : {}),
+      name: templateName,
+      fileName: outputFileName,
+      body: bodyLines.join("\n"),
+      createdAt: fallback?.createdAt ?? input.snapshotCreatedAt,
+      updatedAt: fallback?.updatedAt ?? input.snapshotCreatedAt
+    });
+  }
+
+  if (input.expectedTemplateIds.some((templateId) => !templatesById.has(templateId))) {
+    throw new Error("运行级规则快照缺少无法恢复的冻结模板");
+  }
+
+  return input.expectedTemplateIds.map((templateId) => templatesById.get(templateId)!);
+}
+
+async function writeFrozenTemplatesSnapshot(input: {
+  absolutePath: string;
+  promptContractVersion: StagedPromptContractVersion;
+  templates: readonly TemplateDto[];
+}): Promise<void> {
+  await writeTextAtomically(
+    input.absolutePath,
+    toFrozenTemplateSnapshotDocument({
+      promptContractVersion: input.promptContractVersion,
+      templates: input.templates
+    })
+  );
+}
+
+async function readFrozenTemplatesSnapshot(input: {
+  absolutePath: string;
+  expectedTemplateIds: readonly string[];
+  expectedPromptContractVersion: StagedPromptContractVersion;
+}): Promise<TemplateDto[] | undefined> {
+  try {
+    const content = await fs.readFile(input.absolutePath, "utf8");
+    return parseFrozenTemplateSnapshotDocument({
+      content,
+      expectedTemplateIds: input.expectedTemplateIds,
+      expectedPromptContractVersion: input.expectedPromptContractVersion
+    });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw error;
+    }
+    return undefined;
+  }
+}
+
+function assertRulesSnapshotMatchesFrozenTemplates(input: {
+  content: string;
+  projectId: string;
+  snapshotCreatedAt: string;
+  templates: readonly TemplateDto[];
+}): void {
+  const topLevelSections = input.content
+    .replace(/\r\n?/gu, "\n")
+    .split("\n")
+    .filter((line) => line.startsWith("## "));
+  if (stableJson(topLevelSections) !== stableJson(REQUIRED_RULES_SNAPSHOT_SECTIONS)) {
+    throw new Error("运行级规则快照缺少必要章节或章节顺序无效");
+  }
+
+  const restored = parseLegacyTemplatesFromRulesSnapshot({
+    content: input.content,
+    expectedTemplateIds: input.templates.map((template) => template.id),
+    fallbackTemplates: input.templates,
+    projectId: input.projectId,
+    snapshotCreatedAt: input.snapshotCreatedAt
+  });
+  for (const [index, template] of input.templates.entries()) {
+    const fromRules = restored[index]!;
+    const normalizedBody = template.body.replace(/\r\n?/gu, "\n").trimEnd();
+    if (
+      fromRules.id !== template.id ||
+      fromRules.name !== template.name ||
+      fromRules.fileName !== template.fileName ||
+      fromRules.body !== normalizedBody
+    ) {
+      throw new Error(`运行级规则快照与冻结模板不一致：${template.id}`);
+    }
+  }
+}
+
+async function writeTextAtomically(absolutePath: string, content: string): Promise<void> {
+  const tempPath = `${absolutePath}.${process.pid}.${Date.now()}.${Math.random()
+    .toString(36)
+    .slice(2)}.tmp`;
+  let tempWritten = false;
+  try {
+    await fs.mkdir(path.dirname(absolutePath), { recursive: true });
+    await fs.writeFile(tempPath, content, "utf8");
+    tempWritten = true;
+    await fs.rename(tempPath, absolutePath);
+  } catch (error) {
+    if (tempWritten) {
+      await fs.unlink(tempPath).catch(() => undefined);
+    }
+    throw error;
+  }
 }
 
 function createBuiltInTemplateDtos(now: string): TemplateDto[] {
@@ -1199,7 +1483,68 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
     const book = requireBook(job.bookId);
     const project = await ensureProject(book.projectId);
     const extractionRuleDefaults = getDefaultConfig().extractionRuleDefaults;
-    const templates = await resolveJobTemplates(job);
+    const rulesSnapshotPath = ["runs", job.id, "rules", RULES_FILE_NAME].join("/");
+    const rulesLatestPath = ["rules", RULES_FILE_NAME].join("/");
+    const snapshotRulesAbsolutePath = path.join(
+      project.rootPath,
+      "runs",
+      job.id,
+      "rules",
+      RULES_FILE_NAME
+    );
+    const latestRulesAbsolutePath = path.join(project.rootPath, "rules", RULES_FILE_NAME);
+    const templateSnapshotAbsolutePath = rulesTemplateSnapshotAbsolutePath(project.rootPath, job.id);
+    let snapshotRules: string | undefined;
+    try {
+      snapshotRules = await fs.readFile(snapshotRulesAbsolutePath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw error;
+      }
+    }
+
+    const exactFrozenTemplates = await readFrozenTemplatesSnapshot({
+      absolutePath: templateSnapshotAbsolutePath,
+      expectedTemplateIds: job.input.templateIds,
+      expectedPromptContractVersion: job.promptContractVersion
+    });
+    let templates: TemplateDto[];
+    let replaceCorruptedRulesSnapshot = false;
+    if (exactFrozenTemplates) {
+      templates = exactFrozenTemplates;
+      if (snapshotRules !== undefined) {
+        try {
+          assertRulesSnapshotMatchesFrozenTemplates({
+            content: snapshotRules,
+            projectId: project.id,
+            snapshotCreatedAt: job.createdAt,
+            templates
+          });
+        } catch {
+          snapshotRules = undefined;
+          replaceCorruptedRulesSnapshot = true;
+        }
+      }
+    } else if (snapshotRules !== undefined) {
+      if (job.promptContractVersion === "staged-prompt-v2") {
+        throw new Error("v2 运行级规则快照缺少精确模板快照，拒绝有损恢复");
+      }
+      templates = parseLegacyTemplatesFromRulesSnapshot({
+        content: snapshotRules,
+        expectedTemplateIds: job.input.templateIds,
+        fallbackTemplates: await resolveJobTemplatesForInputSummary(job),
+        projectId: project.id,
+        snapshotCreatedAt: job.createdAt
+      });
+    } else {
+      templates = await resolveJobTemplates(job);
+      await writeFrozenTemplatesSnapshot({
+        absolutePath: templateSnapshotAbsolutePath,
+        promptContractVersion: job.promptContractVersion,
+        templates
+      });
+    }
+
     const ruleSnapshots = buildRuleSnapshots(
       templates,
       extractionRuleDefaults.templateGroupFallbackStrategy,
@@ -1228,45 +1573,33 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
       rulesSnapshotPath: rulesResult.rulesSnapshotPath,
       rulesSnapshotAbsolutePath: path.join(project.rootPath, rulesResult.rulesSnapshotPath),
       rulesLatestAbsolutePath: path.join(project.rootPath, rulesResult.rulesLatestPath),
-      templates,
+      templates: [...templates],
       windowsManifestPath: windowsResult.manifestPath,
       windowsRoot: windowsResult.windowsRoot
     });
 
-    try {
-      const rulesResult = await generateExtractionRules({
-        projectRoot: project.rootPath,
-        jobId: job.id,
-        bookId: book.id,
-        bookDisplayName: book.displayName,
-        templates: ruleSnapshots.templates,
-        groups: ruleSnapshots.groups,
-        routeFailurePolicy: { ...extractionRuleDefaults.routeFailurePolicy },
-        ruleSections: {
-          commonExtractionRules: [...extractionRuleDefaults.ruleSections.commonExtractionRules],
-          writeRules: [...extractionRuleDefaults.ruleSections.writeRules],
-          skipAlreadyExtractedRules: [...extractionRuleDefaults.ruleSections.skipAlreadyExtractedRules]
-        },
-        generatedAt: clock.now()
-      });
-      return createArtifacts(runtimeWindows, rulesResult);
-    } catch (error) {
-      if (error instanceof ExtractionRulesError && error.code === "SNAPSHOT_ALREADY_EXISTS") {
-        const rulesSnapshotPath = ["runs", job.id, "rules", RULES_FILE_NAME].join("/");
-        const rulesLatestPath = ["rules", RULES_FILE_NAME].join("/");
-        const snapshotRulesPath = path.join(project.rootPath, "runs", job.id, "rules", RULES_FILE_NAME);
-        const latestRulesPath = path.join(project.rootPath, "rules", RULES_FILE_NAME);
-        const snapshotRules = await fs.readFile(snapshotRulesPath, "utf8");
-
-        await fs.mkdir(path.dirname(latestRulesPath), { recursive: true });
-        await fs.writeFile(latestRulesPath, snapshotRules, "utf8");
-        return createArtifacts(runtimeWindows, {
-          rulesLatestPath,
-          rulesSnapshotPath
-        });
-      }
-      throw error;
+    if (snapshotRules !== undefined) {
+      await writeTextAtomically(latestRulesAbsolutePath, snapshotRules);
+      return createArtifacts(runtimeWindows, { rulesLatestPath, rulesSnapshotPath });
     }
+
+    const rulesResult = await generateExtractionRules({
+      projectRoot: project.rootPath,
+      jobId: job.id,
+      bookId: book.id,
+      bookDisplayName: book.displayName,
+      templates: ruleSnapshots.templates,
+      groups: ruleSnapshots.groups,
+      routeFailurePolicy: { ...extractionRuleDefaults.routeFailurePolicy },
+      ruleSections: {
+        commonExtractionRules: [...extractionRuleDefaults.ruleSections.commonExtractionRules],
+        writeRules: [...extractionRuleDefaults.ruleSections.writeRules],
+        skipAlreadyExtractedRules: [...extractionRuleDefaults.ruleSections.skipAlreadyExtractedRules]
+      },
+      generatedAt: clock.now(),
+      snapshotWriteMode: replaceCorruptedRulesSnapshot ? "replace-corrupted" : "create"
+    });
+    return createArtifacts(runtimeWindows, rulesResult);
   }
 
   function requireBook(bookId: string): Book {
@@ -2222,6 +2555,7 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
         id: await createUniqueJobId(project.rootPath),
         bookId: book.id,
         flowVersion: initialJobFlowVersion,
+        promptContractVersion: DEFAULT_STAGED_PROMPT_CONTRACT_VERSION,
         status: "created",
         progressText: `进度：0/${totalWindowCount} 模板窗口`,
         progress: {

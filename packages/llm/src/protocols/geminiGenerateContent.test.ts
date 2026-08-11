@@ -1,7 +1,50 @@
 import { describe, expect, it } from "vitest";
 import { geminiGenerateContentAdapter } from "./geminiGenerateContent";
+import type { ToolChoice } from "./types";
+
+const toolChoiceCases: Array<[string, ToolChoice, unknown]> = [
+  ["auto", "auto", { functionCallingConfig: { mode: "AUTO" } }],
+  ["none", "none", { functionCallingConfig: { mode: "NONE" } }],
+  ["required", "required", { functionCallingConfig: { mode: "ANY" } }],
+  [
+    "named",
+    { name: "wait" },
+    { functionCallingConfig: { mode: "ANY", allowedFunctionNames: ["wait"] } },
+  ],
+];
 
 describe("geminiGenerateContentAdapter", () => {
+  it.each(toolChoiceCases)("maps %s tool choice to Gemini functionCallingConfig", (_label, toolChoice, expected) => {
+    const body = geminiGenerateContentAdapter.buildBody({
+      modelId: "gemini-test",
+      messages: [{ role: "user", content: "处理窗口" }],
+      providerOptions: {},
+      tools: [
+        {
+          name: "wait",
+          description: "等待后台任务。",
+          inputSchema: { type: "object" },
+        },
+      ],
+      toolChoice,
+    });
+
+    expect(body).toMatchObject({ toolConfig: expected });
+  });
+
+  it("omits tools and toolConfig when the tool list is empty", () => {
+    const body = geminiGenerateContentAdapter.buildBody({
+      modelId: "gemini-test",
+      messages: [{ role: "user", content: "处理窗口" }],
+      providerOptions: {},
+      tools: [],
+      toolChoice: "required",
+    });
+
+    expect(body).not.toHaveProperty("tools");
+    expect(body).not.toHaveProperty("toolConfig");
+  });
+
   it("uses the Gemini GenerateContent api format and model path", () => {
     expect(geminiGenerateContentAdapter.apiFormat).toBe("gemini_generate_content");
     expect(geminiGenerateContentAdapter.path({

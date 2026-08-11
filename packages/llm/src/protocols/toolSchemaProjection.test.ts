@@ -142,6 +142,59 @@ describe("projectToolSchema", () => {
     });
   });
 
+  it("preserves staged array and string bounds in every supported tool-schema projection", () => {
+    const stagedSchema: JsonObject = {
+      type: "object",
+      properties: {
+        changes: {
+          type: "array",
+          minItems: 1,
+          maxItems: 2,
+          uniqueItems: true,
+          items: {
+            type: "string",
+            minLength: 1,
+            maxLength: 300
+          }
+        }
+      },
+      required: ["changes"],
+      additionalProperties: false
+    };
+
+    for (const target of ["openai", "anthropic", "bedrock"] as const) {
+      expect(projectToolSchema(target, stagedSchema)).toMatchObject({
+        type: "object",
+        required: ["changes"],
+        properties: {
+          changes: {
+            type: "array",
+            minItems: 1,
+            maxItems: 2,
+            uniqueItems: true,
+            items: { type: "string", minLength: 1, maxLength: 300 }
+          }
+        }
+      });
+    }
+
+    const gemini = projectToolSchema("gemini", stagedSchema);
+    expect(gemini).toMatchObject({
+      type: "object",
+      required: ["changes"],
+      properties: {
+        changes: {
+          type: "array",
+          minItems: 1,
+          maxItems: 2,
+          items: { type: "string", minLength: 1, maxLength: 300 }
+        }
+      }
+    });
+    const geminiChanges = (gemini.properties as Record<string, Record<string, unknown>>).changes;
+    expect(geminiChanges).not.toHaveProperty("uniqueItems");
+  });
+
   it("cleans Gemini-incompatible schema shapes while preserving compatible intent", () => {
     const projected = projectToolSchema("gemini", {
       type: "object",

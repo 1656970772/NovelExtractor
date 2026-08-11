@@ -1,7 +1,62 @@
 import { describe, expect, it } from "vitest";
 import { bedrockConverseAdapter } from "./bedrockConverse";
+import type { ToolChoice } from "./types";
+
+const toolChoiceCases: Array<[string, ToolChoice, unknown]> = [
+  ["auto", "auto", { auto: {} }],
+  ["required", "required", { any: {} }],
+  ["named", { name: "multi_edit" }, { tool: { name: "multi_edit" } }],
+];
 
 describe("bedrockConverseAdapter", () => {
+  it.each(toolChoiceCases)("maps %s tool choice to Bedrock Converse", (_label, toolChoice, expected) => {
+    const body = bedrockConverseAdapter.buildBody({
+      modelId: "anthropic.claude-test",
+      messages: [{ role: "user", content: "处理窗口" }],
+      providerOptions: {},
+      tools: [
+        {
+          name: "multi_edit",
+          description: "应用编辑。",
+          inputSchema: { type: "object" },
+        },
+      ],
+      toolChoice,
+    });
+
+    expect(body).toMatchObject({ toolConfig: { toolChoice: expected } });
+  });
+
+  it("disables callable tools for none because Bedrock has no native none choice", () => {
+    const body = bedrockConverseAdapter.buildBody({
+      modelId: "anthropic.claude-test",
+      messages: [{ role: "user", content: "处理窗口" }],
+      providerOptions: {},
+      tools: [
+        {
+          name: "multi_edit",
+          description: "应用编辑。",
+          inputSchema: { type: "object" },
+        },
+      ],
+      toolChoice: "none",
+    });
+
+    expect(body).not.toHaveProperty("toolConfig");
+  });
+
+  it("omits an unfulfillable choice when the tool list is empty", () => {
+    const body = bedrockConverseAdapter.buildBody({
+      modelId: "anthropic.claude-test",
+      messages: [{ role: "user", content: "处理窗口" }],
+      providerOptions: {},
+      tools: [],
+      toolChoice: "required",
+    });
+
+    expect(body).not.toHaveProperty("toolConfig");
+  });
+
   it("builds the model-specific Converse path", () => {
     expect(
       bedrockConverseAdapter.path({

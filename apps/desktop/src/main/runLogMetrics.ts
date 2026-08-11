@@ -12,6 +12,7 @@ export type RunLogMetrics = {
   fullReportReadCount: number;
   windowTextReferenceCount: number;
   expandedToolSchemaCount: number;
+  systemMessageChars: number;
   fullLogBytes: number;
 };
 
@@ -255,33 +256,31 @@ function isReportReadPath(value: string): boolean {
   return normalized.includes("/reports/") || normalized.startsWith("reports/") || (!normalized.includes("/") && baseName.endsWith(".md"));
 }
 
-function countExpandedToolSchemaDescriptions(logText: string): number {
-  let promptCount = 0;
-  let providerBodyCount = 0;
-  let requestLines: string[] = [];
-  let requestBlock: "Prompt" | "ProviderBody" | undefined;
+type ModelRequestLogBlock = {
+  kind: "Prompt" | "ProviderBody";
+  lines: string[];
+};
+
+function collectModelRequestLogBlocks(logText: string): ModelRequestLogBlock[] {
+  const blocks: ModelRequestLogBlock[] = [];
+  let current: ModelRequestLogBlock | undefined;
 
   const flush = () => {
-    if (requestBlock === "Prompt") {
-      promptCount += countPromptToolSchemaDescriptions(requestLines);
+    if (current) {
+      blocks.push(current);
+      current = undefined;
     }
-    if (requestBlock === "ProviderBody") {
-      providerBodyCount += countProviderBodyToolDescriptions(requestLines);
-    }
-    requestLines = [];
-    requestBlock = undefined;
   };
 
   for (const line of logText.split(/\r?\n/u)) {
-    if (/^\[[^\]\r\n]+\]\[大模型请求\]\[Prompt\]/u.test(line)) {
+    const promptHeader = /^\[[^\]\r\n]+\]\[大模型请求\]\[Prompt\]/u.test(line);
+    const providerBodyHeader = /^\[[^\]\r\n]+\]\[大模型请求\]\[ProviderBody\]/u.test(line);
+    if (promptHeader || providerBodyHeader) {
       flush();
-      requestBlock = "Prompt";
-      continue;
-    }
-
-    if (/^\[[^\]\r\n]+\]\[大模型请求\]\[ProviderBody\]/u.test(line)) {
-      flush();
-      requestBlock = "ProviderBody";
+      current = {
+        kind: providerBodyHeader ? "ProviderBody" : "Prompt",
+        lines: []
+      };
       continue;
     }
 
@@ -290,13 +289,148 @@ function countExpandedToolSchemaDescriptions(logText: string): number {
       continue;
     }
 
-    if (requestBlock) {
-      requestLines.push(line);
-    }
+    current?.lines.push(line);
   }
 
   flush();
+  return blocks;
+}
 
+function leadingIndent(line: string): number {
+  return line.match(/^\s*/u)?.[0].length ?? 0;
+}
+
+type RenderedStringField = {
+  value: string;
+  nextIndex: number;
+};
+
+function readRenderedStringField(
+  lines: readonly string[],
+  startIndex: number,
+  fieldIndent: number,
+  fieldName: string
+): RenderedStringField | undefined {
+  for (let index = startIndex; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (line.trim() === "") {
+      continue;
+    }
+
+    const indent = leadingIndent(line);
+    if (indent < fieldIndent) {
+      return undefined;
+    }
+    if (indent > fieldIndent) {
+      continue;
+    }
+
+    const trimmed = line.trim();
+    const separatorIndex = trimmed.indexOf(":");
+    if (separatorIndex < 0 || trimmed.slice(0, separatorIndex) !== fieldName) {
+      return undefined;
+    }
+
+    const rawValue = trimmed.slice(separatorIndex + 1).replace(/^\s/u, "");
+    if (rawValue !== "" && !/^[|>][+-]?\d*$/u.test(rawValue)) {
+      return { value: rawValue, nextIndex: index + 1 };
+    }
+
+    const valueLines: string[] = [];
+    let nextIndex = index + 1;
+    for (; nextIndex < lines.length; nextIndex += 1) {
+      const valueLine = lines[nextIndex];
+      if (valueLine.trim() === "") {
+        if (leadingIndent(valueLine) <= fieldIndent) {
+          break;
+        }
+        valueLines.push("");
+        continue;
+      }
+
+      if (leadingIndent(valueLine) <= fieldIndent) {
+        break;
+      }
+      valueLines.push(valueLine.slice(Math.min(valueLine.length, fieldIndent + 2)));
+    }
+
+    return { value: valueLines.join("\n"), nextIndex };
+  }
+
+  return undefined;
+}
+
+function systemRoleIndent(line: string): number | undefined {
+  const match = line.match(/^(\s*)role:\s*["']?([^"']+?)["']?\s*$/u);
+  if (!match || match[2].trim() !== "system") {
+    return undefined;
+  }
+
+  return match[1].length;
+}
+
+function countUnicodeCharacters(value: string): number {
+  return Array.from(value).length;
+}
+
+function countSystemMessageCharsInBlock(lines: readonly string[]): number {
+  let systemMessageChars = 0;
+  let hasRoleBasedSystemMessage = false;
+
+  for (let index = 0; index < lines.length; index += 1) {
+    const roleIndent = systemRoleIndent(lines[index]);
+    if (roleIndent === undefined) {
+      continue;
+    }
+
+    const content = readRenderedStringField(lines, index + 1, roleIndent, "content");
+    if (!content) {
+      continue;
+    }
+
+    hasRoleBasedSystemMessage = true;
+    systemMessageChars += countUnicodeCharacters(content.value);
+  }
+
+  if (hasRoleBasedSystemMessage) {
+    return systemMessageChars;
+  }
+
+  let nativeSystemChars = 0;
+  for (let index = 0; index < lines.length; index += 1) {
+    const trimmed = lines[index].trim();
+    const fieldMatch = trimmed.match(/^(system|systemInstruction|instructions):/u);
+    if (!fieldMatch) {
+      continue;
+    }
+
+    const fieldIndent = leadingIndent(lines[index]);
+    const field = readRenderedStringField(lines, index, fieldIndent, fieldMatch[1]);
+    if (field) {
+      nativeSystemChars += countUnicodeCharacters(field.value);
+    }
+  }
+
+  return nativeSystemChars;
+}
+
+function countSystemMessageChars(logText: string): number {
+  const blocks = collectModelRequestLogBlocks(logText);
+  const providerBlocks = blocks.filter((block) => block.kind === "ProviderBody");
+  const selectedBlocks = providerBlocks.length > 0
+    ? providerBlocks
+    : blocks.filter((block) => block.kind === "Prompt");
+  return selectedBlocks.reduce((total, block) => total + countSystemMessageCharsInBlock(block.lines), 0);
+}
+
+function countExpandedToolSchemaDescriptions(logText: string): number {
+  const blocks = collectModelRequestLogBlocks(logText);
+  const promptCount = blocks
+    .filter((block) => block.kind === "Prompt")
+    .reduce((total, block) => total + countPromptToolSchemaDescriptions(block.lines), 0);
+  const providerBodyCount = blocks
+    .filter((block) => block.kind === "ProviderBody")
+    .reduce((total, block) => total + countProviderBodyToolDescriptions(block.lines), 0);
   return providerBodyCount > 0 ? providerBodyCount : promptCount;
 }
 
@@ -443,6 +577,7 @@ export function parseRunLogMetrics(logText: string): RunLogMetrics {
     fullReportReadCount: countFullReportReads(logText),
     windowTextReferenceCount: countMatches(logText, /\[窗口原文见\s+[^\]\r\n]+\]/gu),
     expandedToolSchemaCount: countExpandedToolSchemaDescriptions(logText),
+    systemMessageChars: countSystemMessageChars(logText),
     fullLogBytes: Buffer.byteLength(logText, "utf8")
   };
 }

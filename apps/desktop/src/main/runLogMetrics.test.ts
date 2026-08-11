@@ -64,6 +64,52 @@ classification: recoverable_by_model
     expect(metrics.fullLogBytes).toBe(Buffer.byteLength(sampleLogText, "utf8"));
   });
 
+  it("counts System message characters separately from tool Schema characters", () => {
+    const systemText = "独立 System 规则🙂";
+    const userText = "用户消息不属于 System";
+    const toolSchemaText = "工具 Schema 很长，不能算进 System 消息字符";
+    const metrics = parseRunLogMetrics(`[2026-07-03 10:00:00][大模型请求][ProviderBody]
+messages:
+  -
+    role: system
+    content: ${systemText}
+  -
+    role: user
+    content: ${userText}
+tools:
+  -
+    name: read_report_excerpt
+    description: ${toolSchemaText}
+    parameters:
+      type: object
+      properties:
+        query:
+          type: string
+          description: 工具参数说明也不能算进 System 消息字符`);
+
+    expect(metrics.systemMessageChars).toBe(Array.from(systemText).length);
+    expect(metrics.systemMessageChars).not.toBe(
+      Array.from(`${systemText}${toolSchemaText}工具参数说明也不能算进 System 消息字符`).length
+    );
+    expect(metrics.expandedToolSchemaCount).toBe(1);
+  });
+
+  it("counts provider-native System text when no role-based System message is present", () => {
+    const systemText = "Provider 原生 System 规则";
+    const metrics = parseRunLogMetrics(`[2026-07-03 10:00:00][大模型请求][ProviderBody]
+providerBody:
+  system: ${systemText}
+  tools:
+    -
+      name: read_file
+      description: 工具说明不属于 System
+      inputSchema:
+        type: object`);
+
+    expect(metrics.systemMessageChars).toBe(Array.from(systemText).length);
+    expect(metrics.expandedToolSchemaCount).toBe(1);
+  });
+
   it("does not count compact parameter schema descriptions as expanded tool schemas", () => {
     const currentCompactLogText = `[2026-07-03 10:00:00][大模型请求][Prompt]
 tools:

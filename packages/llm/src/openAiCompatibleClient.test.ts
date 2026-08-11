@@ -135,6 +135,47 @@ describe("OpenAiCompatibleClient", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it("passes a named tool choice through the unified client into the provider body", async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      expect(JSON.parse(String(init?.body))).toMatchObject({
+        tools: [
+          {
+            type: "function",
+            function: { name: "record_pill" },
+          },
+        ],
+        tool_choice: {
+          type: "function",
+          function: { name: "record_pill" },
+        },
+      });
+
+      return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    const client = new OpenAiCompatibleClient(
+      createProvider(),
+      { resolveApiKey: async () => "sk-tool-choice-secret" },
+      { fetch: fetchMock },
+    );
+
+    await client.chatCompletion({
+      providerId: "deepseek-user",
+      modelId: "novel-analysis",
+      messages: [{ role: "user", content: "处理丹药" }],
+      tools: [
+        {
+          name: "record_pill",
+          description: "记录丹药信息。",
+          inputSchema: { type: "object" },
+        },
+      ],
+      toolChoice: { name: "record_pill" },
+    });
+  });
+
   it("exposes the prepared provider-native request body before sending", async () => {
     const snapshots: unknown[] = [];
     const events: string[] = [];

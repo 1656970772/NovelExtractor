@@ -236,7 +236,7 @@ describe("P0 tool registry", () => {
     expect(skipTool?.parameters).toEqual({
       type: "object",
       properties: {
-        reason: { type: "string", description: expect.any(String) }
+        reason: { type: "string", minLength: 1, description: expect.any(String) }
       },
       required: ["reason"],
       additionalProperties: false
@@ -296,6 +296,69 @@ describe("P0 tool registry", () => {
     });
 
     expect(JSON.stringify(tools)).not.toContain("应控制在 300 个 Unicode 字符以内");
+  });
+
+  it("makes staged-card tool semantics explicit without freezing request-scoped IDs", () => {
+    const tools = Object.fromEntries(
+      getEnabledTools([
+        "submit_match_result",
+        "apply_whole_card_changes",
+        "apply_field_batch_changes",
+        "skip_report_card_changes"
+      ]).map((tool) => [tool.name, tool])
+    ) as Record<string, { description: string; parameters: any }>;
+
+    for (const name of Object.keys(tools)) {
+      expect(tools[name]?.description).not.toMatch(/staged-card-v\d+/u);
+      expect(JSON.stringify(tools[name])).not.toMatch(/staged-card-v\d+/u);
+    }
+
+    const matchSchema = tools.submit_match_result.parameters;
+    expect(matchSchema.properties.result).toMatchObject({
+      type: "string",
+      enum: ["new", "matched", "uncertain"]
+    });
+    expect(matchSchema.properties.matchedCardIds).toMatchObject({
+      type: "array",
+      uniqueItems: true,
+      items: { type: "string", minLength: 1 }
+    });
+    expect(matchSchema.properties.reason).toMatchObject({ type: "string", minLength: 1 });
+
+    const wholeSchema = tools.apply_whole_card_changes.parameters;
+    const wholeChange = wholeSchema.properties.changes.items;
+    expect(wholeSchema.properties.changes).toMatchObject({ type: "array", minItems: 1 });
+    expect(wholeChange.properties.targetCardId).toMatchObject({ type: "string", minLength: 1 });
+    expect(wholeChange.properties.content).toMatchObject({ type: "string", minLength: 1 });
+    expect(wholeChange.properties.content.description).toContain("完整单卡 Markdown");
+    expect(wholeChange.properties.content.description).toContain("受保护的卡片标题");
+    expect(wholeChange.properties.content.description).toContain("不能只提交变更片段");
+
+    const fieldSchema = tools.apply_field_batch_changes.parameters;
+    const fieldChange = fieldSchema.properties.changes.items;
+    const fieldSummary = fieldSchema.properties.cardChangeSummaries.items;
+    expect(fieldSchema.properties.changes).toMatchObject({ type: "array", minItems: 1 });
+    expect(fieldSchema.properties.cardChangeSummaries).toMatchObject({ type: "array", minItems: 1 });
+    expect(fieldChange.properties.targetCardId).toMatchObject({ type: "string", minLength: 1 });
+    expect(fieldChange.properties.fieldId).toMatchObject({ type: "string", minLength: 1 });
+    expect(fieldChange.properties.content).toMatchObject({ type: "string", minLength: 1 });
+    expect(fieldChange.properties.content.description).toContain("完整、未截断的字段块");
+    expect(fieldChange.properties.content.description).toContain("不得只提交增量片段");
+    expect(fieldSummary.properties.targetCardId).toMatchObject({ type: "string", minLength: 1 });
+    expect(fieldSummary.properties.summary).toMatchObject({ type: "string", minLength: 1 });
+
+    const skipSchema = tools.skip_report_card_changes.parameters;
+    expect(skipSchema.properties.reason).toMatchObject({ type: "string", minLength: 1 });
+
+    for (const schema of [
+      matchSchema.properties.matchedCardIds.items,
+      wholeChange.properties.targetCardId,
+      fieldChange.properties.targetCardId,
+      fieldChange.properties.fieldId,
+      fieldSummary.properties.targetCardId
+    ]) {
+      expect(schema).not.toHaveProperty("enum");
+    }
   });
 
   it("reports nested array schema violations with stable paths", () => {

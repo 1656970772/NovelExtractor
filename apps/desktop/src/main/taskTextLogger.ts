@@ -215,6 +215,57 @@ export function serializeStagedModelRequestForTaskLog(
   };
 }
 
+function asLogRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function formatSimpleAuditValue(value: unknown): string | undefined {
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+    return String(value);
+  }
+
+  return undefined;
+}
+
+function summarizeStagedContextManifestForSimpleLog(
+  tags: readonly string[],
+  value: unknown
+): string | undefined {
+  if (tags[0] !== "大模型请求" || tags[1] !== "上下文清单") {
+    return undefined;
+  }
+
+  const manifest = asLogRecord(asLogRecord(value)?.contextManifest);
+  if (!manifest) {
+    return undefined;
+  }
+
+  const fields: Array<[string, string]> = [];
+  const appendField = (label: string, key: string) => {
+    const formatted = formatSimpleAuditValue(manifest[key]);
+    if (formatted !== undefined) {
+      fields.push([label, formatted]);
+    }
+  };
+
+  appendField("阶段", "stage");
+  appendField("Prompt合同版本", "promptContractVersion");
+  appendField("Prompt流程", "promptKind");
+  appendField("System Hash", "systemPromptHash");
+  appendField("Payload协议版本", "payloadProtocolVersion");
+  appendField("模板正文 Hash", "templateContentHash");
+  appendField("模板字符数", "templateChars");
+  appendField("模板放置", "templatePlacement");
+
+  if (fields.length === 0) {
+    return "上下文清单：已记录";
+  }
+
+  return `上下文清单：${fields.map(([label, fieldValue]) => `${label}=${fieldValue}`).join("，")}`;
+}
+
 function serializeMessagesForTaskLog(input: {
   messages: readonly ChatCompletionMessage[];
   windowFileName: string;
@@ -489,11 +540,13 @@ function renderTaskLogSimpleLine(input: {
   timestamp: string;
   value: unknown;
 }): string {
-  const summarized = summarizeTaskLogEntry({
-    tags: input.tags,
-    timestamp: toElapsedTimestamp(input.createdAt, input.timestamp),
-    value: input.value
-  });
+  const summarized =
+    summarizeStagedContextManifestForSimpleLog(input.tags, input.value) ??
+    summarizeTaskLogEntry({
+      tags: input.tags,
+      timestamp: toElapsedTimestamp(input.createdAt, input.timestamp),
+      value: input.value
+    });
   return `${redactTaskLogText(summarized, input.secrets)}\n`;
 }
 

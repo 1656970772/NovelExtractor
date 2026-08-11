@@ -2,11 +2,13 @@ import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import {
+  STAGED_PROMPT_CONFIGURATION_VERSION,
   STAGED_CARD_FLOW_VERSION,
   getDefaultConfig,
   getProviderPresets,
   type ExtractionFlowVersion,
-  type StagedCardBoundaryProfile
+  type StagedCardBoundaryProfile,
+  type StagedPromptContractVersion
 } from "@novel-extractor/config";
 import type { Book, Clock, IdGenerator, Project, ReportAsset } from "@novel-extractor/domain";
 import {
@@ -35,6 +37,7 @@ import {
   type CredentialStore as LlmCredentialStore,
   type FetchLike,
   type PreparedChatCompletionRequest,
+  type ToolChoice,
   type ToolDefinition
 } from "@novel-extractor/llm";
 import type { RuntimeWindowManifest, RuntimeWindowManifestWindow } from "@novel-extractor/extraction/runtimeWindows";
@@ -110,6 +113,7 @@ interface WindowRunJobInput {
    * the only supported staged flow at the service boundary.
    */
   flowVersion?: ExtractionFlowVersion;
+  promptContractVersion?: StagedPromptContractVersion;
   input: {
     modelId: string;
     modelSelectionMode?: "explicit" | "auto";
@@ -120,6 +124,12 @@ interface WindowRunJobInput {
     templateBatchSize: number;
     templateIds: string[];
   };
+}
+
+function resolvePromptContractVersion(
+  job: Pick<WindowRunJobInput, "promptContractVersion">
+): StagedPromptContractVersion {
+  return job.promptContractVersion ?? "staged-prompt-v1";
 }
 
 export interface WindowRunArtifacts {
@@ -269,6 +279,7 @@ interface RuntimeChatClient {
   chatCompletion(input: {
     messages: ChatCompletionMessage[];
     tools: ToolDefinition[];
+    toolChoice?: ToolChoice;
     beforeCandidateAttempt?: () => void | Promise<void>;
     onRequestPrepared?: (snapshot: PreparedChatCompletionRequest) => void | Promise<void>;
     onTokenPlanWait?: (delayMs: number) => void | Promise<void>;
@@ -359,6 +370,10 @@ function createTemplatePromptHash(template: TemplateDto): string {
       })
     )
     .digest("hex");
+}
+
+function createTemplateContentHash(template: TemplateDto): string {
+  return createHash("sha256").update(template.body).digest("hex");
 }
 
 function toFormalReportFileName(templateFileName: string): string {
@@ -489,23 +504,58 @@ function resolveFlowVersion(job: WindowRunJobInput): ExtractionFlowVersion {
   return job.flowVersion ?? STAGED_CARD_FLOW_VERSION;
 }
 
-function createStagedRulesSemanticHash(baseHash: string): string {
-  return sha256Json({
-    baseHash,
-    flowVersion: STAGED_CARD_FLOW_VERSION,
-    stagePromptRules: STAGED_CARD_COVERAGE_HASH_COMPATIBILITY_PROMPT_CONTRACT,
-    stagedCardFlowDefaults: STAGED_CARD_COVERAGE_HASH_COMPATIBILITY_DEFAULTS
-  });
+function createStagedRulesSemanticHash(
+  baseHash: string,
+  promptContractVersion: StagedPromptContractVersion,
+  templateContentHash?: string
+): string {
+  switch (promptContractVersion) {
+    case "staged-prompt-v1":
+      return sha256Json({
+        baseHash,
+        flowVersion: STAGED_CARD_FLOW_VERSION,
+        stagePromptRules: STAGED_CARD_COVERAGE_HASH_COMPATIBILITY_PROMPT_CONTRACT,
+        stagedCardFlowDefaults: STAGED_CARD_COVERAGE_HASH_COMPATIBILITY_DEFAULTS
+      });
+    case "staged-prompt-v2":
+      if (!templateContentHash) {
+        throw new Error("staged-prompt-v2 requires a template content hash");
+      }
+      return sha256Json({
+        baseHash,
+        flowVersion: STAGED_CARD_FLOW_VERSION,
+        promptContractVersion,
+        promptConfigurationVersion: STAGED_PROMPT_CONFIGURATION_VERSION,
+        templatePlacement: "system_full_text",
+        templateContentHash,
+        stagePromptRules: STAGED_CARD_COVERAGE_HASH_COMPATIBILITY_PROMPT_CONTRACT,
+        stagedCardFlowDefaults: STAGED_CARD_COVERAGE_HASH_COMPATIBILITY_DEFAULTS
+      });
+    default:
+      return assertNeverPromptContractVersion(promptContractVersion);
+  }
+}
+
+function assertNeverPromptContractVersion(value: never): never {
+  throw new Error(`unsupported staged prompt contract version: ${String(value)}`);
 }
 
 function createRulesSemanticHashForFlow(input: {
   createBaseHash: (templates: readonly TemplateDto[], flowVersion?: string) => string;
   flowVersion: string;
+  promptContractVersion?: StagedPromptContractVersion;
   templates: readonly TemplateDto[];
 }): string {
   const baseHash = input.createBaseHash(input.templates, input.flowVersion);
+  const promptContractVersion = input.promptContractVersion ?? "staged-prompt-v1";
   return input.flowVersion === STAGED_CARD_FLOW_VERSION
-    ? createStagedRulesSemanticHash(baseHash)
+    ? createStagedRulesSemanticHash(
+        baseHash,
+        promptContractVersion,
+        promptContractVersion === "staged-prompt-v2"
+          ? createTemplateContentHash(input.templates[0]!)
+          : undefined
+      )
     : baseHash;
 }
 
@@ -1183,6 +1233,12 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         `staged ${request.stage} stage received a tool list outside the configured whitelist`
       );
     }
+    const expectedToolChoice: ToolChoice = request.toolNames.length === 0 ? "none" : "required";
+    if (request.toolChoice !== expectedToolChoice) {
+      throw new Error(
+        `staged ${request.stage} stage received toolChoice outside the configured stage policy`
+      );
+    }
     return getEnabledToolDefinitions(
       [...request.toolNames],
       STAGED_CARD_TOOL_SCHEMA_OPTIONS
@@ -1284,6 +1340,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
               completion = await input.chatClient.chatCompletion({
                 messages: request.context.messages,
                 tools: toolDefinitions,
+                toolChoice: request.toolChoice,
                 beforeCandidateAttempt: () => {
                   const currentBudget = resolveStagedContextBudget(input.chatClient.contextWindowTokens());
                   const toolSchemaChars = toolDefinitions.length === 0
@@ -1757,6 +1814,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
               modelId: currentCandidate.modelId,
               messages: chatInput.messages,
               tools: chatInput.tools,
+              toolChoice: chatInput.toolChoice,
               onRequestPrepared: chatInput.onRequestPrepared
             });
             if (
@@ -1847,6 +1905,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         createRulesSemanticHashForFlow({
           createBaseHash: createRulesHash,
           flowVersion,
+          promptContractVersion: resolvePromptContractVersion(input.job),
           templates: [template]
         })
       ])
@@ -2540,16 +2599,19 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
           throw abort;
         }
 
-      const promptProfile = buildTemplatePromptProfile({
-        defaults: TEMPLATE_PROMPT_PROFILE_DEFAULTS,
-        template: {
-          id: template.id,
-          name: template.name,
-          fileName: template.fileName,
-          body: template.body
-        },
-        templateHash: createTemplatePromptHash(template)
-      });
+      const promptContractVersion = resolvePromptContractVersion(input.job);
+      const promptProfile = promptContractVersion === "staged-prompt-v1"
+        ? buildTemplatePromptProfile({
+            defaults: TEMPLATE_PROMPT_PROFILE_DEFAULTS,
+            template: {
+              id: template.id,
+              name: template.name,
+              fileName: template.fileName,
+              body: template.body
+            },
+            templateHash: createTemplatePromptHash(template)
+          })
+        : undefined;
       const reportPath = path.join(reportRelativeRoot, template.fileName);
       const reportRelativePath = path.relative(input.artifacts.project.rootPath, reportPath).replace(/\\/gu, "/");
       const rulesSemanticHash = input.batchContext.rulesSemanticHashByTemplateId.get(template.id);
@@ -2582,7 +2644,8 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
       activeModelAdapter = modelAdapter;
       let didRegisterReport = false;
       const reportLockKey = `${input.artifacts.book.id}\u001f${template.fileName}`;
-      const pipelineInput: StagedCardPipelineInput = {
+       const pipelineInput: StagedCardPipelineInput = {
+        promptContractVersion,
         projectRoot: input.artifacts.project.rootPath,
         jobId: input.job.id,
         bookId: input.artifacts.book.id,
@@ -2597,8 +2660,9 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
           templateId: template.id,
           templateHash: createTemplatePromptHash(template),
           outputFileName: template.fileName,
-          promptProfile: renderTemplatePromptProfileCard(promptProfile),
-          mergeRules: promptProfile.body,
+          templateFullText: template.body,
+          promptProfile: promptProfile === undefined ? "" : renderTemplatePromptProfileCard(promptProfile),
+          mergeRules: promptProfile?.body ?? "",
           boundaryProfile: resolveStagedBoundaryProfile(template.fileName)
         },
         reportRelativePath,
@@ -2952,16 +3016,19 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
             if (!rulesSemanticHash) {
               throw new Error(`Missing rules semantic hash for template ${template.id}`);
             }
-            const promptProfile = buildTemplatePromptProfile({
-              defaults: TEMPLATE_PROMPT_PROFILE_DEFAULTS,
-              template: {
-                id: template.id,
-                name: template.name,
-                fileName: template.fileName,
-                body: template.body
-              },
-              templateHash: createTemplatePromptHash(template)
-            });
+            const promptContractVersion = resolvePromptContractVersion(job);
+            const promptProfile = promptContractVersion === "staged-prompt-v1"
+              ? buildTemplatePromptProfile({
+                  defaults: TEMPLATE_PROMPT_PROFILE_DEFAULTS,
+                  template: {
+                    id: template.id,
+                    name: template.name,
+                    fileName: template.fileName,
+                    body: template.body
+                  },
+                  templateHash: createTemplatePromptHash(template)
+                })
+              : undefined;
             const reportPath = path.join(toReportsRoot(batchArtifacts), template.fileName);
             const reportRelativePath = path
               .relative(batchArtifacts.project.rootPath, reportPath)
@@ -2992,6 +3059,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
             });
             try {
               const result = await ensureStagedCardReportIndex({
+                promptContractVersion,
                 projectRoot: batchArtifacts.project.rootPath,
                 jobId: job.id,
                 bookId: batchArtifacts.book.id,
@@ -3010,8 +3078,9 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
                   templateId: template.id,
                   templateHash: createTemplatePromptHash(template),
                   outputFileName: template.fileName,
-                  promptProfile: renderTemplatePromptProfileCard(promptProfile),
-                  mergeRules: promptProfile.body,
+                  templateFullText: template.body,
+                  promptProfile: promptProfile === undefined ? "" : renderTemplatePromptProfileCard(promptProfile),
+                  mergeRules: promptProfile?.body ?? "",
                   boundaryProfile: resolveStagedBoundaryProfile(template.fileName)
                 },
                 reportRelativePath,

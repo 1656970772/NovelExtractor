@@ -2,9 +2,12 @@ import type { ProviderApiFormat } from "@novel-extractor/config";
 import type {
   ChatCompletionMessage,
   NormalizedUsage,
+  ToolChoice,
   ToolCall
 } from "../openAiCompatibleClient";
 import type { ToolDefinition } from "../toolDefinition";
+
+export type { ToolChoice } from "../openAiCompatibleClient";
 
 export type LlmProtocolApiFormat =
   | ProviderApiFormat
@@ -21,6 +24,7 @@ export interface BuildProtocolBodyInput {
   modelId: string;
   messages: ChatCompletionMessage[];
   tools: ToolDefinition[];
+  toolChoice?: ToolChoice;
   providerOptions: Record<string, unknown>;
 }
 

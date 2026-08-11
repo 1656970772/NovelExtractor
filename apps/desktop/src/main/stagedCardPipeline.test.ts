@@ -116,6 +116,7 @@ function baseInput(input: {
   estimatedCharsPerToken?: number;
 }): StagedCardPipelineInput {
   return {
+    promptContractVersion: "staged-prompt-v1",
     projectRoot: input.projectRoot,
     jobId: "job-1",
     bookId: "book-1",
@@ -130,6 +131,7 @@ function baseInput(input: {
       templateId: "character-card",
       templateHash: "template-hash-1",
       outputFileName: "[报告]角色卡.md",
+      templateFullText: "# 角色卡模板\n\n- 身份\n- 关系\n",
       promptProfile: "角色卡模板字段：身份、关系。",
       mergeRules: "保留旧事实，仅按当前候选补充或修正。"
     },
@@ -206,6 +208,38 @@ async function writeReport(root: string, content: string): Promise<void> {
 }
 
 describe("stagedCardPipeline", () => {
+  it("routes v2 extraction through the full-template System envelope", async () => {
+    const projectRoot = await createProjectRoot();
+    const { model, requests } = createModel(() => ({
+      content: JSON.stringify({ cards: [candidate("韩立")] })
+    }));
+    const input = baseInput({ projectRoot, model });
+    input.promptContractVersion = "staged-prompt-v2";
+
+    await extractStagedCardArtifact(input);
+
+    const request = requests[0]!.request;
+    const systemPrompt = request.context.messages[0]?.content ?? "";
+    const payload = JSON.parse(request.context.messages[1]?.content ?? "{}") as {
+      protocolVersion?: string;
+      instruction?: { stage?: string; outputContract?: { kind?: string } };
+      data?: { rawNovelText?: string };
+    };
+    expect(systemPrompt).toContain(input.template.templateFullText);
+    expect(JSON.stringify(payload)).not.toContain(input.template.templateFullText);
+    expect(payload).toMatchObject({
+      protocolVersion: "staged-prompt-v2",
+      instruction: { stage: "extract", outputContract: { kind: "json" } },
+      data: { rawNovelText: input.window.rawNovelText }
+    });
+    expect(request.toolChoice).toBe("none");
+    expect(request.context.manifest).toMatchObject({
+      promptContractVersion: "staged-prompt-v2",
+      promptKind: "extract",
+      templatePlacement: "system_full_text"
+    });
+  });
+
   it("extracts all candidates in one tool-free request and persists one validated intermediate file", async () => {
     const projectRoot = await createProjectRoot();
     const { model, requests } = createModel((request) => {
@@ -816,19 +850,27 @@ describe("stagedCardPipeline", () => {
       throw new Error(`unexpected ${request.stage}`);
     });
 
-    const result = await runStagedCardPipeline(
-      baseInput({
-        projectRoot,
-        model,
-        defaults: stagedDefaults({ maxStructuredCorrectionRounds: 4 })
-      })
-    );
+    const input = baseInput({
+      projectRoot,
+      model,
+      defaults: stagedDefaults({ maxStructuredCorrectionRounds: 4 })
+    });
+    input.promptContractVersion = "staged-prompt-v2";
+    const result = await runStagedCardPipeline(input);
 
     const matchRequests = requests.filter((request) => request.stage === "match");
     expect(result.status).toBe("completed");
     expect(matchRequests).toHaveLength(5);
     expect(matchRequests.every((request) => request.toolNames.length === 1)).toBe(true);
     expect(matchRequests.every((request) => request.toolNames[0] === "submit_match_result")).toBe(true);
+    expect(matchRequests.every((request) => request.request.toolChoice === "required")).toBe(true);
+    expect(
+      new Set(
+        matchRequests.map(
+          (request) => request.request.context.messages.find((message) => message.role === "system")?.content
+        )
+      ).size
+    ).toBe(1);
     expect(matchRequests[1]?.body).toContain("TOOL_CALL_MISSING");
     expect(matchRequests[2]?.body).toContain("TOOL_CALL_COUNT_INVALID");
     expect(matchRequests[3]?.body).toContain("TOOL_NOT_ALLOWED");

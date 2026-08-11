@@ -5,6 +5,7 @@ import {
   buildIndexStageContext,
   buildIndexSummaryReevaluationStageContext,
   buildMatchStageContext,
+  buildToolCallCorrectionStageContext,
   buildWholeCardMergeStageContext,
   decideMergeContextMode
 } from "./stagedCardPrompts";
@@ -124,6 +125,36 @@ describe("staged card prompt contexts", () => {
       candidateId: candidate.candidateId,
       enabledTools: ["submit_match_result"]
     });
+  });
+
+  it("keeps the v1 missing-tool correction payload on the legacy shape", () => {
+    const previousContext = buildMatchStageContext({
+      outputFileName: "[报告]角色卡.md",
+      indexHash: "index-hash",
+      candidate,
+      indexCards
+    });
+    const corrected = buildToolCallCorrectionStageContext({
+      previousContext,
+      assistantContent: "错误地没有调用工具。",
+      toolCalls: [],
+      errorCode: "TOOL_CALL_MISSING",
+      errorMessage: "match must call one configured tool",
+      parameterRules: { allowedTools: ["submit_match_result"] }
+    });
+
+    const correctionPayload = JSON.parse(corrected.messages.at(-1)?.content ?? "{}") as {
+      ok?: boolean;
+      errorCode?: string;
+      protocolVersion?: string;
+      data?: unknown;
+    };
+    expect(correctionPayload).toMatchObject({
+      ok: false,
+      errorCode: "TOOL_CALL_MISSING"
+    });
+    expect(correctionPayload.protocolVersion).toBeUndefined();
+    expect(correctionPayload.data).toBeUndefined();
   });
 
   it("builds whole-card merge context with host-bound metadata and dedicated apply-or-skip tools", () => {

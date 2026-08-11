@@ -37,6 +37,7 @@ function createRunningJob(): ProjectRuntimeJobRecord {
     id: "job-1",
     bookId: "book-1",
     flowVersion: "staged-card-v1",
+    promptContractVersion: "staged-prompt-v2",
     status: "running",
     progressText: "进度：1/4",
     tokenText: "Token 100 / 缓存命中率 75.00%",
@@ -249,6 +250,40 @@ describe("project runtime store", () => {
       jobs: ProjectRuntimeJobRecord[];
     };
     expect(persisted.jobs[0].flowVersion).toBe("staged-card-v1");
+  });
+
+  it("migrates persisted jobs without a prompt contract version to v1", async () => {
+    const filePath = path.join(tempRoot, "state", "project-runtime.json");
+    const legacyJob = {
+      ...createRunningJob(),
+      status: "completed"
+    } as ProjectRuntimeJobRecord;
+    delete (legacyJob as Partial<ProjectRuntimeJobRecord>).promptContractVersion;
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    await fs.writeFile(
+      filePath,
+      `${JSON.stringify(
+        {
+          schemaVersion: 1,
+          books: [],
+          jobs: [legacyJob],
+          reports: [],
+          reportPathById: {}
+        },
+        null,
+        2
+      )}\n`,
+      "utf8"
+    );
+
+    const store = createFileProjectRuntimeStore({ projectRoot: tempRoot });
+    const state = await store.load();
+
+    expect(state.jobs[0].promptContractVersion).toBe("staged-prompt-v1");
+    const persisted = JSON.parse(await fs.readFile(filePath, "utf8")) as {
+      jobs: ProjectRuntimeJobRecord[];
+    };
+    expect(persisted.jobs[0].promptContractVersion).toBe("staged-prompt-v1");
   });
 
   it("migrates persisted legacy-direct jobs to the staged card flow without dropping them", async () => {

@@ -78,8 +78,8 @@ const readOnlyByTool = {
 } as const;
 
 const protocolDescriptionSnippets = {
-  apply_field_batch_changes: ["staged-card-v1", "宿主已绑定", "fieldId"],
-  apply_whole_card_changes: ["staged-card-v1", "宿主已绑定", "cardId"],
+  apply_field_batch_changes: ["字段批次", "完整字段变更", "fieldId"],
+  apply_whole_card_changes: ["已匹配正式报告卡片", "完整单卡 Markdown", "cardId"],
   bash: ["Execute a command", "return combined stdout/stderr"],
   bash_output: ["Read new output", "running/done/failed/killed"],
   edit_file: ["Replace an exact string", "old_string must occur exactly once"],
@@ -90,7 +90,7 @@ const protocolDescriptionSnippets = {
   multi_edit: ["Apply a list of edits", "atomically"],
   read_file: ["Read a text file", "pagination hints"],
   read_report_excerpt: ["卡片字段块", "cardName", "fields"],
-  skip_report_card_changes: ["staged-card-v1", "无需修改", "原因"],
+  skip_report_card_changes: ["无需修改正式报告", "非空", "原因"],
   upsert_report_section: ["字段块", "cardName", "fieldName"],
   wait: ["Block until background jobs finish", "Omit job_ids"],
   write_file: ["Write content to a file", "overwriting existing content"]

@@ -125,16 +125,16 @@ const toolReadOnly: Record<ReasonixToolName, boolean> = {
 
 const toolDescriptions: Record<ReasonixToolName, (workspace: Workspace) => string> = {
   apply_field_batch_changes: () =>
-    "提交当前 staged-card-v1 字段批次中的实际字段变更。宿主已绑定报告、候选、批次、允许字段和全部 Hash；只提交目标卡片、fieldId、完整字段内容及实际变化摘要。",
+    "提交当前字段批次中实际需要写入的完整字段变更，并为实际发生变化的正式卡片提交变化摘要。只提交目标卡片、fieldId、完整字段内容及变化摘要。",
   apply_whole_card_changes: () =>
-    "提交当前 staged-card-v1 候选对已匹配正式卡片的整卡变更。宿主已绑定报告、候选、匹配集合和全部 Hash；只提交目标 cardId、完整单卡 Markdown 和重评摘要。",
+    "提交当前候选对已匹配正式报告卡片的整卡变更。只提交目标 cardId、完整单卡 Markdown 和重评摘要；未发生变化的卡片不要提交。",
   read_file: (workspace) =>
     "Read a text file with optional line offset/limit. Output prefixes each line with its 1-based number (e.g. `   42→...`) so subsequent edit_file calls can target exact lines. Use `offset` and `limit` to page through large files; the tool reports total length and pagination hints in a trailer." +
     reportInventoryGuidance(workspace, "read_existing"),
   read_report_excerpt: () =>
     "读取本批允许报告中的卡片字段块。输入 outputFileName 和 queries，每个 query 是 cardName + fields；卡片标题为 ### 卡片名，字段行为 - 字段名：内容，字段下缩进子项会一起返回。不要整读旧报告。",
   skip_report_card_changes: () =>
-    "确认当前 staged-card-v1 整卡或字段批次无需修改正式报告。宿主已绑定当前报告和处理范围；只提交简短原因。",
+    "确认当前整卡或字段批次无需修改正式报告，并提交非空的简短原因。",
   upsert_report_section: () =>
     "按 cardName + fieldName 新增或替换 Markdown 报告字段块，也可新增整张卡片。updates[].operation 支持 add_card、add_field、replace_field；缺省为 replace_field。add_card/add_field 命中已存在卡片或字段时不会覆盖，会返回 existingContent，并提示模型基于已有内容改用 replace_field。报告不存在时 add_card/add_field 会自动创建报告文件。",
   write_file: () => "Write content to a file at the given path (overwriting existing content). Creates parent directories as needed.",
@@ -172,9 +172,13 @@ const toolSchemas: Record<ReasonixToolName, unknown> = {
         items: {
           type: "object",
           properties: {
-            targetCardId: { type: "string", description: "该字段要写入的已匹配正式卡片 ID。" },
-            fieldId: { type: "string", description: "currentBatch.fields 中对应字段的 fieldId。" },
-            content: { type: "string", description: "完整、未截断的字段块。" }
+            targetCardId: { type: "string", minLength: 1, description: "该字段要写入的已匹配正式卡片 ID。只能使用当前请求提供的目标卡片 ID。" },
+            fieldId: { type: "string", minLength: 1, description: "当前字段批次中对应字段的 fieldId。只能使用当前请求提供的字段 ID。" },
+            content: {
+              type: "string",
+              minLength: 1,
+              description: "完整、未截断的字段块；必须覆盖该字段的完整内容，不得只提交增量片段。"
+            }
           },
           required: ["targetCardId", "fieldId", "content"],
           additionalProperties: false
@@ -187,8 +191,8 @@ const toolSchemas: Record<ReasonixToolName, unknown> = {
         items: {
           type: "object",
           properties: {
-            targetCardId: { type: "string" },
-            summary: { type: "string" }
+            targetCardId: { type: "string", minLength: 1, description: "本批实际发生字段变化的正式卡片 ID。" },
+            summary: { type: "string", minLength: 1, description: "该卡片本批字段变化的非空简短摘要；长度上限由当前任务 Schema 配置。" }
           },
           required: ["targetCardId", "summary"],
           additionalProperties: false
@@ -208,9 +212,17 @@ const toolSchemas: Record<ReasonixToolName, unknown> = {
         items: {
           type: "object",
           properties: {
-            targetCardId: { type: "string", description: "要替换的已匹配正式卡片 ID。" },
-            content: { type: "string", description: "替换后的完整单卡 Markdown。" },
-            summary: { type: "string", description: "基于替换结果重评的一句话索引摘要。" }
+            targetCardId: { type: "string", minLength: 1, description: "要替换的已匹配正式卡片 ID。只能使用当前请求提供的匹配卡片 ID。" },
+            content: {
+              type: "string",
+              minLength: 1,
+              description: "替换后的完整单卡 Markdown；必须包含该卡片的完整内容，且受保护的卡片标题必须逐字保留，不能只提交变更片段。"
+            },
+            summary: {
+              type: "string",
+              minLength: 1,
+              description: "基于完整卡片替换结果重评的一句话索引摘要；长度上限由当前任务 Schema 配置。"
+            }
           },
           required: ["targetCardId", "content", "summary"],
           additionalProperties: false
@@ -265,7 +277,7 @@ const toolSchemas: Record<ReasonixToolName, unknown> = {
   skip_report_card_changes: {
     type: "object",
     properties: {
-      reason: { type: "string", description: "当前候选或字段批次无需修改正式报告的简短原因。" }
+      reason: { type: "string", minLength: 1, description: "当前候选或字段批次无需修改正式报告的非空简短原因。" }
     },
     required: ["reason"],
     additionalProperties: false

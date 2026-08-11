@@ -55,7 +55,7 @@ const MARK_NO_UPDATE_TOOL: ToolSchema = {
 const SUBMIT_MATCH_RESULT_TOOL: ToolSchema = {
   name: "submit_match_result",
   description:
-    "提交当前 staged-card-v1 候选卡片与正式报告索引的匹配结论。matched 或 uncertain 必须提交全部相关 cardId；new 的 matchedCardIds 必须为空。",
+    "提交当前候选卡片与正式报告索引的匹配结论。result 必须从 new、matched、uncertain 中选择；matched 或 uncertain 必须提交当前索引中的全部相关 cardId，new 的 matchedCardIds 必须为空数组。",
   parameters: {
     type: "object",
     properties: {
@@ -68,12 +68,12 @@ const SUBMIT_MATCH_RESULT_TOOL: ToolSchema = {
         type: "array",
         items: { type: "string", minLength: 1 },
         uniqueItems: true,
-        description: "matched 或 uncertain 时填写索引中全部相关 cardId；new 时必须为空数组。"
+        description: "当前正式报告索引中与候选卡片相关的全部 cardId；不得重复。result 为 matched 或 uncertain 时至少填写一个，result 为 new 时必须为空数组。"
       },
       reason: {
         type: "string",
         minLength: 1,
-        description: "简短说明名称、摘要和卡片内容如何支持该匹配结论。"
+        description: "非空的简短理由，说明名称、摘要和候选卡片内容如何支持该匹配结论。"
       }
     },
     required: ["result", "matchedCardIds", "reason"],

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server } from "node:http";
@@ -2181,7 +2182,7 @@ describe("P0 desktop IPC handlers", () => {
     }
   }, 20000);
 
-  it("uses compressed template prompt profiles while keeping full template bodies in rule snapshots", async () => {
+  it("puts the full template only in the v2 System while keeping full bodies in rule snapshots", async () => {
     let createdJobId = "";
     const mockServer = await startMockOpenAiServer({
       respond: () => ({
@@ -2256,20 +2257,16 @@ describe("P0 desktop IPC handlers", () => {
       await vi.waitFor(() => expect(mockServer.requests.length).toBeGreaterThanOrEqual(1));
 
       const firstRequest = mockServer.requests[0].body as { messages?: Array<{ content?: string; role?: string }> };
+      const systemPrompt = firstRequest.messages?.find((message) => message.role === "system")?.content ?? "";
       const userPrompt = firstRequest.messages?.find((message) => message.role === "user")?.content ?? "";
-      const requestPayload = JSON.parse(userPrompt) as {
-        template: { promptProfile: string };
-      };
-      const profileSection = requestPayload.template.promptProfile;
-      expect(profileSection).toContain("templateId:");
-      expect(profileSection).toContain(`outputFileName: ${template.fileName}`);
-      expect(profileSection).toContain("templateHash:");
-      expect(profileSection).toContain("条目名称");
-      expect(profileSection).toContain("禁止使用后续章节");
-      expect(profileSection).not.toContain("状态：模板");
-      expect(profileSection).not.toContain("示例事件链：韩立未来结丹成功");
-      expect(profileSection).not.toContain("参考范围：全书后续情节");
-      expect(profileSection).not.toContain("{{条目名称}}");
+      const requestPayload = JSON.parse(userPrompt) as { protocolVersion?: string };
+      expect(requestPayload.protocolVersion).toBe("staged-prompt-v2");
+      expect(systemPrompt).toContain(template.body);
+      expect(systemPrompt.split(template.body).length - 1).toBe(1);
+      expect(userPrompt).not.toContain(template.body);
+      expect(userPrompt).not.toContain("promptProfile");
+      expect(userPrompt).not.toContain("templateRules");
+      expect(userPrompt).not.toContain("mergeRules");
 
       const rulesSnapshot = await fs.readFile(
         path.join(tempRoot, "projects", "project-a", "runs", job.id, "rules", "提取规则.md"),
@@ -2286,6 +2283,195 @@ describe("P0 desktop IPC handlers", () => {
       await mockServer.close();
     }
   });
+
+  it("restores from the exact frozen template and fails closed when a v2 sidecar is missing", async () => {
+    let createdJobId = "";
+    const frozenTemplateBody = "# 冻结模板\nFROZEN_TEMPLATE_BODY_ONLY\n末尾空白保留  ";
+    const liveTemplateBody = "# 实时模板\nLIVE_TEMPLATE_BODY_MUST_NOT_APPEAR";
+    const mockServer = await startMockOpenAiServer({
+      expectedApiKey: "sk-frozen-template-mock",
+      respond: () => ({
+        body: createChatCompletionResponse({ content: "NO_UPDATE" })
+      })
+    });
+    const contract = createIpcContract();
+    const { credentialStore, apiKeyRef } = createCredentialFixture("sk-frozen-template-mock");
+    const handlers = createHandlers({
+      credentialStore,
+      providerStore: createProviderStore(
+        createProviderConfig({
+          apiKeyRef,
+          baseUrl: mockServer.baseUrl
+        })
+      )
+    });
+
+    try {
+      const book = await contract.invoke(handlers, "books:uploadTxt", {
+        projectId: "project-a",
+        filePath: utf8FixturePath,
+        displayName: "冻结模板恢复验证.txt"
+      });
+      const template = await contract.invoke(handlers, "templates:save", {
+        projectId: "project-a",
+        scope: "project",
+        name: "冻结恢复模板",
+        fileName: "冻结恢复.md",
+        body: frozenTemplateBody
+      });
+      const job = await contract.invoke(handlers, "jobs:create", {
+        bookId: book.bookId,
+        templateIds: [template.id],
+        providerConfigId: "provider-1",
+        modelId: "mock-model",
+        singleRunChapterCount: 2,
+        extractionChapterCount: 2,
+        overlapChapterCount: 1,
+        templateBatchSize: 1,
+        skipAlreadyExtracted: true
+      });
+      createdJobId = job.id;
+
+      await startJobAndWaitForTerminal(contract, handlers, job.id);
+      expect(mockServer.requests).toHaveLength(1);
+      const firstRequest = mockServer.requests[0]!.body as {
+        messages?: Array<{ content?: string; role?: string }>;
+      };
+      const firstSystem = String(firstRequest.messages?.find((message) => message.role === "system")?.content ?? "");
+      const firstUser = String(firstRequest.messages?.find((message) => message.role === "user")?.content ?? "");
+      const firstSystemHash = createHash("sha256").update(firstSystem).digest("hex");
+      expect(firstSystem.split(frozenTemplateBody).length - 1).toBe(1);
+      expect(firstUser).not.toContain(frozenTemplateBody);
+
+      // 强制重跑该窗口，避免已完成的中间产物短路模型调用；任务规则快照仍应保持不变。
+      await fs.rm(path.join(tempRoot, "projects", "project-a", "runs", job.id, "intermediate"), {
+        recursive: true,
+        force: true
+      });
+
+      await contract.invoke(handlers, "templates:save", {
+        templateId: template.id,
+        projectId: "project-a",
+        scope: "project",
+        name: "冻结恢复模板",
+        fileName: "冻结恢复.md",
+        body: liveTemplateBody
+      });
+      await contract.invoke(handlers, "templates:delete", { templateId: template.id });
+      await fs.rm(
+        path.join(tempRoot, "projects", "project-a", "runs", job.id, "rules", "提取规则.md")
+      );
+
+      await contract.invoke(handlers, "jobs:restart", { jobId: job.id });
+      await waitForJobTerminal(contract, handlers, job.id);
+      expect(mockServer.requests).toHaveLength(2);
+      const restartedRequest = mockServer.requests[1]!.body as {
+        messages?: Array<{ content?: string; role?: string }>;
+      };
+      const restartedSystem = String(
+        restartedRequest.messages?.find((message) => message.role === "system")?.content ?? ""
+      );
+      const restartedUser = String(
+        restartedRequest.messages?.find((message) => message.role === "user")?.content ?? ""
+      );
+      expect(restartedSystem.split(frozenTemplateBody).length - 1).toBe(1);
+      expect(restartedSystem).not.toContain(liveTemplateBody);
+      expect(createHash("sha256").update(restartedSystem).digest("hex")).toBe(firstSystemHash);
+      expect(restartedUser).not.toContain(frozenTemplateBody);
+      expect(restartedUser).not.toContain(liveTemplateBody);
+      expect(restartedUser).not.toContain("promptProfile");
+      expect(restartedUser).not.toContain("templateRules");
+      expect(restartedUser).not.toContain("mergeRules");
+
+      const frozenTemplateSnapshot = JSON.parse(
+        await fs.readFile(
+          path.join(tempRoot, "projects", "project-a", "runs", job.id, "rules", "templates.snapshot.json"),
+          "utf8"
+        )
+      ) as {
+        promptContractVersion: string;
+        templates: Array<{ body: string }>;
+      };
+      expect(frozenTemplateSnapshot.promptContractVersion).toBe("staged-prompt-v2");
+      expect(frozenTemplateSnapshot.templates[0]?.body).toBe(frozenTemplateBody);
+      const rebuiltRules = await fs.readFile(
+        path.join(tempRoot, "projects", "project-a", "runs", job.id, "rules", "提取规则.md"),
+        "utf8"
+      );
+      expect(rebuiltRules).toContain("FROZEN_TEMPLATE_BODY_ONLY");
+      expect(rebuiltRules).not.toContain("LIVE_TEMPLATE_BODY_MUST_NOT_APPEAR");
+
+      const runRulesPath = path.join(
+        tempRoot,
+        "projects",
+        "project-a",
+        "runs",
+        job.id,
+        "rules",
+        "提取规则.md"
+      );
+      await fs.writeFile(
+        runRulesPath,
+        rebuiltRules.slice(0, rebuiltRules.indexOf("## 路由失败策略")),
+        "utf8"
+      );
+      await fs.rm(path.join(tempRoot, "projects", "project-a", "runs", job.id, "intermediate"), {
+        recursive: true,
+        force: true
+      });
+
+      await contract.invoke(handlers, "jobs:restart", { jobId: job.id });
+      const repairedRestart = await waitForJobTerminal(contract, handlers, job.id);
+      expect(repairedRestart.status).toBe("completed");
+      expect(mockServer.requests).toHaveLength(3);
+      const repairedRequest = mockServer.requests[2]!.body as {
+        messages?: Array<{ content?: string; role?: string }>;
+      };
+      const repairedSystem = String(
+        repairedRequest.messages?.find((message) => message.role === "system")?.content ?? ""
+      );
+      expect(repairedSystem.split(frozenTemplateBody).length - 1).toBe(1);
+      expect(await fs.readFile(runRulesPath, "utf8")).toContain("FROZEN_TEMPLATE_BODY_ONLY");
+
+      const latestRulesPath = path.join(
+        tempRoot,
+        "projects",
+        "project-a",
+        "rules",
+        "提取规则.md"
+      );
+      const latestRulesBeforeRejectedRestart = await fs.readFile(latestRulesPath, "utf8");
+      await fs.rm(
+        path.join(
+          tempRoot,
+          "projects",
+          "project-a",
+          "runs",
+          job.id,
+          "rules",
+          "templates.snapshot.json"
+        )
+      );
+      await fs.rm(path.join(tempRoot, "projects", "project-a", "runs", job.id, "intermediate"), {
+        recursive: true,
+        force: true
+      });
+
+      await contract.invoke(handlers, "jobs:restart", { jobId: job.id });
+      const rejectedRestart = await waitForJobTerminal(contract, handlers, job.id);
+      expect(rejectedRestart).toMatchObject({
+        status: "failed",
+        failureReason: expect.stringContaining("拒绝有损恢复")
+      });
+      expect(mockServer.requests).toHaveLength(3);
+      expect(await fs.readFile(latestRulesPath, "utf8")).toBe(latestRulesBeforeRejectedRestart);
+    } finally {
+      if (createdJobId) {
+        await contract.invoke(handlers, "jobs:delete", { jobId: createdJobId, confirm: true }).catch(() => undefined);
+      }
+      await mockServer.close();
+    }
+  }, 20_000);
 
   it("skips model calls for covered templates when skipAlreadyExtracted is enabled", async () => {
     const mockServer = await startMockOpenAiServer({
@@ -3774,6 +3960,21 @@ describe("P0 desktop IPC handlers", () => {
 
     const job = await contract.invoke(handlers, "jobs:create", validPayload);
     expect(job.id).toBe("job-1");
+
+    const runtimePath = path.join(tempRoot, "projects", "project-a", "state", "project-runtime.json");
+    const persisted = JSON.parse(await fs.readFile(runtimePath, "utf8")) as {
+      jobs: Array<{ promptContractVersion?: string }>;
+    };
+    expect(persisted.jobs[0]?.promptContractVersion).toBe("staged-prompt-v2");
+
+    await contract.invoke(handlers, "jobs:updateRetryPolicy", {
+      jobId: job.id,
+      autoRetryOnFailure: true
+    });
+    const afterRetryPolicyUpdate = JSON.parse(await fs.readFile(runtimePath, "utf8")) as {
+      jobs: Array<{ promptContractVersion?: string }>;
+    };
+    expect(afterRetryPolicyUpdate.jobs[0]?.promptContractVersion).toBe("staged-prompt-v2");
   });
 
   it("does not reuse an existing run directory when handlers are recreated", async () => {

@@ -1,7 +1,65 @@
 import { describe, expect, it } from "vitest";
 import { anthropicMessagesAdapter } from "./anthropicMessages";
+import type { ToolChoice } from "./types";
+
+const toolChoiceCases: Array<[string, ToolChoice, unknown]> = [
+  ["auto", "auto", { type: "auto" }],
+  ["none", "none", { type: "none" }],
+  ["required", "required", { type: "any" }],
+  ["named", { name: "read_report_excerpt" }, { type: "tool", name: "read_report_excerpt" }],
+];
 
 describe("anthropicMessagesAdapter", () => {
+  it.each(toolChoiceCases)("maps %s tool choice to Anthropic Messages", (_label, toolChoice, expected) => {
+    const body = anthropicMessagesAdapter.buildBody({
+      modelId: "claude-test",
+      messages: [{ role: "user", content: "处理当前窗口" }],
+      providerOptions: {},
+      tools: [
+        {
+          name: "read_report_excerpt",
+          description: "读取报告片段。",
+          inputSchema: { type: "object" },
+        },
+      ],
+      toolChoice,
+    });
+
+    expect(body).toMatchObject({ tool_choice: expected });
+  });
+
+  it("uses Anthropic native none while preserving the supplied tool schema", () => {
+    const body = anthropicMessagesAdapter.buildBody({
+      modelId: "claude-test",
+      messages: [{ role: "user", content: "处理当前窗口" }],
+      providerOptions: {},
+      tools: [
+        {
+          name: "read_report_excerpt",
+          description: "读取报告片段。",
+          inputSchema: { type: "object" },
+        },
+      ],
+      toolChoice: "none",
+    });
+
+    expect(body).toHaveProperty("tools");
+    expect(body).toMatchObject({ tool_choice: { type: "none" } });
+  });
+
+  it("omits an unfulfillable choice when the tool list is empty", () => {
+    const body = anthropicMessagesAdapter.buildBody({
+      modelId: "claude-test",
+      messages: [{ role: "user", content: "处理当前窗口" }],
+      providerOptions: {},
+      tools: [],
+      toolChoice: "required",
+    });
+
+    expect(body).not.toHaveProperty("tools");
+    expect(body).not.toHaveProperty("tool_choice");
+  });
+
   it("lowers system messages and tools to Anthropic Messages body shape", () => {
     const body = anthropicMessagesAdapter.buildBody({
       modelId: "claude-test",

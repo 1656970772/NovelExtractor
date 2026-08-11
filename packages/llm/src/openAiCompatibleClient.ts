@@ -6,11 +6,18 @@ import type { ToolDefinition } from "./toolDefinition";
 
 export type ToolSchema = ToolDefinition;
 
+export type ToolChoice =
+  | "auto"
+  | "none"
+  | "required"
+  | { name: string };
+
 export interface ChatCompletionRequest {
   providerId: string;
   modelId: string;
   messages: ChatCompletionMessage[];
   tools?: ToolDefinition[];
+  toolChoice?: ToolChoice;
   providerOptions?: Record<string, unknown>;
   onRequestPrepared?: (snapshot: PreparedChatCompletionRequest) => void | Promise<void>;
 }
@@ -369,6 +376,7 @@ export class OpenAiCompatibleClient {
       modelId: request.modelId,
       messages: request.messages,
       tools: request.tools ?? [],
+      toolChoice: request.toolChoice,
       providerOptions: request.providerOptions ?? {}
     });
     const url = `${this.provider.baseUrl.replace(/\/+$/, "")}${adapter.path({
