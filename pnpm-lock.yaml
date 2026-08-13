@@ -44,6 +44,9 @@ importers:
       '@novel-extractor/markdown':
         specifier: workspace:*
         version: link:../../packages/markdown
+      '@novel-extractor/retrieval':
+        specifier: workspace:*
+        version: link:../../packages/retrieval
       '@novel-extractor/tools':
         specifier: workspace:*
         version: link:../../packages/tools
@@ -113,6 +116,9 @@ importers:
       '@novel-extractor/domain':
         specifier: workspace:*
         version: link:../domain
+      '@novel-extractor/markdown':
+        specifier: workspace:*
+        version: link:../markdown
       '@novel-extractor/persistence':
         specifier: workspace:*
         version: link:../persistence
@@ -155,6 +161,8 @@ importers:
       '@types/sql.js':
         specifier: ^1.4.9
         version: 1.4.11
+
+  packages/retrieval: {}
 
   packages/tools:
     dependencies:
@@ -2145,10 +2153,6 @@ packages:
   std-env@3.8.0:
     resolution: {integrity: sha512-Bc3YwwCB+OzldMxOXJIIvC6cPRWr/LxOp48CdQTOkPyk/t4JWWJbrilwBd7RJzKV8QW7tJkcgAmeuLLJugl5/w==}
 
-  string-width@4.2.0:
-    resolution: {integrity: sha512-zUz5JD+tgqtuDjMhwIg5uFVV3dtqZ9yQJlZVfq4I01/K5Paj5UHj7VyrQOJvzawSVlKpObApbfD0Ed6yJc+1eg==}
-    engines: {node: '>=8'}
-
   string-width@4.2.3:
     resolution: {integrity: sha512-wKyQRQpjJ0sIp62ErSZdGsjMJWsap5oRNihHhu6G7JVO/9jIB6UyevL+tXuOqrng8j/cxKTWyWUwvSTriiZz/g==}
     engines: {node: '>=8'}
@@ -2801,7 +2805,7 @@ snapshots:
   '@isaacs/cliui@8.0.2':
     dependencies:
       string-width: 5.1.2
-      string-width-cjs: string-width@4.2.0
+      string-width-cjs: string-width@4.2.3
       strip-ansi: 7.2.0
       strip-ansi-cjs: strip-ansi@6.0.1
       wrap-ansi: 8.1.0
@@ -4443,12 +4447,6 @@ snapshots:
   stat-mode@1.0.0: {}
 
   std-env@3.8.0: {}
-
-  string-width@4.2.0:
-    dependencies:
-      emoji-regex: 8.0.0
-      is-fullwidth-code-point: 3.0.0
-      strip-ansi: 6.0.1
 
   string-width@4.2.3:
     dependencies:

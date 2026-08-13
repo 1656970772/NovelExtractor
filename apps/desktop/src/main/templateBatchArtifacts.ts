@@ -111,3 +111,38 @@ export function toReportCardIndexRelativePath(
     `${assertSafeArtifactSegment(reportCardIndexIdentity, "reportCardIndexIdentity")}.index.json`
   );
 }
+
+export function toReportCardRetrievalManifestRelativePath(
+  bookId: string,
+  reportCardIndexIdentity: string,
+  cacheRelativeDirectory = "metadata/card-retrieval"
+): string {
+  return toProjectRelativePath(
+    ...toSafeRelativeDirectory(cacheRelativeDirectory, "card retrieval cache"),
+    assertSafeArtifactSegment(bookId, "bookId"),
+    `${assertSafeArtifactSegment(reportCardIndexIdentity, "reportCardIndexIdentity")}.manifest.json`
+  );
+}
+
+export function toStagedCardRetrievalTraceRelativePath(
+  jobId: string,
+  windowId: string,
+  templateId: string,
+  candidateId: string,
+  rematchRound = 0
+): string {
+  if (!Number.isSafeInteger(rematchRound) || rematchRound < 0) {
+    throw new Error("unsafe retrieval rematch round");
+  }
+  const fileStem = rematchRound === 0
+    ? assertSafeArtifactSegment(candidateId, "candidateId")
+    : `${assertSafeArtifactSegment(candidateId, "candidateId")}.rematch-${String(rematchRound).padStart(3, "0")}`;
+  return toProjectRelativePath(
+    "runs",
+    assertSafeArtifactSegment(jobId, "jobId"),
+    "retrieval",
+    assertSafeArtifactSegment(windowId, "windowId"),
+    assertSafeArtifactSegment(templateId, "templateId"),
+    `${fileStem}.json`
+  );
+}

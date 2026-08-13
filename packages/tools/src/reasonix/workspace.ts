@@ -17,6 +17,7 @@ export const reasonixToolOrder = [
   "multi_edit",
   "read_file",
   "read_report_excerpt",
+  "reject_report_card_match",
   "skip_report_card_changes",
   "upsert_report_section",
   "wait",
@@ -109,6 +110,7 @@ const toolReadOnly: Record<ReasonixToolName, boolean> = {
   apply_whole_card_changes: false,
   read_file: true,
   read_report_excerpt: true,
+  reject_report_card_match: false,
   skip_report_card_changes: false,
   upsert_report_section: false,
   write_file: false,
@@ -133,6 +135,8 @@ const toolDescriptions: Record<ReasonixToolName, (workspace: Workspace) => strin
     reportInventoryGuidance(workspace, "read_existing"),
   read_report_excerpt: () =>
     "读取本批允许报告中的卡片字段块。输入 outputFileName 和 queries，每个 query 是 cardName + fields；卡片标题为 ### 卡片名，字段行为 - 字段名：内容，字段下缩进子项会一起返回。不要整读旧报告。",
+  reject_report_card_match: () =>
+    "否决当前候选与一个或多个已匹配正式卡片的错误匹配。该控制决定由阶段式流水线消费，不写报告文件；仅当目标并非合法合并对象时调用，匹配正确但没有新内容时必须调用 skip_report_card_changes。",
   skip_report_card_changes: () =>
     "确认当前整卡或字段批次无需修改正式报告，并提交非空的简短原因。",
   upsert_report_section: () =>
@@ -280,6 +284,21 @@ const toolSchemas: Record<ReasonixToolName, unknown> = {
       reason: { type: "string", minLength: 1, description: "当前候选或字段批次无需修改正式报告的非空简短原因。" }
     },
     required: ["reason"],
+    additionalProperties: false
+  },
+  reject_report_card_match: {
+    type: "object",
+    properties: {
+      rejectedCardIds: {
+        type: "array",
+        minItems: 1,
+        uniqueItems: true,
+        items: { type: "string", minLength: 1 },
+        description: "本轮已匹配集合中被确认不是合法合并目标的 cardId；不得重复。"
+      },
+      reason: { type: "string", minLength: 1, description: "否决这些匹配目标的非空简短原因。" }
+    },
+    required: ["rejectedCardIds", "reason"],
     additionalProperties: false
   },
   upsert_report_section: {

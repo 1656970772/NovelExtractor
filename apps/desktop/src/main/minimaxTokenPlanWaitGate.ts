@@ -49,7 +49,7 @@ function stringifyForMatching(value: unknown): string {
   }
 }
 
-function matchesExhaustedFailure(
+function matchesFailure(
   error: unknown,
   fragments: readonly string[]
 ): boolean {
@@ -209,12 +209,18 @@ export function createMiniMaxTokenPlanWaitGate(
   return {
     getRemainingDelayMs,
     async recordFailure(context, error) {
-      if (
-        !supportsContext(context) ||
-        !matchesExhaustedFailure(error, options.defaults.exhaustedMessageFragments)
-      ) {
+      if (!supportsContext(context)) {
         return undefined;
       }
+      const quotaExhausted = matchesFailure(
+        error,
+        options.defaults.exhaustedMessageFragments
+      );
+      const rateLimited = matchesFailure(
+        error,
+        options.defaults.rateLimitMessageFragments
+      );
+      if (!quotaExhausted && !rateLimited) return undefined;
       const existingDelay = getRemainingDelayMs(context);
       if (existingDelay !== undefined) {
         return existingDelay;
@@ -223,13 +229,23 @@ export function createMiniMaxTokenPlanWaitGate(
       if (!key) {
         return undefined;
       }
+      const setRateLimitWait = (): number => {
+        const retryDelay = options.defaults.rateLimitRetryDelayMs;
+        blockedUntilByKey.set(key, now() + retryDelay);
+        return retryDelay;
+      };
+      if (!quotaExhausted) {
+        return setRateLimitWait();
+      }
       const pendingProbe = pendingProbeByKey.get(key);
       if (pendingProbe) {
         return pendingProbe;
       }
-      const nextProbe = probe(context, key).finally(() => {
-        pendingProbeByKey.delete(key);
-      });
+      const nextProbe = probe(context, key)
+        .then((quotaDelay) => quotaDelay ?? (rateLimited ? setRateLimitWait() : undefined))
+        .finally(() => {
+          pendingProbeByKey.delete(key);
+        });
       pendingProbeByKey.set(key, nextProbe);
       return nextProbe;
     }

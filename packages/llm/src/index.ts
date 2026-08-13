@@ -2,6 +2,8 @@ export * from "./providerRegistry";
 export * from "./openAiCompatibleClient";
 export * from "./deepseekAdapter";
 export * from "./redaction";
+export * from "./embeddingTypes";
+export * from "./openAiCompatibleEmbeddingClient";
 export * from "./toolDefinition";
 export * from "./protocols/types";
 export * from "./protocols/toolSchemaProjection";

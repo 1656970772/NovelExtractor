@@ -3,12 +3,14 @@ import type {
   ProviderApiFormat,
   ProviderPreset,
   ProviderPresetId,
-  ProviderReasoningCapability
+  ProviderReasoningCapability,
+  ProviderToolChoicePolicy
 } from "./schema";
 
 interface CcSwitchCatalogModel {
   model: string;
   displayName?: string;
+  fallbackPriority?: number;
   contextWindow?: number;
   supportsParallelToolCalls?: boolean;
   inputModalities?: Array<"text" | "image">;
@@ -25,6 +27,7 @@ interface CcSwitchPresetSeed {
   baseUrl: string;
   endpointCandidates: string[];
   apiFormat: ProviderApiFormat;
+  toolChoicePolicy?: ProviderToolChoicePolicy;
   reasoning?: ProviderReasoningCapability;
   modelCatalog: CcSwitchCatalogModel[];
   supportsReasoning: boolean;
@@ -35,8 +38,86 @@ interface CcSwitchPresetSeed {
 const xiaomiBaseInstructions =
   "You are MiMo, an AI assistant developed by Xiaomi. Today's date: {date} {week}. Your knowledge cutoff date is December 2024.";
 
-const minimaxBaseInstructions =
-  "You are Codex, a coding agent based on MiniMax-M3. You and the user share the same workspace and collaborate to achieve the user's goals.";
+function createMiniMaxBaseInstructions(modelName: string): string {
+  return `You are Codex, a coding agent based on ${modelName}. You and the user share the same workspace and collaborate to achieve the user's goals.`;
+}
+
+function createMiniMaxModelCatalog(): CcSwitchCatalogModel[] {
+  return [
+    {
+      model: "MiniMax-M3",
+      displayName: "MiniMax-M3",
+      fallbackPriority: 1000,
+      contextWindow: 1000000,
+      supportsParallelToolCalls: true,
+      inputModalities: ["text", "image"],
+      baseInstructions: createMiniMaxBaseInstructions("MiniMax-M3")
+    },
+    {
+      model: "MiniMax-M2.7",
+      displayName: "MiniMax-M2.7",
+      fallbackPriority: 700,
+      contextWindow: 204800,
+      supportsParallelToolCalls: true,
+      inputModalities: ["text"],
+      baseInstructions: createMiniMaxBaseInstructions("MiniMax-M2.7")
+    },
+    {
+      model: "MiniMax-M2.7-highspeed",
+      displayName: "MiniMax-M2.7 Highspeed",
+      fallbackPriority: 450,
+      contextWindow: 204800,
+      supportsParallelToolCalls: true,
+      inputModalities: ["text"],
+      baseInstructions: createMiniMaxBaseInstructions("MiniMax-M2.7")
+    },
+    {
+      model: "MiniMax-M2.5",
+      displayName: "MiniMax-M2.5",
+      fallbackPriority: 600,
+      contextWindow: 204800,
+      supportsParallelToolCalls: true,
+      inputModalities: ["text"],
+      baseInstructions: createMiniMaxBaseInstructions("MiniMax-M2.5")
+    },
+    {
+      model: "MiniMax-M2.5-highspeed",
+      displayName: "MiniMax-M2.5 Highspeed",
+      fallbackPriority: 440,
+      contextWindow: 204800,
+      supportsParallelToolCalls: true,
+      inputModalities: ["text"],
+      baseInstructions: createMiniMaxBaseInstructions("MiniMax-M2.5")
+    },
+    {
+      model: "MiniMax-M2.1",
+      displayName: "MiniMax-M2.1",
+      fallbackPriority: 400,
+      contextWindow: 204800,
+      supportsParallelToolCalls: true,
+      inputModalities: ["text"],
+      baseInstructions: createMiniMaxBaseInstructions("MiniMax-M2.1")
+    },
+    {
+      model: "MiniMax-M2.1-highspeed",
+      displayName: "MiniMax-M2.1 Highspeed",
+      fallbackPriority: 390,
+      contextWindow: 204800,
+      supportsParallelToolCalls: true,
+      inputModalities: ["text"],
+      baseInstructions: createMiniMaxBaseInstructions("MiniMax-M2.1")
+    },
+    {
+      model: "MiniMax-M2",
+      displayName: "MiniMax-M2",
+      fallbackPriority: 300,
+      contextWindow: 204800,
+      supportsParallelToolCalls: true,
+      inputModalities: ["text"],
+      baseInstructions: createMiniMaxBaseInstructions("MiniMax-M2")
+    }
+  ];
+}
 
 const deepseekReasoning: ProviderReasoningCapability = {
   supportsThinking: true,
@@ -70,8 +151,18 @@ const CC_SWITCH_CODEX_P1_PRESETS: CcSwitchPresetSeed[] = [
     supportsReasoning: true,
     reasoning: deepseekReasoning,
     modelCatalog: [
-      { model: "deepseek-v4-flash", displayName: "DeepSeek V4 Flash", contextWindow: 1000000 },
-      { model: "deepseek-v4-pro", displayName: "DeepSeek V4 Pro", contextWindow: 1000000 }
+      {
+        model: "deepseek-v4-flash",
+        displayName: "DeepSeek V4 Flash",
+        fallbackPriority: 500,
+        contextWindow: 1000000
+      },
+      {
+        model: "deepseek-v4-pro",
+        displayName: "DeepSeek V4 Pro",
+        fallbackPriority: 500,
+        contextWindow: 1000000
+      }
     ],
     icon: "deepseek",
     iconColor: "#1E88E5"
@@ -159,17 +250,9 @@ const CC_SWITCH_CODEX_P1_PRESETS: CcSwitchPresetSeed[] = [
     baseUrl: "https://api.minimaxi.com/v1",
     endpointCandidates: ["https://api.minimaxi.com/v1"],
     apiFormat: "openai_responses",
+    toolChoicePolicy: "omit",
     supportsReasoning: false,
-    modelCatalog: [
-      {
-        model: "MiniMax-M3",
-        displayName: "MiniMax-M3",
-        contextWindow: 1000000,
-        supportsParallelToolCalls: true,
-        inputModalities: ["text", "image"],
-        baseInstructions: minimaxBaseInstructions
-      }
-    ],
+    modelCatalog: createMiniMaxModelCatalog(),
     icon: "minimax",
     iconColor: "#FF6B6B"
   },
@@ -182,17 +265,9 @@ const CC_SWITCH_CODEX_P1_PRESETS: CcSwitchPresetSeed[] = [
     baseUrl: "https://api.minimax.io/v1",
     endpointCandidates: ["https://api.minimax.io/v1"],
     apiFormat: "openai_responses",
+    toolChoicePolicy: "omit",
     supportsReasoning: false,
-    modelCatalog: [
-      {
-        model: "MiniMax-M3",
-        displayName: "MiniMax-M3",
-        contextWindow: 1000000,
-        supportsParallelToolCalls: true,
-        inputModalities: ["text", "image"],
-        baseInstructions: minimaxBaseInstructions
-      }
-    ],
+    modelCatalog: createMiniMaxModelCatalog(),
     icon: "minimax",
     iconColor: "#FF6B6B"
   },
@@ -260,6 +335,7 @@ function toModelOption(seed: CcSwitchPresetSeed, model: CcSwitchCatalogModel): M
   return {
     id: model.model,
     displayName: model.displayName ?? model.model,
+    fallbackPriority: model.fallbackPriority,
     contextWindow: model.contextWindow,
     supportsTools: true,
     supportsReasoning: seed.supportsReasoning,
@@ -281,6 +357,7 @@ function toProviderPreset(seed: CcSwitchPresetSeed): ProviderPreset {
     modelsUrl: seed.modelsUrl,
     endpointCandidates: [...seed.endpointCandidates],
     apiFormat: seed.apiFormat,
+    toolChoicePolicy: seed.toolChoicePolicy ?? "emit",
     reasoning: seed.reasoning ? { ...seed.reasoning } : undefined,
     authScheme: "bearer",
     models: seed.modelCatalog.map((model) => toModelOption(seed, model)),
@@ -297,6 +374,7 @@ function createCustomOpenAiCompatiblePreset(): ProviderPreset {
     displayName: "自定义 OpenAI-compatible",
     kind: "openai-compatible",
     apiFormat: "openai_chat",
+    toolChoicePolicy: "emit",
     authScheme: "bearer",
     models: [],
     defaultModelPolicy: "user-required",

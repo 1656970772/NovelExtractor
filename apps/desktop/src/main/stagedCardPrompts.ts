@@ -69,6 +69,14 @@ export interface StagedContextManifest {
   fieldIds?: string[];
   fieldChars?: number;
   resultingReportHash?: string;
+  /** Match-index provenance. These fields are diagnostic and never authorize report writes. */
+  retrievalMode?: "full_index" | "shadow" | "hybrid";
+  retrievalSource?: "full_index" | "retrieved_pool";
+  retrievalPolicyHash?: string;
+  retrievalPoolHash?: string;
+  retrievalFullIndexCount?: number;
+  retrievalCandidateCount?: number;
+  retrievalFallbackReason?: string;
   validationErrors?: string[];
   includedArtifacts: StagedIncludedArtifact[];
   containsRawNovelText: boolean;
@@ -435,6 +443,7 @@ export function buildMatchStageContext(
     "同名不必然是同一对象，异名也可能是别名；必须结合名称、摘要和卡片内容判断。",
     `必须且只能调用 ${STAGED_CARD_MATCH_TOOL_NAME} 一次提交结果，不得用正文或 JSON 正文代替工具调用。`,
     "matched 或 uncertain 必须完整返回所有相关 cardId；new 的 matchedCardIds 必须为空。",
+    "createCandidateCard 与 matchedCardIds 是两个独立判断：候选自身是独立新卡、但其信息还需更新相关旧卡时，返回 matched/uncertain、相关 cardId，并把 createCandidateCard 设为 true。",
     "只能引用本请求 indexCards 中真实存在的 cardId，不能重复。"
   ].join("\n");
   const candidateWithoutEvidence = {
@@ -480,16 +489,17 @@ function mergeSystem(
   mergeMode: StagedMergeMode,
   summaryTargetChars: number
 ): string {
-  const [applyTool, skipTool] = reportCardMergeToolNames(mergeMode);
+  const [applyTool, skipTool, rejectTool] = reportCardMergeToolNames(mergeMode);
   return [
     "你负责把当前唯一一张中间候选卡片合并进它已匹配的正式报告卡片。",
     "保留仍有效的旧事实，只用当前候选证据补充或修正；不得写入内部证据摘录、运行路径、candidateId、Hash 或流程状态。",
     "正式卡片标题是宿主保护字段：宿主从 matchedCards 中每张正式卡的 cardName 生成 user payload 的 protectedCardTitles，逐项给出 targetCardId 与 exactTitle 的唯一精确映射，exactTitle 是对应目标卡片的唯一标题。处理任何目标卡片时，必须按 targetCardId 使用对应 exactTitle 并逐字保留，不得同义改写、纠正或引入错别字，也不得用 candidate.cardName 覆盖；whole_card 返回的完整卡片标题必须与 exactTitle 完全一致，field_batch 不得重建或修改卡片标题。",
-    `当前模式：${mergeMode}。本阶段只能在 ${applyTool} 与 ${skipTool} 中选择一个，不能调用任何通用文件工具。`,
+    `当前模式：${mergeMode}。本阶段只能在 ${applyTool}、${skipTool} 与 ${rejectTool} 中选择一个，不能调用任何通用文件工具。`,
     mergeMode === "field_batch"
       ? "只能修改 currentBatch.fields 中确实需要变化的完整字段；未进入当前批次的字段禁止修改。字段的操作类型、字段名、批次边界和 Hash 由宿主根据 fieldId 自动确定。"
       : "必须在一次调用中处理本候选固定的全部匹配集合，可只修改其中确实需要变化的卡片。",
-    `需要修改时调用 ${applyTool}；确实无需修改时调用 ${skipTool} 并说明 reason。必须且只能调用其中一个工具一次，不得用正文返回处理结果。`,
+    `先复核 matchedCards 是否真是合法合并目标。目标匹配错误时调用 ${rejectTool}；匹配正确但确实无需修改时调用 ${skipTool}；需要修改时调用 ${applyTool}。必须且只能调用其中一个工具一次，不得用正文返回处理结果。`,
+    "candidateWillBeCreatedSeparately 为 true 时，候选自身会由宿主另行新增；这里只把确实属于相关旧卡的事实写入旧卡，不能拿相关旧卡代替候选自身。",
     "只有实际发生变更时才提交变化摘要：整卡变更必须为每张实际更新卡片提供基于结果正文重评的一句话摘要；字段批次必须按实际变更的 cardId 提供 cardChangeSummaries。",
     `所有变化摘要均应控制在 ${summaryTargetChars} 个 Unicode 字符以内。`,
     "模板合并规则：",
@@ -504,6 +514,7 @@ export function buildWholeCardMergeStageContext(
     indexHash: string;
     candidate: StagedCandidatePromptCard;
     matchedCards: Array<StagedIndexPromptCard & { cardMarkdown: string }>;
+    candidateWillBeCreatedSeparately?: boolean;
     templateRules: string;
     summaryTargetChars: number;
   } & StageContextOptions
@@ -511,6 +522,9 @@ export function buildWholeCardMergeStageContext(
   const { candidateId: _candidateId, ...candidate } = input.candidate;
   const payload = {
     candidate,
+    ...(input.candidateWillBeCreatedSeparately === true
+      ? { candidateWillBeCreatedSeparately: true }
+      : {}),
     protectedCardTitles: input.matchedCards.map((card) => ({
       targetCardId: card.cardId,
       exactTitle: card.cardName
@@ -551,6 +565,7 @@ export function buildFieldBatchMergeStageContext(
     indexHash: string;
     candidate: StagedCandidatePromptCard;
     matchedCards: StagedIndexPromptCard[];
+    candidateWillBeCreatedSeparately?: boolean;
     fieldManifest: StagedFieldManifestItem[];
     completedBatches: Array<{
       batchId: string;
@@ -569,6 +584,9 @@ export function buildFieldBatchMergeStageContext(
   const { candidateId: _candidateId, ...candidate } = input.candidate;
   const payload = {
     candidate,
+    ...(input.candidateWillBeCreatedSeparately === true
+      ? { candidateWillBeCreatedSeparately: true }
+      : {}),
     protectedCardTitles: input.matchedCards.map((card) => ({
       targetCardId: card.cardId,
       exactTitle: card.cardName

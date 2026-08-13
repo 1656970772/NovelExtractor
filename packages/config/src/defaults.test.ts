@@ -105,6 +105,79 @@ describe("default config", () => {
       intermediateDirectoryName: "intermediate",
       cardIndexRelativeDirectory: "metadata/card-index",
       modelInteractionMaxChars: 500_000,
+      cardRetrieval: {
+        contractVersion: "card-retrieval-v1",
+        mode: "hybrid",
+        cacheRelativeDirectory: "metadata/card-retrieval",
+        fallback: {
+          onUnavailable: "full_index",
+          onEmptyPool: "full_index",
+          onLowEvidence: "full_index"
+        },
+        pool: {
+          minCandidates: 12,
+          maxCandidates: 30,
+          maxAdditionalCandidates: 12,
+          maxSerializedChars: 30_000,
+          relativeScoreFloor: 0.15,
+          rankGapStop: 0.03,
+          rrfK: 60
+        },
+        channels: {
+          exactName: { enabled: true, weight: 3 },
+          alias: { enabled: true, weight: 3 },
+          mention: {
+            enabled: true,
+            weight: 2,
+            minNameChars: 2,
+            stopNames: []
+          },
+          lexical: {
+            enabled: true,
+            weight: 1,
+            limit: 30,
+            chineseNgrams: [2, 3],
+            k1: 1.2,
+            b: 0.75,
+            fieldWeights: { cardName: 3, summary: 2, lexicalText: 1 },
+            queryViews: [
+              { sources: ["card_name"], weight: 1 },
+              { sources: ["summary"], weight: 1 },
+              { sources: ["card_markdown"], weight: 1 }
+            ]
+          },
+          semantic: {
+            enabled: false,
+            weight: 1,
+            limit: 20,
+            minSimilarity: 0,
+            normalized: false,
+            batchSize: 32,
+            timeoutMs: 30_000,
+            sendDimensions: true,
+            documentMaxChars: 2_000
+          },
+          relationship: {
+            enabled: true,
+            weight: 1,
+            limit: 30,
+            minScore: 0,
+            maxHops: 1,
+            hopDecay: 0.5,
+            minTargetNameChars: 2,
+            stopTargetNames: expect.arrayContaining(["无", "未知", "不详", "原文未说明"]),
+            relationTypes: {
+              located_in: { weight: 2 },
+              component_of: { weight: 2 },
+              member_of: { weight: 2 },
+              participates_in: { weight: 1.5 },
+              interacts_with: { weight: 1 }
+            },
+            fieldRules: expect.any(Array)
+          }
+        },
+        profileOverrides: {}
+      },
       defaultCardBoundaryProfile: {
         cardHeadingLevel: 3,
         fieldStrategy: "markdown-fields"
@@ -127,12 +200,27 @@ describe("default config", () => {
         index: [],
         match: ["submit_match_result"],
         merge: {
-          whole_card: ["apply_whole_card_changes", "skip_report_card_changes"],
-          field_batch: ["apply_field_batch_changes", "skip_report_card_changes"]
+          whole_card: ["apply_whole_card_changes", "skip_report_card_changes", "reject_report_card_match"],
+          field_batch: ["apply_field_batch_changes", "skip_report_card_changes", "reject_report_card_match"]
         }
       }
     });
     expect(defaults.maxStructuredCorrectionRounds).toBeGreaterThan(0);
+    expect(defaults.maxMatchRejectionRounds).toBe(3);
+    expect(
+      defaults.cardRetrieval.channels.relationship.fieldRules.flatMap((rule) => rule.fieldNames)
+    ).toEqual(
+      expect.arrayContaining([
+        "空间父级",
+        "子区域",
+        "系统构成",
+        "组件",
+        "势力成员",
+        "组织结构",
+        "事件参与",
+        "外部互动"
+      ])
+    );
   });
 
   it("provides configurable extraction batching defaults", () => {

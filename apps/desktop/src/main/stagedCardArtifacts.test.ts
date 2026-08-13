@@ -6,6 +6,7 @@ import {
   createInitialStagedCardProcessingState,
   createStagedCardArtifactStore,
   getNextPendingFieldBatch,
+  rejectStagedCardMatch,
   transitionStagedCardCandidate,
   type StagedCardArtifact
 } from "./stagedCardArtifacts";
@@ -263,5 +264,77 @@ describe("staged card artifacts", () => {
         status: "merged"
       })
     ).toThrow(/transition/i);
+  });
+
+  it("persists rejected targets for rematching and refuses a lossy reset after a field write", () => {
+    const initial = createInitialStagedCardProcessingState(createArtifact());
+    let whole = transitionStagedCardCandidate(initial, "candidate-0001", {
+      status: "matched_existing",
+      matchedCardIds: ["card-wrong", "card-still-possible"],
+      createCandidateCard: true,
+      retrievalPolicyHash: "retrieval-policy-a",
+      matchIndexSource: "retrieved_pool"
+    });
+    whole = transitionStagedCardCandidate(whole, "candidate-0001", {
+      status: "merge_pending",
+      mergeMode: "whole_card"
+    });
+    whole = transitionStagedCardCandidate(whole, "candidate-0001", {
+      status: "merging_whole_card"
+    });
+
+    const rematching = rejectStagedCardMatch(whole, "candidate-0001", ["card-wrong"]);
+
+    expect(rematching.candidates[0]).toMatchObject({
+      status: "pending_match",
+      rejectedCardIds: ["card-wrong"]
+    });
+    expect(rematching.candidates[0]).not.toHaveProperty("matchedCardIds");
+    expect(rematching.candidates[0]).not.toHaveProperty("createCandidateCard");
+    expect(rematching.candidates[0]).not.toHaveProperty("retrievalPolicyHash");
+    expect(rematching.candidates[0]).not.toHaveProperty("matchIndexSource");
+    expect(rematching.candidates[0]).not.toHaveProperty("mergeMode");
+
+    expect(() =>
+      transitionStagedCardCandidate(initial, "candidate-0001", {
+        status: "matched_existing",
+        matchedCardIds: ["card-wrong"],
+        retrievalPolicyHash: "missing-source"
+      })
+    ).toThrow(/retrieval identity/i);
+
+    let field = transitionStagedCardCandidate(initial, "candidate-0001", {
+      status: "matched_existing",
+      matchedCardIds: ["card-wrong"]
+    });
+    field = transitionStagedCardCandidate(field, "candidate-0001", {
+      status: "merge_pending",
+      mergeMode: "field_batch"
+    });
+    field = transitionStagedCardCandidate(field, "candidate-0001", {
+      status: "batching_fields",
+      fieldManifest: [{
+        fieldId: "card-wrong:identity",
+        fieldName: "身份",
+        source: "existing",
+        charCount: 10,
+        fieldHash: "field-hash"
+      }],
+      fieldBatchPlan: [{
+        batchId: "batch-0001",
+        ordinal: 0,
+        allowedFieldIds: ["card-wrong:identity"]
+      }]
+    });
+    field = transitionStagedCardCandidate(field, "candidate-0001", {
+      status: "merging_field_batch",
+      batchId: "batch-0001",
+      changedFieldIds: ["card-wrong:identity"],
+      cardChangeSummaries: [{ targetCardId: "card-wrong", summary: "已经写入。" }],
+      resultingReportHash: "changed-report-hash"
+    });
+
+    expect(() => rejectStagedCardMatch(field, "candidate-0001", ["card-wrong"]))
+      .toThrow(/cannot be rejected after a field batch changed/i);
   });
 });

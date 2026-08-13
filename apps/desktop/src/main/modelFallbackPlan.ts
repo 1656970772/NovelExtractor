@@ -13,12 +13,23 @@ export interface ModelFallbackPlan {
   candidateCount(): number;
 }
 
+type FallbackModel = ProviderViewDto["models"][number] & {
+  fallbackPriority?: number;
+};
+
 type FallbackProvider = Pick<
   ProviderViewDto,
-  "id" | "displayName" | "enabled" | "hasApiKey" | "models"
->;
+  "id" | "displayName" | "enabled" | "hasApiKey"
+> & {
+  models: readonly FallbackModel[];
+};
 
-function toCandidates(provider: FallbackProvider): ModelFallbackCandidate[] {
+interface PrioritizedModelFallbackCandidate {
+  candidate: ModelFallbackCandidate;
+  fallbackPriority: number;
+}
+
+function toCandidates(provider: FallbackProvider): PrioritizedModelFallbackCandidate[] {
   if (!provider.enabled || !provider.hasApiKey) {
     return [];
   }
@@ -30,11 +41,18 @@ function toCandidates(provider: FallbackProvider): ModelFallbackCandidate[] {
     : enabledModels;
 
   return orderedModels.map((model) => ({
-    providerConfigId: provider.id,
-    providerDisplayName: provider.displayName,
-    modelId: model.id,
-    modelDisplayName: model.displayName
+    candidate: {
+      providerConfigId: provider.id,
+      providerDisplayName: provider.displayName,
+      modelId: model.id,
+      modelDisplayName: model.displayName
+    },
+    fallbackPriority: model.fallbackPriority ?? 0
   }));
+}
+
+function rotateFrom<T>(values: readonly T[], startIndex: number): T[] {
+  return [...values.slice(startIndex), ...values.slice(0, startIndex)];
 }
 
 export function createModelFallbackPlan(
@@ -44,25 +62,37 @@ export function createModelFallbackPlan(
 ): ModelFallbackPlan {
   const candidates = providers.flatMap(toCandidates);
   const exactInitialIndex = candidates.findIndex(
-    (candidate) =>
+    ({ candidate }) =>
       candidate.providerConfigId === initialProviderConfigId &&
       (initialModelId === undefined || candidate.modelId === initialModelId)
   );
   const initialProviderIndex = candidates.findIndex(
-    (candidate) => candidate.providerConfigId === initialProviderConfigId
+    ({ candidate }) => candidate.providerConfigId === initialProviderConfigId
   );
-  let index = Math.max(0, exactInitialIndex >= 0 ? exactInitialIndex : initialProviderIndex);
+  const initialIndex = Math.max(
+    0,
+    exactInitialIndex >= 0 ? exactInitialIndex : initialProviderIndex
+  );
+  const rotatedCandidates = rotateFrom(candidates, initialIndex);
+  const initialCandidate = rotatedCandidates[0];
+  const remainingCandidates = rotatedCandidates
+    .slice(1)
+    .sort((left, right) => right.fallbackPriority - left.fallbackPriority);
+  const orderedCandidates = initialCandidate
+    ? [initialCandidate, ...remainingCandidates]
+    : remainingCandidates;
+  let index = 0;
 
   return {
-    candidateCount: () => candidates.length,
-    current: () => candidates[index],
+    candidateCount: () => orderedCandidates.length,
+    current: () => orderedCandidates[index]?.candidate,
     advance: () => {
-      if (candidates.length === 0) {
+      if (orderedCandidates.length === 0) {
         return undefined;
       }
 
-      index = (index + 1) % candidates.length;
-      return candidates[index];
+      index = (index + 1) % orderedCandidates.length;
+      return orderedCandidates[index]?.candidate;
     }
   };
 }

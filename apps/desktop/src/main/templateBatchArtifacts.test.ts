@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   toReportCardIndexIdentity,
   toReportCardIndexRelativePath,
+  toReportCardRetrievalManifestRelativePath,
   toStagedCardIntermediateRelativePath,
+  toStagedCardRetrievalTraceRelativePath,
   toStagedCardStateRelativePath,
   toTemplateBatchCoverageRelativePath,
   toTemplateBatchLogSegments,
@@ -42,8 +44,20 @@ describe("template batch artifacts", () => {
     expect(toReportCardIndexRelativePath("book-2", reportIdentity)).toBe(
       `metadata/card-index/book-2/${reportIdentity}.index.json`
     );
+    expect(toReportCardRetrievalManifestRelativePath("book-2", reportIdentity)).toBe(
+      `metadata/card-retrieval/book-2/${reportIdentity}.manifest.json`
+    );
+    expect(
+      toStagedCardRetrievalTraceRelativePath("job-7", "window-001", "character-card", "candidate-0001")
+    ).toBe("runs/job-7/retrieval/window-001/character-card/candidate-0001.json");
+    expect(
+      toStagedCardRetrievalTraceRelativePath("job-7", "window-001", "character-card", "candidate-0001", 2)
+    ).toBe("runs/job-7/retrieval/window-001/character-card/candidate-0001.rematch-002.json");
     expect(() => toStagedCardIntermediateRelativePath("../outside", "window-001", "character-card")).toThrow(
       /unsafe/i
     );
+    expect(() =>
+      toReportCardRetrievalManifestRelativePath("book-2", reportIdentity, "../outside")
+    ).toThrow(/unsafe/i);
   });
 });

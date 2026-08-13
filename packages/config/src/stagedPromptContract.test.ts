@@ -32,7 +32,7 @@ describe("staged prompt contract", () => {
       "staged-prompt-v2"
     ]);
     expect(DEFAULT_STAGED_PROMPT_CONTRACT_VERSION).toBe("staged-prompt-v2");
-    expect(STAGED_PROMPT_CONFIGURATION_VERSION).toBe("staged-prompt-v2-config-1");
+    expect(STAGED_PROMPT_CONFIGURATION_VERSION).toBe("staged-prompt-v2-config-2");
     expect(isStagedPromptContractVersion("staged-prompt-v1")).toBe(true);
     expect(isStagedPromptContractVersion("staged-prompt-v2")).toBe(true);
     expect(isStagedPromptContractVersion("staged-prompt-v3")).toBe(false);

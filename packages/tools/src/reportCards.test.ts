@@ -173,6 +173,31 @@ describe("reportCards", () => {
     expect(invalidTitle).toMatchObject({ ok: false, code: "INVALID_CARD_TITLE", changed: false, content });
   });
 
+  it("整卡写入拒绝未闭合代码围栏，避免后续新增卡片在结果中失踪", () => {
+    const content = "### 甲\n\n- 状态：原始\n";
+    const result = applyWholeCardChanges({
+      content,
+      reportRelativePath: "reports/角色报告.md",
+      expectedReportHash: hashReportContent(content),
+      matchedCardIds: [],
+      changes: [
+        {
+          operation: "add_card",
+          cardName: "乙",
+          content: "### 乙\n\n- 状态：新增\n\n```\n\n- **证据**：[{“chapterTitle”:“第一章”}]"
+        }
+      ]
+    });
+
+    expect(result).toMatchObject({
+      ok: false,
+      code: "INVALID_CARD_CONTENT",
+      changed: false,
+      recoverableByModel: true,
+      content
+    });
+  });
+
   it("多命中卡片允许只替换其中一张，未操作卡片保持原样", () => {
     const content = "### 甲\n\n- 状态：旧甲\n\n### 乙\n\n- 状态：旧乙\n";
     const parsed = parseReportCards({ content, reportRelativePath: "reports/角色报告.md" });

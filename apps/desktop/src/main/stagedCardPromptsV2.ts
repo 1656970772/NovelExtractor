@@ -259,7 +259,11 @@ export function buildMatchStageContextV2(
       stage: "match" as const,
       outputContract: { kind: "single_tool_call" as const }
     },
-    { candidate, indexCards }
+    {
+      candidate,
+      indexCards,
+      protocolGuidance: "createCandidateCard 与 matchedCardIds 独立；候选自身是新卡且还影响旧卡时，两者可以同时成立。"
+    }
   );
   return createV2Context({
     stage: "match",
@@ -283,6 +287,7 @@ export function buildWholeCardMergeStageContextV2(
   input: {
     candidate: StagedCandidatePromptCard;
     matchedCards: Array<StagedIndexPromptCard & { cardMarkdown: string }>;
+    candidateWillBeCreatedSeparately?: boolean;
     templateFullText: string;
     summaryTargetChars: number;
   } & StageContextOptions
@@ -299,6 +304,9 @@ export function buildWholeCardMergeStageContextV2(
     },
     {
       candidate,
+      ...(input.candidateWillBeCreatedSeparately === true
+        ? { candidateWillBeCreatedSeparately: true }
+        : {}),
       protectedCardTitles: input.matchedCards.map((card) => ({
         targetCardId: card.cardId,
         exactTitle: card.cardName
@@ -336,6 +344,7 @@ export function buildFieldBatchMergeStageContextV2(
   input: {
     candidate: StagedCandidatePromptCard;
     matchedCards: StagedIndexPromptCard[];
+    candidateWillBeCreatedSeparately?: boolean;
     fieldManifest: StagedFieldManifestItem[];
     completedBatches: Array<{
       batchId: string;
@@ -369,6 +378,9 @@ export function buildFieldBatchMergeStageContextV2(
     },
     {
       candidate,
+      ...(input.candidateWillBeCreatedSeparately === true
+        ? { candidateWillBeCreatedSeparately: true }
+        : {}),
       protectedCardTitles: input.matchedCards.map((card) => ({
         targetCardId: card.cardId,
         exactTitle: card.cardName

@@ -1,3 +1,5 @@
+import { inspectMarkdownStructure } from "@novel-extractor/markdown";
+
 export const STAGED_CARD_FILE_VERSION = 1 as const;
 export const STAGED_CARD_FLOW_VERSION = "staged-card-v1" as const;
 
@@ -14,6 +16,7 @@ export type StagedCardProtocolErrorCode =
   | "MULTIPLE_CARD_HEADINGS"
   | "CARD_TITLE_MISMATCH"
   | "CARD_OUTSIDE_CONTENT"
+  | "UNCLOSED_CODE_FENCE"
   | "SUMMARY_TOO_LONG"
   | "EMPTY_EVIDENCE"
   | "INVALID_EVIDENCE"
@@ -21,12 +24,38 @@ export type StagedCardProtocolErrorCode =
 
 export class StagedCardProtocolError extends Error {
   readonly code: StagedCardProtocolErrorCode;
+  readonly structuralIssues: readonly StagedCardMarkdownStructureIssue[];
 
-  constructor(code: StagedCardProtocolErrorCode, message: string) {
+  constructor(
+    code: StagedCardProtocolErrorCode,
+    message: string,
+    structuralIssues: readonly StagedCardMarkdownStructureIssue[] = []
+  ) {
     super(message);
     this.name = "StagedCardProtocolError";
     this.code = code;
+    this.structuralIssues = structuralIssues;
   }
+}
+
+export type StagedCardMarkdownStructureIssueCode = Extract<
+  StagedCardProtocolErrorCode,
+  | "CARD_HEADING_REQUIRED"
+  | "CARD_HEADING_NOT_FIRST"
+  | "MULTIPLE_CARD_HEADINGS"
+  | "CARD_TITLE_MISMATCH"
+  | "CARD_OUTSIDE_CONTENT"
+  | "UNCLOSED_CODE_FENCE"
+>;
+
+export interface StagedCardMarkdownStructureIssue {
+  code: StagedCardMarkdownStructureIssueCode;
+  message: string;
+}
+
+export interface StagedCardMarkdownStructureInspection {
+  valid: boolean;
+  issues: StagedCardMarkdownStructureIssue[];
 }
 
 export interface StagedCardEvidence {
@@ -176,7 +205,7 @@ export function repairStagedCardFileReportSuffixes(
       return record;
     }
     const normalizedMarkdown = record.cardMarkdown.replace(/\r\n?/gu, "\n").trim();
-    const inspection = inspectStagedCardMarkdown(normalizedMarkdown);
+    const inspection = scanStagedCardMarkdown(normalizedMarkdown);
     const cardHeadingIndex = inspection.cardHeadingIndexes[0];
     const reportHeadingIndex = inspection.reportHeadingIndexes.find(
       (index) => cardHeadingIndex !== undefined && index > cardHeadingIndex
@@ -319,41 +348,68 @@ export function normalizeStagedCardMarkdown(value: unknown, cardName: string): s
     throw new StagedCardProtocolError("INVALID_CANDIDATE", "Staged card Markdown must not be empty.");
   }
 
-  const inspection = inspectStagedCardMarkdown(cardMarkdown);
-  const { cardHeadingIndexes, cardHeadings, firstContentIndex, reportHeadingIndexes } = inspection;
-
-  if (cardHeadings.length === 0) {
+  const structure = inspectStagedCardMarkdownStructure(cardMarkdown, cardName);
+  if (!structure.valid) {
+    const firstIssue = structure.issues[0]!;
     throw new StagedCardProtocolError(
-      "CARD_HEADING_REQUIRED",
-      "Staged card Markdown must contain one level-three card heading."
-    );
-  }
-  if (cardHeadings.length > 1) {
-    throw new StagedCardProtocolError(
-      "MULTIPLE_CARD_HEADINGS",
-      "Staged card Markdown must contain exactly one level-three card heading."
-    );
-  }
-  if (firstContentIndex !== cardHeadingIndexes[0]) {
-    throw new StagedCardProtocolError(
-      "CARD_HEADING_NOT_FIRST",
-      "Staged card Markdown must start with its level-three card heading."
-    );
-  }
-  if (cardHeadings[0] !== cardName) {
-    throw new StagedCardProtocolError(
-      "CARD_TITLE_MISMATCH",
-      "Staged card Markdown heading must match cardName."
-    );
-  }
-  if (reportHeadingIndexes.some((index) => index > cardHeadingIndexes[0])) {
-    throw new StagedCardProtocolError(
-      "CARD_OUTSIDE_CONTENT",
-      "Staged card Markdown must not contain level-one or level-two report content outside its card."
+      firstIssue.code,
+      structure.issues.map((issue) => `${issue.code}: ${issue.message}`).join("\n"),
+      structure.issues
     );
   }
 
   return cardMarkdown;
+}
+
+export function inspectStagedCardMarkdownStructure(
+  cardMarkdown: string,
+  cardName: string
+): StagedCardMarkdownStructureInspection {
+  const inspection = scanStagedCardMarkdown(cardMarkdown);
+  const {
+    cardHeadingIndexes,
+    cardHeadings,
+    firstContentIndex,
+    markdownIssues,
+    reportHeadingIndexes
+  } = inspection;
+  const issues: StagedCardMarkdownStructureIssue[] = markdownIssues.map((issue) => ({
+    code: "UNCLOSED_CODE_FENCE",
+    message: issue.message
+  }));
+
+  if (cardHeadings.length === 0) {
+    issues.push({
+      code: "CARD_HEADING_REQUIRED",
+      message: "Staged card Markdown must contain one level-three card heading."
+    });
+  } else if (cardHeadings.length > 1) {
+    issues.push({
+      code: "MULTIPLE_CARD_HEADINGS",
+      message: "Staged card Markdown must contain exactly one level-three card heading."
+    });
+  } else {
+    if (firstContentIndex !== cardHeadingIndexes[0]) {
+      issues.push({
+        code: "CARD_HEADING_NOT_FIRST",
+        message: "Staged card Markdown must start with its level-three card heading."
+      });
+    }
+    if (cardHeadings[0] !== cardName) {
+      issues.push({
+        code: "CARD_TITLE_MISMATCH",
+        message: "Staged card Markdown heading must match cardName."
+      });
+    }
+    if (reportHeadingIndexes.some((index) => index > cardHeadingIndexes[0]!)) {
+      issues.push({
+        code: "CARD_OUTSIDE_CONTENT",
+        message: "Staged card Markdown must not contain level-one or level-two report content outside its card."
+      });
+    }
+  }
+
+  return { valid: issues.length === 0, issues };
 }
 
 interface StagedCardMarkdownInspection {
@@ -362,47 +418,37 @@ interface StagedCardMarkdownInspection {
   cardHeadings: string[];
   reportHeadingIndexes: number[];
   firstContentIndex: number | undefined;
+  markdownIssues: ReturnType<typeof inspectMarkdownStructure>["issues"];
 }
 
-function inspectStagedCardMarkdown(cardMarkdown: string): StagedCardMarkdownInspection {
-  const lines = cardMarkdown.split("\n");
+function scanStagedCardMarkdown(cardMarkdown: string): StagedCardMarkdownInspection {
+  const markdown = inspectMarkdownStructure(cardMarkdown);
   const cardHeadingIndexes: number[] = [];
   const cardHeadings: string[] = [];
   const reportHeadingIndexes: number[] = [];
   let firstContentIndex: number | undefined;
-  let activeFence: "`" | "~" | undefined;
 
-  for (const [index, line] of lines.entries()) {
-    const trimmed = line.trim();
-    const fenceMatch = /^(?<marker>`{3,}|~{3,})/u.exec(trimmed);
-    if (fenceMatch) {
-      const marker = fenceMatch.groups?.marker?.[0] as "`" | "~" | undefined;
-      if (marker && (activeFence === undefined || activeFence === marker)) {
-        activeFence = activeFence === undefined ? marker : undefined;
-      }
-      continue;
+  for (const line of markdown.lines) {
+    if (firstContentIndex === undefined && line.trimmed) {
+      firstContentIndex = line.index;
     }
-    if (activeFence !== undefined) {
-      continue;
-    }
-    if (firstContentIndex === undefined && trimmed) {
-      firstContentIndex = index;
-    }
-    const headingMatch = /^(#{1,6})[ \t]+(.+?)\s*#*\s*$/u.exec(line);
+    if (line.insideFence) continue;
+    const headingMatch = /^(#{1,6})[ \t]+(.+?)\s*#*\s*$/u.exec(line.text);
     if (headingMatch?.[1].length === 3) {
-      cardHeadingIndexes.push(index);
+      cardHeadingIndexes.push(line.index);
       cardHeadings.push(normalizeRequiredString(headingMatch[2], "card heading", "INVALID_CANDIDATE"));
     } else if (headingMatch && headingMatch[1].length < 3) {
-      reportHeadingIndexes.push(index);
+      reportHeadingIndexes.push(line.index);
     }
   }
 
   return {
-    lines,
+    lines: markdown.lines.map((line) => line.text),
     cardHeadingIndexes,
     cardHeadings,
     reportHeadingIndexes,
-    firstContentIndex
+    firstContentIndex,
+    markdownIssues: markdown.issues
   };
 }
 

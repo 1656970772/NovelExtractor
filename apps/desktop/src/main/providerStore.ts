@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import type { ProviderPreset } from "@novel-extractor/config";
 import type { ProviderConfig } from "@novel-extractor/domain";
 
 export interface MainProviderStore {
@@ -11,6 +12,11 @@ export interface FileProviderStoreOptions {
   filePath: string;
 }
 
+export interface CatalogAwareProviderStoreOptions {
+  store: MainProviderStore;
+  presets: readonly ProviderPreset[];
+}
+
 interface ProviderStoreState {
   providers: ProviderConfig[];
 }
@@ -20,6 +26,59 @@ function cloneProviderConfig(config: ProviderConfig): ProviderConfig {
     ...config,
     apiKeyRef: config.apiKeyRef ? { ...config.apiKeyRef } : undefined,
     models: config.models.map((model) => ({ ...model }))
+  };
+}
+
+export function reconcileProviderModelCatalog(
+  config: ProviderConfig,
+  presets: readonly ProviderPreset[]
+): ProviderConfig {
+  const preset = presets.find((candidate) => candidate.id === config.presetId);
+  if (!preset || preset.allowsUserModels || preset.models.length === 0) {
+    return cloneProviderConfig(config);
+  }
+
+  const configuredModelsById = new Map(config.models.map((model) => [model.id, model]));
+  const models = preset.models.map((model) => {
+    const configuredModel = configuredModelsById.get(model.id);
+    return {
+      id: model.id,
+      displayName: model.displayName,
+      enabled: configuredModel?.enabled ?? config.enabled,
+      isDefault: false,
+      ...(model.contextWindow === undefined ? {} : { contextWindow: model.contextWindow })
+    };
+  });
+  const retainedDefaultId = config.models.find(
+    (model) => model.isDefault && model.enabled && configuredModelsById.has(model.id)
+  )?.id;
+  const validRetainedDefaultId = models.some((model) => model.id === retainedDefaultId)
+    ? retainedDefaultId
+    : undefined;
+  const defaultModelId = validRetainedDefaultId ?? models.find((model) => model.enabled)?.id;
+
+  return {
+    ...cloneProviderConfig(config),
+    models: models.map((model) => ({
+      ...model,
+      isDefault: model.id === defaultModelId
+    }))
+  };
+}
+
+export function createCatalogAwareProviderStore(
+  options: CatalogAwareProviderStoreOptions
+): MainProviderStore {
+  return {
+    async listProviderConfigs() {
+      const configs = await options.store.listProviderConfigs();
+      return configs.map((config) => reconcileProviderModelCatalog(config, options.presets));
+    },
+    async saveProviderConfig(config) {
+      return options.store.saveProviderConfig(
+        reconcileProviderModelCatalog(config, options.presets)
+      );
+    }
   };
 }
 

@@ -29,6 +29,7 @@ import {
 } from "@novel-extractor/jobs";
 import {
   createProviderRegistry,
+  OpenAiCompatibleEmbeddingClient,
   OpenAiCompatibleClient,
   OpenAiCompatibleRequestError,
   toToolDefinition,
@@ -86,6 +87,11 @@ import {
   type TaskTextLogger
 } from "./taskTextLogger";
 import type { StagedContextManifest } from "./stagedCardPrompts";
+import {
+  createEmbeddingReportCardRetrievalEngine,
+  defaultCoreReportCardRetrievalEngine,
+  type ReportCardRetrievalEngine
+} from "./reportCardRetrievalService";
 import { StagedModelRequestError } from "./stagedModelRequestError";
 import {
   createStagedSensitiveInputError,
@@ -1601,8 +1607,10 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
   }): Promise<RuntimeChatClient> {
     const { job } = input;
     const providerConfigs = await options.providerStore.listProviderConfigs();
+    const providerPresets = getProviderPresets();
+    const presetsById = new Map(providerPresets.map((preset) => [preset.id, preset]));
     const registry = createProviderRegistry({
-      presets: getProviderPresets(),
+      presets: providerPresets,
       providerConfigs
     });
     const explicitCandidate = (): ModelFallbackCandidate => {
@@ -1624,7 +1632,12 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         displayName: providerConfig.displayName,
         enabled: providerConfig.enabled,
         hasApiKey: Boolean(providerConfig.apiKeyRef),
-        models: providerConfig.models
+        models: providerConfig.models.map((model) => ({
+          ...model,
+          fallbackPriority: presetsById
+            .get(providerConfig.presetId)
+            ?.models.find((presetModel) => presetModel.id === model.id)?.fallbackPriority
+        }))
       })),
       job.input.providerConfigId,
       job.input.modelId
@@ -1865,6 +1878,67 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
             switchCount += 1;
           }
         }
+      }
+    };
+  }
+
+  async function createConfiguredRetrievalEngine(): Promise<ReportCardRetrievalEngine | undefined> {
+    const providerConfigs = await options.providerStore.listProviderConfigs();
+    const registry = createProviderRegistry({
+      presets: getProviderPresets(),
+      providerConfigs
+    });
+    const enginesBySemanticIdentity = new Map<string, ReportCardRetrievalEngine>();
+    return {
+      async retrieve(input) {
+        const semantic = input.policy.channels.semantic;
+        if (!semantic.enabled) {
+          return defaultCoreReportCardRetrievalEngine.retrieve(input);
+        }
+        if (!semantic.providerId || !semantic.model || !semantic.dimensions) {
+          return { available: false, candidates: [], channelResults: [] };
+        }
+        const engineKey = JSON.stringify({
+          providerId: semantic.providerId,
+          model: semantic.model,
+          dimensions: semantic.dimensions,
+          normalized: semantic.normalized,
+          sendDimensions: semantic.sendDimensions,
+          batchSize: semantic.batchSize,
+          timeoutMs: semantic.timeoutMs
+        });
+        let engine = enginesBySemanticIdentity.get(engineKey);
+        if (!engine) {
+          let provider: ReturnType<typeof registry.getProviderDefinition>;
+          try {
+            provider = registry.getProviderDefinition(semantic.providerId);
+          } catch {
+            return { available: false, candidates: [], channelResults: [] };
+          }
+          if (provider.authScheme !== "bearer" || !provider.apiKeyRef) {
+            return { available: false, candidates: [], channelResults: [] };
+          }
+          const apiKeyRef = provider.apiKeyRef;
+          const embeddingClient = new OpenAiCompatibleEmbeddingClient(
+            {
+              providerId: provider.id,
+              baseUrl: provider.baseUrl,
+              model: semantic.model,
+              dimensions: semantic.dimensions,
+              normalized: semantic.normalized,
+              sendDimensions: semantic.sendDimensions,
+              batchSize: semantic.batchSize,
+              timeoutMs: semantic.timeoutMs
+            },
+            {
+              resolveApiKey: async () => llmCredentialStore.resolveApiKey(apiKeyRef)
+            },
+            { fetch: options.fetch }
+          );
+          engine = createEmbeddingReportCardRetrievalEngine({ embeddingClient });
+          enginesBySemanticIdentity.set(engineKey, engine);
+        }
+        return engine.retrieve(input);
       }
     };
   }
@@ -2130,6 +2204,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
     runPipelines(): Promise<void>;
     totalTemplateTargetCount: number;
   }): {
+    abortSignal: AbortSignal;
     beginWindow(): void;
     endWindow(): void;
     runtime: JobRuntime;
@@ -2143,6 +2218,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
     wakeAllWaiters(): void;
   } {
     const eventBus = createEventBus<JobRuntimeEvent>();
+    const abortController = new AbortController();
     let state: ParallelTemplateBatchRuntimeState | undefined;
     let activeJobId: string | null = null;
     let fatalAbortError: TemplateBatchPipelineAbortError | null = null;
@@ -2233,6 +2309,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
 
     function rememberFatalStop(error: unknown): void {
       fatalAbortError ??= new TemplateBatchPipelineAbortError(toSafeErrorMessage(error), "fatal_config");
+      if (!abortController.signal.aborted) abortController.abort(fatalAbortError);
       wakeAllWaiters();
     }
 
@@ -2407,26 +2484,38 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
             totalWindowCount: input.totalTemplateTargetCount
           });
           await input.runPipelines();
+          const terminalAbort = shouldAbort();
+          if (terminalAbort) {
+            throw terminalAbort;
+          }
           await finishTerminal("completed");
           return { ok: true, state: cloneCurrentState()! };
         } catch (error) {
-          if (error instanceof TemplateBatchPipelineAbortError) {
-            if (error.code === "cancelled") {
+          if (!(error instanceof TemplateBatchPipelineAbortError)) {
+            // Register real failures before re-reading control state so the
+            // documented fatal > delete > cancel priority is preserved even
+            // for bootstrap failures outside the batch coordinator.
+            rememberFatalStop(error);
+          }
+          // AbortSignal preserves only its first reason, while job control has
+          // an explicit fatal > delete > cancel priority. Re-read current state
+          // at the terminal boundary so a later higher-priority action wins.
+          const effectiveError = shouldAbort() ?? error;
+          if (effectiveError instanceof TemplateBatchPipelineAbortError) {
+            if (effectiveError.code === "cancelled") {
               await finishTerminal("cancelled");
               return { ok: true, state: cloneCurrentState()! };
             }
-            if (error.code === "deleted") {
+            if (effectiveError.code === "deleted") {
               await finishTerminal("deleted");
               return { ok: true, state: cloneCurrentState()! };
             }
-            const message = error.message || "Job failed";
+            const message = effectiveError.message || "Job failed";
             await finishTerminal("failed", message);
             return { ok: false, error: { code: "job_failed", message } };
           }
 
-          const message = error instanceof Error ? error.message : "Job failed";
-          fatalAbortError ??= new TemplateBatchPipelineAbortError(message, "fatal_config");
-          wakeAllWaiters();
+          const message = effectiveError instanceof Error ? effectiveError.message : "Job failed";
           await finishTerminal("failed", message);
           return { ok: false, error: { code: "job_failed", message } };
         } finally {
@@ -2468,6 +2557,9 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
           return { ok: false, error: { code: "invalid_job_state", currentStatus: state.status } };
         }
         state.cancelRequested = true;
+        if (!abortController.signal.aborted) {
+          abortController.abort(new TemplateBatchPipelineAbortError("cancel requested", "cancelled"));
+        }
         await emit("job.cancel.requested", { jobId });
         wakeAllWaiters();
         return { ok: true };
@@ -2480,6 +2572,9 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
           return { ok: false, error: { code: "invalid_job_state", currentStatus: state.status } };
         }
         state.deleteRequested = true;
+        if (!abortController.signal.aborted) {
+          abortController.abort(new TemplateBatchPipelineAbortError("delete requested", "deleted"));
+        }
         wakeAllWaiters();
         if (activeWindowCount === 0 || activeWindowCount === inWindowRetryWaitCount) {
           await settled;
@@ -2495,6 +2590,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
     };
 
     return {
+      abortSignal: abortController.signal,
       beginWindow() {
         activeWindowCount += 1;
       },
@@ -2549,9 +2645,10 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
     manifestWindow: RuntimeWindowManifestWindow;
     recordFailedUsage(usage: TokenUsage): Promise<void>;
     shouldAbort(): unknown;
+    abortSignal: AbortSignal;
+    retrievalEngine?: ReportCardRetrievalEngine;
     totalWindowCount: number;
     waitForRequestRetry(delayMs: number): Promise<void>;
-    waitForRunPermission(): Promise<void>;
   }): Promise<TemplateBatchPipelineProcessResult> {
     const coveragePlan = input.batchContext.coveragePlanByWindowId.get(input.manifestWindow.windowId);
     if (!coveragePlan) {
@@ -2593,7 +2690,6 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
 
     try {
       for (const template of coveragePlan.templatesToProcess) {
-        await input.waitForRunPermission();
         const abort = input.shouldAbort();
         if (abort) {
           throw abort;
@@ -2686,7 +2782,8 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         },
         now: () => options.clock.now(),
         shouldAbort: input.shouldAbort,
-        waitForRunPermission: input.waitForRunPermission,
+        abortSignal: input.abortSignal,
+        retrievalEngine: input.retrievalEngine,
         withReportLock: (action) => withStagedReportWriteLock(reportLockKey, action),
         onContextManifest: async (manifest) => {
           await appendStagedContextManifest({
@@ -2902,6 +2999,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
 
   return {
     async runJobWindows({ artifacts, job }) {
+      const retrievalEngine = await createConfiguredRetrievalEngine();
       const reportArtifacts: WindowRunArtifacts = {
         ...artifacts,
         templates: artifacts.templates.map(toFormalReportTemplate)
@@ -3105,7 +3203,6 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
                 },
                 now: () => options.clock.now(),
                 shouldAbort: runtimeControls.shouldAbort,
-                waitForRunPermission: runtimeControls.waitForRunPermission,
                 onContextManifest: (manifest) =>
                   appendStagedContextManifest({
                     batch,
@@ -3193,9 +3290,10 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
                   manifestWindow,
                   recordFailedUsage: runtimeControls.recordAuxiliaryUsage,
                   shouldAbort: runtimeControls.shouldAbort,
+                  abortSignal: runtimeControls.abortSignal,
+                  retrievalEngine,
                   totalWindowCount: runtimeInput.windows.length,
-                  waitForRequestRetry: runtimeControls.waitForInWindowRetry,
-                  waitForRunPermission: runtimeControls.waitForRunPermission
+                  waitForRequestRetry: runtimeControls.waitForInWindowRetry
                 });
                 const windowEndedAt = monotonicNow();
                 const tokenPlanWaitElapsedDuringWindow = Math.max(

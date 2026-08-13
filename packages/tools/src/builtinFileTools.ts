@@ -116,7 +116,8 @@ export class ToolExecutionError extends Error {
       | "FIELD_AMBIGUOUS"
       | "INVALID_FIELD_CONTENT"
       | "INVALID_CARD_CONTENT",
-    readonly output?: string
+    readonly output?: string,
+    readonly recoverableByModel = false
   ) {
     super(message);
     this.name = "ToolExecutionError";
@@ -145,6 +146,13 @@ export async function executeBuiltinFileTool(name: string, rawArguments: unknown
 
     if (name === "upsert_report_section") {
       return executeUpsertReportSection(rawArguments, context);
+    }
+
+    if (name === "reject_report_card_match") {
+      throw new ToolExecutionError(
+        "reject_report_card_match is a staged-pipeline control decision and cannot be executed as a file tool",
+        "INVALID_ARGUMENTS"
+      );
     }
 
     if (isReportCardMergeToolName(name)) {
@@ -202,7 +210,12 @@ async function executeReportCardMergeTool(
       expectedReportHash: scope.expectedReportHash,
       matchedCardIds: scope.matchedCardIds
     };
-    const decision = normalizeReportCardMergeDecision(name, rawArguments, scope, currentContent, reportRelativePath);
+    let decision: NormalizedReportCardMergeDecision;
+    try {
+      decision = normalizeReportCardMergeDecision(name, rawArguments, scope, currentContent, reportRelativePath);
+    } catch (error) {
+      throw asModelInputToolError(error);
+    }
     const result = scope.mergeMode === "whole_card"
       ? applyReportCardChanges({
           ...common,
@@ -219,7 +232,12 @@ async function executeReportCardMergeTool(
         });
 
     if (!result.ok) {
-      throw new ToolExecutionError(result.message, mapReportCardChangeErrorCode(result.code));
+      throw new ToolExecutionError(
+        result.message,
+        mapReportCardChangeErrorCode(result.code),
+        undefined,
+        result.recoverableByModel
+      );
     }
 
     const summaries = scope.mergeMode === "whole_card"
@@ -449,8 +467,20 @@ function sameStringArray(left: readonly string[], right: readonly string[]): boo
 
 function validateSummaryLength(summary: string, maxChars: number): void {
   if (!Number.isSafeInteger(maxChars) || maxChars <= 0 || countUnicodeCodePoints(summary) > maxChars) {
-    throw new ToolExecutionError(`summary must not exceed ${maxChars} Unicode characters`, "INVALID_ARGUMENTS");
+    throw new ToolExecutionError(
+      `summary must not exceed ${maxChars} Unicode characters`,
+      "INVALID_ARGUMENTS",
+      undefined,
+      true
+    );
   }
+}
+
+function asModelInputToolError(error: unknown): ToolExecutionError {
+  if (error instanceof ToolExecutionError) {
+    return new ToolExecutionError(error.message, error.code, error.output, true);
+  }
+  throw error;
 }
 
 function assertNoInternalReportMetadata(content: string): void {

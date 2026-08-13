@@ -202,12 +202,12 @@ describe("staged card prompt contexts", () => {
     expect(body).toContain("变化摘要均应控制在 200 个 Unicode 字符以内");
     expect(body).toContain("apply_whole_card_changes");
     expect(body).toContain("skip_report_card_changes");
-    expect(context.toolNames).toEqual(["apply_whole_card_changes", "skip_report_card_changes"]);
+    expect(context.toolNames).toEqual(["apply_whole_card_changes", "skip_report_card_changes", "reject_report_card_match"]);
     expect(context.manifest).toMatchObject({
       stage: "merge",
       mergeMode: "whole_card",
       candidateId: candidate.candidateId,
-      enabledTools: ["apply_whole_card_changes", "skip_report_card_changes"]
+      enabledTools: ["apply_whole_card_changes", "skip_report_card_changes", "reject_report_card_match"]
     });
   });
 
@@ -295,7 +295,7 @@ describe("staged card prompt contexts", () => {
     expect(firstBody).not.toContain("index-hash");
     expect(firstBody).not.toContain("field-hash-1");
     expect(firstBody).toContain("操作类型、字段名、批次边界和 Hash 由宿主");
-    expect(first.toolNames).toEqual(["apply_field_batch_changes", "skip_report_card_changes"]);
+    expect(first.toolNames).toEqual(["apply_field_batch_changes", "skip_report_card_changes", "reject_report_card_match"]);
     expect(first.manifest).toMatchObject({ stage: "merge", mergeMode: "field_batch", batchId: "batch-0001" });
   });
 

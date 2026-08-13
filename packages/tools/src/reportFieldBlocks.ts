@@ -1,3 +1,5 @@
+import { inspectMarkdownStructure } from "@novel-extractor/markdown";
+
 export interface ReportFieldQuery {
   cardName: string;
   fields: string[];
@@ -541,29 +543,19 @@ function reportTitleFromFileName(outputFileName: string): string {
 }
 
 export function parseMarkdownCardBlocks(content: string): MarkdownCardBlock[] {
-  const lines = splitLinesWithEndings(content);
   const headings: Array<{ level: number; name: string; start: number; end: number }> = [];
-  let offset = 0;
-  let insideFence = false;
 
-  for (const lineWithEnding of lines) {
-    const line = stripLineEnding(lineWithEnding);
-    const trimmed = line.trim();
-    if (/^(```|~~~)/u.test(trimmed)) {
-      insideFence = !insideFence;
+  for (const line of inspectMarkdownStructure(content).lines) {
+    if (line.insideFence) continue;
+    const match = /^(#{1,6})\s+(.+?)\s*#*\s*$/u.exec(line.text);
+    if (match !== null) {
+      headings.push({
+        level: match[1].length,
+        name: match[2].trim(),
+        start: line.start,
+        end: line.end
+      });
     }
-    if (!insideFence) {
-      const match = /^(#{1,6})\s+(.+?)\s*#*\s*$/u.exec(line);
-      if (match !== null) {
-        headings.push({
-          level: match[1].length,
-          name: match[2].trim(),
-          start: offset,
-          end: offset + lineWithEnding.length
-        });
-      }
-    }
-    offset += lineWithEnding.length;
   }
 
   return headings.flatMap((heading, index) => {
@@ -590,24 +582,14 @@ export function parseMarkdownFieldBlocks(
   }
 
   const body = content.slice(card.bodyRange.start, card.bodyRange.end);
-  const lines = splitLinesWithEndings(body);
   const starts: Array<{ name: string; start: number }> = [];
-  let offset = card.bodyRange.start;
-  let insideFence = false;
 
-  for (const lineWithEnding of lines) {
-    const line = stripLineEnding(lineWithEnding);
-    const trimmed = line.trim();
-    if (/^(```|~~~)/u.test(trimmed)) {
-      insideFence = !insideFence;
+  for (const line of inspectMarkdownStructure(body).lines) {
+    if (line.insideFence) continue;
+    const field = parseFieldLine(line.text);
+    if (field !== undefined) {
+      starts.push({ name: field.name, start: card.bodyRange.start + line.start });
     }
-    if (!insideFence) {
-      const field = parseFieldLine(line);
-      if (field !== undefined) {
-        starts.push({ name: field.name, start: offset });
-      }
-    }
-    offset += lineWithEnding.length;
   }
 
   return starts.map((field, index) => ({
@@ -626,24 +608,14 @@ function parseFieldsInCard(content: string, card: ParsedCard): ParsedField[] {
 
 function parseLevelFourSectionBlocks(content: string, card: MarkdownCardBlock): MarkdownFieldBlock[] {
   const body = content.slice(card.bodyRange.start, card.bodyRange.end);
-  const lines = splitLinesWithEndings(body);
   const starts: Array<{ name: string; start: number }> = [];
-  let offset = card.bodyRange.start;
-  let insideFence = false;
 
-  for (const lineWithEnding of lines) {
-    const line = stripLineEnding(lineWithEnding);
-    const trimmed = line.trim();
-    if (/^(```|~~~)/u.test(trimmed)) {
-      insideFence = !insideFence;
+  for (const line of inspectMarkdownStructure(body).lines) {
+    if (line.insideFence) continue;
+    const heading = /^(#{1,6})\s+(.+?)\s*#*\s*$/u.exec(line.text);
+    if (heading !== null && heading[1].length === 4) {
+      starts.push({ name: heading[2].trim(), start: card.bodyRange.start + line.start });
     }
-    if (!insideFence) {
-      const heading = /^(#{1,6})\s+(.+?)\s*#*\s*$/u.exec(line);
-      if (heading !== null && heading[1].length === 4) {
-        starts.push({ name: heading[2].trim(), start: offset });
-      }
-    }
-    offset += lineWithEnding.length;
   }
 
   return starts.map((field, index) => ({
@@ -696,14 +668,6 @@ function detectDominantLineEnding(value: string): string {
   const crlf = value.match(/\r\n/gu)?.length ?? 0;
   const bareLf = (value.match(/\n/gu)?.length ?? 0) - crlf;
   return crlf > bareLf ? "\r\n" : "\n";
-}
-
-function splitLinesWithEndings(content: string): string[] {
-  return content.match(/[^\n]*(?:\n|$)/gu)?.filter((line) => line !== "") ?? [];
-}
-
-function stripLineEnding(value: string): string {
-  return value.replace(/\r?\n$/u, "");
 }
 
 function trimEndLineEndings(value: string): string {

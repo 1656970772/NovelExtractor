@@ -2,7 +2,8 @@ import type {
   ProviderApiFormat,
   ProviderKind,
   ProviderPreset,
-  ProviderReasoningCapability
+  ProviderReasoningCapability,
+  ProviderToolChoicePolicy
 } from "@novel-extractor/config";
 import type { ApiKeyRef, ProviderConfig } from "@novel-extractor/domain";
 
@@ -33,6 +34,7 @@ export interface LlmProviderDefinition {
   baseUrl: string;
   authScheme: ProviderPreset["authScheme"];
   apiFormat: ProviderApiFormat;
+  toolChoicePolicy: ProviderToolChoicePolicy;
   reasoning?: ProviderReasoningCapability;
   apiKeyRef?: ApiKeyRef;
   allowsUserModels: boolean;
@@ -100,6 +102,7 @@ export function createPresetProviderDefinition(
     baseUrl: preset.baseUrl,
     authScheme: preset.authScheme,
     apiFormat: preset.apiFormat,
+    toolChoicePolicy: preset.toolChoicePolicy,
     reasoning: preset.reasoning ? { ...preset.reasoning } : undefined,
     allowsUserModels: preset.allowsUserModels,
     models: preset.models.map((_model, index) => createPresetModelDefinition(preset, index))
@@ -156,6 +159,7 @@ function createConfiguredProviderDefinition(
     baseUrl,
     authScheme: preset.authScheme,
     apiFormat: preset.apiFormat,
+    toolChoicePolicy: preset.toolChoicePolicy,
     reasoning: preset.reasoning ? { ...preset.reasoning } : undefined,
     apiKeyRef: providerConfig.apiKeyRef,
     allowsUserModels: preset.allowsUserModels,

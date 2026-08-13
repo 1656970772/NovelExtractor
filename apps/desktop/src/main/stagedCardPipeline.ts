@@ -2,6 +2,9 @@ import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type {
+  CardRetrievalChannelsDefaults,
+  CardRetrievalPoolDefaults,
+  CardRetrievalStrategyProfile,
   StagedCardFlowDefaults,
   StagedPromptContractVersion
 } from "@novel-extractor/config";
@@ -13,6 +16,7 @@ import type { ChatCompletionMessage, ToolChoice } from "@novel-extractor/llm";
 import {
   applyWholeCardChanges,
   buildReportFieldManifest,
+  createReportCardId,
   executeBuiltinFileTool,
   getEnabledTools,
   hashReportContent,
@@ -31,6 +35,7 @@ import {
   createInitialStagedCardProcessingState,
   createStagedCardArtifactStore,
   getNextPendingFieldBatch,
+  rejectStagedCardMatch,
   resumeFailedStagedCardCandidate,
   transitionStagedCardCandidate,
   type StagedCardArtifact,
@@ -50,6 +55,26 @@ import {
   type ReportCardIndexSummaryRequest,
   type ReportCardIndexSummaryResponse
 } from "./reportCardIndex";
+import {
+  ensureReportCardRetrievalManifest,
+  type CardRetrievalDocument,
+  type CardRetrievalDocumentAdapter
+} from "./reportCardRetrievalIndex";
+import {
+  retrieveReportCardCandidates,
+  type ReportCardRetrievalEngine,
+  type ReportCardRetrievalPolicy,
+  type ReportCardRetrievalQueryAdapter,
+  type ReportCardRetrievalServiceResult
+} from "./reportCardRetrievalService";
+import {
+  loadCardRetrievalTrace,
+  saveCardRetrievalTrace,
+  withPendingWeakLabelObservation,
+  withRejectedWeakLabelObservation,
+  withWeakLabelObservation,
+  type CardRetrievalTrace
+} from "./reportCardRetrievalTrace";
 import {
   buildExtractStageContext,
   buildFieldBatchMergeStageContext,
@@ -87,8 +112,10 @@ import {
   type StagedSensitiveInputPolicy
 } from "./stagedSensitiveRecovery";
 import {
+  toReportCardRetrievalManifestRelativePath,
   toReportCardIndexIdentity,
-  toReportCardIndexRelativePath
+  toReportCardIndexRelativePath,
+  toStagedCardRetrievalTraceRelativePath
 } from "./templateBatchArtifacts";
 
 export type StagedCardPipelineErrorCode =
@@ -97,6 +124,8 @@ export type StagedCardPipelineErrorCode =
   | "STAGED_RESPONSE_REPAIR_EXHAUSTED"
   | "STAGED_MATCH_TOOL_CALL_INVALID"
   | "STAGED_MERGE_TOOL_CALL_INVALID"
+  | "STAGED_MATCH_REJECTED_AFTER_PARTIAL_WRITE"
+  | "STAGED_MATCH_REJECTION_LIMIT_EXCEEDED"
   | "STAGED_INTERMEDIATE_IDENTITY_CONFLICT"
   | "REPORT_CARD_INDEX_BOOTSTRAP_FAILED"
   | "REPORT_CARD_INDEX_INCONSISTENT"
@@ -256,10 +285,18 @@ export interface StagedCardPipelineInput {
   resolveContextBudget?: () => StagedCardPipelineContextBudget;
   now: () => string;
   shouldAbort?: () => unknown;
+  /** Cancels optional retrieval network work immediately on job cancel/delete. */
+  abortSignal?: AbortSignal;
   waitForRunPermission?: () => Promise<void>;
   withReportLock?: <T>(action: () => Promise<T>) => Promise<T>;
   onContextManifest?: (manifest: StagedContextManifest) => Promise<void> | void;
   onReportCardIndexChanged?: (event: StagedCardReportIndexChangeEvent) => Promise<void> | void;
+  /** Optional retrieval adapters keep template policy and semantic recall outside the pipeline. */
+  retrievalEngine?: ReportCardRetrievalEngine;
+  retrievalDocumentAdapter?: CardRetrievalDocumentAdapter;
+  retrievalQueryAdapter?: ReportCardRetrievalQueryAdapter;
+  saveRetrievalTrace?: (trace: CardRetrievalTrace) => Promise<void>;
+  onRetrievalTraceError?: (error: unknown, trace: CardRetrievalTrace) => Promise<void> | void;
   onMergeToolParameterError?: (event: StagedMergeToolParameterErrorEvent) => Promise<void> | void;
   /**
    * Generic bridge from an exhausted staged retry policy to the host's model
@@ -301,6 +338,7 @@ interface MatchResponse {
   result: "new" | "matched" | "uncertain";
   matchedCardIds: string[];
   reason: string;
+  createCandidateCard: boolean;
 }
 
 interface MergeToolResult {
@@ -310,6 +348,26 @@ interface MergeToolResult {
   changedFieldIds: string[];
   summaries: Array<{ targetCardId: string; summary: string }>;
   cardChangeSummaries: Array<{ targetCardId: string; summary: string }>;
+}
+
+interface MergeMatchRejection {
+  outcome: "match_rejected";
+  rejectedCardIds: string[];
+  reason: string;
+}
+
+type MergeDecisionResult = MergeToolResult | MergeMatchRejection;
+
+function assertMatchRejectionLimit(
+  input: StagedCardPipelineInput,
+  candidate: StagedCardCandidateProcessingState
+): void {
+  if ((candidate.matchRejectionCount ?? 0) >= input.defaults.maxMatchRejectionRounds) {
+    throw new StagedCardPipelineError(
+      "STAGED_MATCH_REJECTION_LIMIT_EXCEEDED",
+      `candidate ${candidate.candidateId} exceeded ${input.defaults.maxMatchRejectionRounds} merge-stage match rejection rounds`
+    );
+  }
 }
 
 interface StructuredResponseContract {
@@ -447,7 +505,11 @@ function boundaryProfile(input: StagedCardPipelineInput): ReportCardBoundaryProf
 }
 
 function rulesSemanticHash(input: StagedCardPipelineInput): string {
-  const { modelInteractionMaxChars: _capacityOnly, ...semanticDefaults } = input.defaults;
+  const {
+    modelInteractionMaxChars: _capacityOnly,
+    cardRetrieval: _retrievalOnly,
+    ...semanticDefaults
+  } = input.defaults;
   return (
     input.rulesSemanticHash ??
     hashJson({
@@ -937,7 +999,256 @@ function validateMatch(value: unknown, index: ReportCardIndex): MatchResponse {
   if ((result === "new") !== (matchedCardIds.length === 0)) {
     throw new Error("new and existing match shapes are inconsistent");
   }
-  return { result, matchedCardIds, reason: requiredString(value.reason, "match.reason") };
+  if (typeof value.createCandidateCard !== "boolean") {
+    throw new Error("createCandidateCard must be a boolean");
+  }
+  if (result === "new" && !value.createCandidateCard) {
+    throw new Error("a new match result must create the candidate card");
+  }
+  return {
+    result,
+    matchedCardIds,
+    reason: requiredString(value.reason, "match.reason"),
+    createCandidateCard: value.createCandidateCard
+  };
+}
+
+function mergeRetrievalProfile(
+  pool: CardRetrievalPoolDefaults,
+  channels: CardRetrievalChannelsDefaults,
+  profile: CardRetrievalStrategyProfile | undefined
+): { pool: CardRetrievalPoolDefaults; channels: CardRetrievalChannelsDefaults } {
+  if (!profile) {
+    return { pool, channels };
+  }
+  return {
+    pool: { ...pool, ...(profile.pool ?? {}) },
+    channels: {
+      exactName: { ...channels.exactName, ...(profile.channels?.exactName ?? {}) },
+      alias: { ...channels.alias, ...(profile.channels?.alias ?? {}) },
+      mention: {
+        ...channels.mention,
+        ...(profile.channels?.mention ?? {}),
+        stopNames: [...(profile.channels?.mention?.stopNames ?? channels.mention.stopNames)]
+      },
+      lexical: {
+        ...channels.lexical,
+        ...(profile.channels?.lexical ?? {}),
+        chineseNgrams: [
+          ...(profile.channels?.lexical?.chineseNgrams ?? channels.lexical.chineseNgrams)
+        ],
+        fieldWeights: {
+          ...(profile.channels?.lexical?.fieldWeights ?? channels.lexical.fieldWeights)
+        },
+        queryViews: structuredClone(
+          profile.channels?.lexical?.queryViews ?? channels.lexical.queryViews
+        )
+      },
+      semantic: { ...channels.semantic, ...(profile.channels?.semantic ?? {}) },
+      relationship: {
+        ...channels.relationship,
+        ...(profile.channels?.relationship ?? {}),
+        relationTypes: {
+          ...(profile.channels?.relationship?.relationTypes ?? channels.relationship.relationTypes)
+        }
+      }
+    }
+  };
+}
+
+function resolveRetrievalPolicy(
+  input: StagedCardPipelineInput,
+  reportIdentity: string
+): ReportCardRetrievalPolicy {
+  const configured = input.defaults.cardRetrieval;
+  // Overrides are alternatives, not layers: the report-specific profile owns
+  // the full override when present; otherwise the template profile is used.
+  const selectedProfile =
+    configured.profileOverrides[reportIdentity] ??
+    configured.profileOverrides[input.template.templateId];
+  const resolved = mergeRetrievalProfile(
+    structuredClone(configured.pool),
+    structuredClone(configured.channels),
+    selectedProfile
+  );
+  const policyInput = {
+    contractVersion: configured.contractVersion,
+    mode: configured.mode,
+    fallback: configured.fallback,
+    pool: resolved.pool,
+    channels: resolved.channels,
+    reportIdentity,
+    templateId: input.template.templateId
+  };
+  return {
+    mode: configured.mode,
+    policyHash: hashJson(policyInput),
+    fallback: structuredClone(configured.fallback),
+    pool: resolved.pool,
+    channels: resolved.channels
+  };
+}
+
+interface RetrievalDocumentCache {
+  key?: string;
+  documents?: CardRetrievalDocument[];
+}
+
+async function prepareMatchIndex(input: {
+  pipeline: StagedCardPipelineInput;
+  candidate: StagedCardCandidate;
+  index: ReportCardIndex;
+  rejectedCardIds: readonly string[];
+  cache: RetrievalDocumentCache;
+}): Promise<ReportCardRetrievalServiceResult> {
+  const reportIdentity = reportCardIndexIdentity(input.pipeline);
+  const policy = resolveRetrievalPolicy(input.pipeline, reportIdentity);
+  let documents: CardRetrievalDocument[] = [];
+  if (policy.mode !== "full_index") {
+    const cacheKey = hashJson({
+      reportHash: input.index.reportHash,
+      policyHash: policy.policyHash,
+      reportIdentity
+    });
+    if (input.cache.key === cacheKey && input.cache.documents) {
+      documents = input.cache.documents;
+    } else {
+      try {
+        const ensured = await ensureReportCardRetrievalManifest({
+          projectRoot: input.pipeline.projectRoot,
+          manifestRelativePath: toReportCardRetrievalManifestRelativePath(
+            input.pipeline.bookId,
+            reportIdentity,
+            input.pipeline.defaults.cardRetrieval.cacheRelativeDirectory
+          ),
+          reportIdentity,
+          reportRelativePath: input.pipeline.reportRelativePath,
+          reportContent: await readReport(input.pipeline),
+          index: input.index,
+          policyHash: policy.policyHash,
+          boundaryProfile: boundaryProfile(input.pipeline),
+          embeddingTextMaxChars: policy.channels.semantic.documentMaxChars,
+          relationshipPolicy: policy.channels.relationship.enabled
+            ? policy.channels.relationship
+            : undefined,
+          adapter: input.pipeline.retrievalDocumentAdapter,
+          now: input.pipeline.now
+        });
+        documents = ensured.documents;
+        input.cache.key = cacheKey;
+        input.cache.documents = documents;
+      } catch {
+        // An empty document set is intentionally handed to the service so it
+        // records an explicit retrieval_unavailable fallback or typed failure
+        // according to the configured policy. The raw construction error may
+        // contain filesystem details and is not copied into the trace.
+        documents = [];
+      }
+    }
+  }
+  return retrieveReportCardCandidates({
+    reportIdentity,
+    index: input.index,
+    documents,
+    candidate: input.candidate,
+    excludedCardIds: input.rejectedCardIds,
+    policy,
+    now: input.pipeline.now,
+    engine: input.pipeline.retrievalEngine,
+    queryAdapter: input.pipeline.retrievalQueryAdapter,
+    signal: input.pipeline.abortSignal
+  });
+}
+
+async function persistRetrievalTrace(input: {
+  pipeline: StagedCardPipelineInput;
+  trace: CardRetrievalTrace;
+  rematchRound: number;
+}): Promise<void> {
+  if (input.trace.requestedMode === "full_index") {
+    return;
+  }
+  try {
+    if (input.pipeline.saveRetrievalTrace) {
+      await input.pipeline.saveRetrievalTrace(input.trace);
+    } else {
+      await saveCardRetrievalTrace({
+        projectRoot: input.pipeline.projectRoot,
+        traceRelativePath: retrievalTraceRelativePath(
+          input.pipeline,
+          input.trace.candidateId,
+          input.rematchRound
+        ),
+        trace: input.trace
+      });
+    }
+  } catch (error) {
+    try {
+      await input.pipeline.onRetrievalTraceError?.(error, input.trace);
+    } catch {
+      // Retrieval diagnostics are non-authoritative and cannot fail report processing.
+    }
+  }
+}
+
+function retrievalTraceRelativePath(
+  pipeline: StagedCardPipelineInput,
+  candidateId: string,
+  rematchRound: number
+): string {
+  return toStagedCardRetrievalTraceRelativePath(
+    pipeline.jobId,
+    pipeline.window.windowId,
+    pipeline.template.templateId,
+    candidateId,
+    rematchRound
+  );
+}
+
+interface PendingWeakLabelTrace {
+  trace: CardRetrievalTrace;
+  rematchRound: number;
+}
+
+async function finalizeWeakLabelTrace(input: {
+  pipeline: StagedCardPipelineInput;
+  traces: Map<string, PendingWeakLabelTrace>;
+  candidateId: string;
+  rematchRound: number;
+  outcome: "accepted" | "rejected";
+  cardIds: readonly string[];
+}): Promise<void> {
+  let pending = input.traces.get(input.candidateId);
+  if (!pending && !input.pipeline.saveRetrievalTrace) {
+    try {
+      const recovered = await loadCardRetrievalTrace({
+        projectRoot: input.pipeline.projectRoot,
+        traceRelativePath: retrievalTraceRelativePath(
+          input.pipeline,
+          input.candidateId,
+          input.rematchRound
+        )
+      });
+      if (recovered) {
+        pending = { trace: recovered, rematchRound: input.rematchRound };
+      }
+    } catch {
+      // Recovery of diagnostic data must not affect formal report processing.
+    }
+  }
+  if (!pending) return;
+  const finalizedCardIds = input.outcome === "rejected"
+    ? input.cardIds.filter((cardId) => !pending!.trace.excludedCardIds.includes(cardId))
+    : input.cardIds;
+  const trace = input.outcome === "accepted"
+    ? withWeakLabelObservation(pending.trace, finalizedCardIds)
+    : withRejectedWeakLabelObservation(pending.trace, finalizedCardIds);
+  await persistRetrievalTrace({
+    pipeline: input.pipeline,
+    trace,
+    rematchRound: pending.rematchRound
+  });
+  input.traces.delete(input.candidateId);
 }
 
 function parseToolResult(value: unknown): MergeToolResult {
@@ -1422,50 +1733,69 @@ export async function extractStagedCardArtifact(
   return { reused: false, artifact, paths };
 }
 
-function indexPromptCards(index: ReportCardIndex) {
-  return index.cards.map((card) => ({
-    cardId: card.cardId,
-    cardName: card.cardName,
-    summary: card.summary
-  }));
-}
-
 async function matchCandidate(
   input: StagedCardPipelineInput,
   candidate: StagedCardCandidate,
   index: ReportCardIndex,
-  usage: StagedCardPipelineResult["usage"]
-): Promise<MatchResponse> {
+  usage: StagedCardPipelineResult["usage"],
+  rejectedCardIds: readonly string[],
+  retrievalCache: RetrievalDocumentCache,
+  rematchRound: number
+): Promise<{ match: MatchResponse; retrieval: ReportCardRetrievalServiceResult }> {
+  const retrieval = await prepareMatchIndex({
+    pipeline: input,
+    candidate,
+    index,
+    rejectedCardIds,
+    cache: retrievalCache
+  });
+  const visibleCardIds = new Set(retrieval.cards.map((card) => card.cardId));
+  const visibleIndex: ReportCardIndex = {
+    ...index,
+    cards: index.cards.filter((card) => visibleCardIds.has(card.cardId))
+  };
   const context = decorateContext(
     input,
     usesV2PromptContract(input)
       ? buildMatchStageContextV2({
           candidate,
-          indexCards: indexPromptCards(index),
+          indexCards: retrieval.cards,
           budgetChars: input.defaults.modelInteractionMaxChars
         })
       : buildMatchStageContext({
           outputFileName: input.template.outputFileName,
-          indexHash: hashJson(index),
+          indexHash: hashJson(visibleIndex),
           candidate,
-          indexCards: indexPromptCards(index),
+          indexCards: retrieval.cards,
           budgetChars: input.defaults.modelInteractionMaxChars
         }),
-    { candidateId: candidate.candidateId }
+    {
+      candidateId: candidate.candidateId,
+      retrievalMode: retrieval.requestedMode,
+      retrievalSource: retrieval.effectiveSource,
+      retrievalPolicyHash: retrieval.policyHash,
+      retrievalPoolHash: retrieval.poolHash,
+      retrievalFullIndexCount: retrieval.trace.fullIndexCount,
+      retrievalCandidateCount: retrieval.trace.selectedCount,
+      ...(retrieval.fallbackReason === undefined
+        ? {}
+        : { retrievalFallbackReason: retrieval.fallbackReason })
+    }
   );
   const allowedToolNames = stageTools(input, "match");
-  return requestValidatedSingleToolCallWithCorrection({
+  const match = await requestValidatedSingleToolCallWithCorrection({
     pipeline: input,
     initialContext: context,
     allowedToolNames,
     parameterRules: {
       allowedTools: {
         [STAGED_CARD_MATCH_TOOL_NAME]: {
-          required: ["result", "matchedCardIds", "reason"],
+          required: ["result", "matchedCardIds", "reason", "createCandidateCard"],
           result: ["new", "matched", "uncertain"],
           rules: [
             "new 的 matchedCardIds 必须为空数组。",
             "matched 或 uncertain 的 matchedCardIds 必须至少包含一个 indexCards 中真实存在且不重复的 cardId。",
+            "createCandidateCard 必须是布尔值；候选自身是独立新卡且同时影响旧卡时应为 true。",
             "reason 必须是非空字符串。"
           ]
         }
@@ -1481,17 +1811,25 @@ async function matchCandidate(
             .join("; ")}`
         );
       }
-      return validateMatch(toolCall.arguments, index);
+      return validateMatch(toolCall.arguments, visibleIndex);
     },
     exhaustedErrorCode: "STAGED_MATCH_TOOL_CALL_INVALID",
     exhaustedMessage: "match stage did not produce one valid submit_match_result tool call after corrections",
     usage
   });
+  // A match is only a provisional weak label until merge accepts it. Keeping the
+  // first trace pending prevents a later merge rejection from inflating recall.
+  const observedTrace = retrieval.requestedMode === "shadow"
+    ? withPendingWeakLabelObservation(retrieval.trace)
+    : retrieval.trace;
+  await persistRetrievalTrace({ pipeline: input, trace: observedTrace, rematchRound });
+  return { match, retrieval: { ...retrieval, trace: observedTrace } };
 }
 
 async function addNewCard(
   input: StagedCardPipelineInput,
-  candidate: StagedCardCandidate
+  candidate: StagedCardCandidate,
+  expectedCardId: string
 ): Promise<{ changed: boolean; reportHash: string; cardId: string }> {
   return withReportLock(input, async () => {
     throwIfAborted(input);
@@ -1501,11 +1839,40 @@ async function addNewCard(
       reportRelativePath: input.reportRelativePath,
       boundaryProfile: boundaryProfile(input)
     });
+    const alreadyWrittenByIdentity = parsed.cards.find((card) => card.cardId === expectedCardId);
+    if (alreadyWrittenByIdentity) {
+      if (alreadyWrittenByIdentity.cardName.normalize("NFC").trim() !== candidate.cardName.normalize("NFC").trim()) {
+        throw new StagedCardPipelineError(
+          "REPORT_WRITE_FAILED",
+          `saved candidate card identity ${expectedCardId} now belongs to a different card`
+        );
+      }
+      return {
+        changed: false,
+        reportHash: parsed.reportHash,
+        cardId: alreadyWrittenByIdentity.cardId
+      };
+    }
     const alreadyWritten = parsed.cards.find(
       (card) => card.cardName === candidate.cardName && card.cardMarkdown.trim() === candidate.cardMarkdown.trim()
     );
     if (alreadyWritten) {
       return { changed: false, reportHash: parsed.reportHash, cardId: alreadyWritten.cardId };
+    }
+    const sameNameOccurrence = parsed.cards.filter(
+      (card) => card.cardName.normalize("NFC").trim() === candidate.cardName.normalize("NFC").trim()
+    ).length;
+    const nextCardId = createReportCardId({
+      reportRelativePath: input.reportRelativePath,
+      boundaryProfile: boundaryProfile(input),
+      cardName: candidate.cardName,
+      occurrence: sameNameOccurrence
+    });
+    if (nextCardId !== expectedCardId) {
+      throw new StagedCardPipelineError(
+        "REPORT_WRITE_FAILED",
+        `saved candidate card identity ${expectedCardId} no longer matches the next report slot`
+      );
     }
     const result = applyWholeCardChanges({
       content,
@@ -1553,7 +1920,7 @@ function createMergeToolParameterRules(input: {
   scope: ReportCardChangeExecutionScope;
 }): Record<string, unknown> {
   const fieldBatch = input.scope.mergeMode === "field_batch";
-  const [applyTool, skipTool] = stageTools(input.pipeline, "merge", input.scope.mergeMode);
+  const [applyTool, skipTool, rejectTool] = stageTools(input.pipeline, "merge", input.scope.mergeMode);
   return {
     allowedTools: {
       [applyTool]: fieldBatch
@@ -1570,6 +1937,10 @@ function createMergeToolParameterRules(input: {
       [skipTool]: {
         required: ["reason"],
         rule: "仅在确实无需修改时调用，reason 必须是非空字符串。"
+      },
+      [rejectTool]: {
+        required: ["rejectedCardIds", "reason"],
+        rule: "仅在匹配目标本身错误时调用；rejectedCardIds 必须是当前 matchedCardIds 的非空、不重复子集。"
       }
     },
     hostBound: [
@@ -1589,24 +1960,74 @@ function createMergeToolParameterRules(input: {
 }
 
 function isModelCorrectableMergeToolError(error: unknown): error is ToolExecutionError {
-  if (!(error instanceof ToolExecutionError)) return false;
-  if (error.message.includes("REPORT_HASH_CONFLICT")) return false;
-  return [
-    "INVALID_ARGUMENTS",
-    "CARD_NOT_FOUND",
-    "FIELD_NOT_FOUND",
-    "FIELD_AMBIGUOUS",
-    "INVALID_FIELD_CONTENT",
-    "INVALID_CARD_CONTENT"
-  ].includes(error.code);
+  return error instanceof ToolExecutionError && error.recoverableByModel;
+}
+
+function parseMergeMatchRejection(input: {
+  toolCall: StagedCardPipelineToolCall;
+  scope: ReportCardChangeExecutionScope;
+  allowMatchRejection: boolean;
+}): MergeMatchRejection | undefined {
+  if (input.toolCall.name !== "reject_report_card_match") {
+    return undefined;
+  }
+  const schema = getEnabledTools([input.toolCall.name])[0]!.parameters;
+  const schemaErrors = validateToolArguments(schema, input.toolCall.arguments);
+  if (schemaErrors.length > 0) {
+    throw new ToolExecutionError(
+      `reject match arguments failed schema validation: ${schemaErrors.map((error) => `${error.path} ${error.message}`).join("; ")}`,
+      "INVALID_ARGUMENTS",
+      undefined,
+      true
+    );
+  }
+  if (!isRecord(input.toolCall.arguments)) {
+    throw new ToolExecutionError("reject match arguments must be an object", "INVALID_ARGUMENTS", undefined, true);
+  }
+  const rejectedValue = input.toolCall.arguments.rejectedCardIds;
+  const rejectedCardIds = Array.isArray(rejectedValue) && rejectedValue.every((cardId) => typeof cardId === "string" && cardId.trim().length > 0)
+    ? rejectedValue.map((cardId) => (cardId as string).trim())
+    : [];
+  const reason = input.toolCall.arguments.reason;
+  if (typeof reason !== "string" || reason.trim().length === 0) {
+    throw new ToolExecutionError("reject reason must be a non-empty string", "INVALID_ARGUMENTS", undefined, true);
+  }
+  if (rejectedCardIds.length === 0 || new Set(rejectedCardIds).size !== rejectedCardIds.length) {
+    throw new ToolExecutionError(
+      "rejectedCardIds must be a non-empty unique array",
+      "INVALID_ARGUMENTS",
+      undefined,
+      true
+    );
+  }
+  if (!rejectedCardIds.every((cardId) => input.scope.matchedCardIds.includes(cardId))) {
+    throw new ToolExecutionError(
+      "rejectedCardIds must be a subset of the saved matchedCardIds",
+      "INVALID_ARGUMENTS",
+      undefined,
+      true
+    );
+  }
+  if (!input.allowMatchRejection) {
+    throw new StagedCardPipelineError(
+      "STAGED_MATCH_REJECTED_AFTER_PARTIAL_WRITE",
+      "the model rejected the saved match after an earlier field batch changed the formal report; automatic rematching stopped because the partial write cannot be rolled back safely"
+    );
+  }
+  return {
+    outcome: "match_rejected",
+    rejectedCardIds,
+    reason: reason.trim()
+  };
 }
 
 async function executeMergeDecisionWithCorrection(input: {
   pipeline: StagedCardPipelineInput;
   initialContext: StagedStageContext;
   scope: ReportCardChangeExecutionScope;
+  allowMatchRejection: boolean;
   usage?: StagedCardPipelineResult["usage"];
-}): Promise<MergeToolResult> {
+}): Promise<MergeDecisionResult> {
   let context = input.initialContext;
   const maxAttempts = input.pipeline.defaults.maxStructuredCorrectionRounds + 1;
   const fallbackState: StagedRetryModelFallbackState = { switchCount: 0 };
@@ -1666,6 +2087,14 @@ async function executeMergeDecisionWithCorrection(input: {
         continue;
       }
       try {
+        const rejection = parseMergeMatchRejection({
+          toolCall,
+          scope: input.scope,
+          allowMatchRejection: input.allowMatchRejection
+        });
+        if (rejection) {
+          return rejection;
+        }
         return await executeMergeTool(input.pipeline, toolCall, input.scope);
       } catch (error) {
         if (!isModelCorrectableMergeToolError(error)) throw error;
@@ -1832,10 +2261,23 @@ function receiptWasConsumedByState(
     return false;
   }
   if (receipt.mergeMode === "whole_card") {
+    if (candidate.createCandidateCard === true && candidate.status === "written_new") {
+      // The final self-card append advances the report hash beyond the related-card
+      // merge receipt. The candidate/merge-mode identity proves that receipt was
+      // already checkpointed before the terminal append.
+      return true;
+    }
     return (
       candidate.resultingReportHash === receipt.newReportHash &&
-      (candidate.status === "merged" ||
-        (candidate.status === "failed" && candidate.resumeStatus === "merged"))
+      (candidate.status === "related_cards_processed" ||
+        candidate.status === "writing_candidate_card" ||
+        candidate.status === "merged" ||
+        candidate.status === "written_new" ||
+        (candidate.status === "failed" &&
+          (candidate.resumeStatus === "related_cards_processed" ||
+            candidate.resumeStatus === "writing_candidate_card" ||
+            candidate.resumeStatus === "merged" ||
+            candidate.resumeStatus === "written_new")))
     );
   }
   const batch = candidate.fieldBatches?.find((item) => item.batchId === receipt.batchId);
@@ -1856,16 +2298,16 @@ function receiptWasConsumedByState(
 async function reconcileMergeReceiptBeforeRun(
   input: StagedCardPipelineInput,
   state: StagedCardProcessingState
-): Promise<void> {
+): Promise<boolean> {
   const store = artifactStore(input);
   const key = artifactKey(input);
   const receipt = await store.loadMergeReceipt(key);
   if (!receipt) {
-    return;
+    return false;
   }
   if (receiptWasConsumedByState(state, receipt)) {
     await store.deleteMergeReceipt(key);
-    return;
+    return receipt.changed;
   }
   const content = await readReport(input);
   const report = parseReportCards({
@@ -1874,11 +2316,11 @@ async function reconcileMergeReceiptBeforeRun(
     boundaryProfile: boundaryProfile(input)
   });
   if (report.reportHash === receipt.newReportHash) {
-    return;
+    return false;
   }
   if (receipt.changed && report.reportHash === receipt.expectedReportHash) {
     await store.deleteMergeReceipt(key);
-    return;
+    return false;
   }
   throw new StagedCardPipelineError(
     "STAGED_MERGE_RECEIPT_MISMATCH",
@@ -1941,6 +2383,7 @@ function createFieldBatchMergeContext(input: {
   index: ReportCardIndex;
   reportHash: string;
   matched: readonly ReportCard[];
+  candidateWillBeCreatedSeparately: boolean;
   fieldManifest: readonly ReportCardFieldManifestItem[];
   completedBatches: readonly CompletedFieldBatchPromptState[];
   batchId: string;
@@ -1953,6 +2396,7 @@ function createFieldBatchMergeContext(input: {
     usesV2PromptContract(input.pipeline)
       ? buildFieldBatchMergeStageContextV2({
           candidate: input.candidate,
+          candidateWillBeCreatedSeparately: input.candidateWillBeCreatedSeparately,
           matchedCards: input.matched.map((card) => ({
             cardId: card.cardId,
             cardName: card.cardName,
@@ -1982,6 +2426,7 @@ function createFieldBatchMergeContext(input: {
           reportHash: input.reportHash,
           indexHash: hashJson(input.index),
           candidate: input.candidate,
+          candidateWillBeCreatedSeparately: input.candidateWillBeCreatedSeparately,
           matchedCards: input.matched.map((card) => ({
             cardId: card.cardId,
             cardName: card.cardName,
@@ -2027,6 +2472,7 @@ function planFieldBatchesForMerge(input: {
   index: ReportCardIndex;
   reportHash: string;
   matched: readonly ReportCard[];
+  candidateWillBeCreatedSeparately: boolean;
   fields: readonly ReportCardFieldManifestItem[];
 }): ReportFieldBatch[] {
   const batches: ReportFieldBatch[] = [];
@@ -2035,12 +2481,24 @@ function planFieldBatchesForMerge(input: {
 
   const fits = (fields: readonly ReportCardFieldManifestItem[]) => {
     const ordinal = batches.length;
+    const completedBatchPlaceholders: CompletedFieldBatchPromptState[] = Array.from(
+      { length: ordinal },
+      (_, completedOrdinal) => ({
+        batchId: `batch-${String(completedOrdinal + 1).padStart(4, "0")}`,
+        changedFieldIds: ["field-budget-placeholder"],
+        cardChangeSummaries: input.matched.map((card) => ({
+          targetCardId: card.cardId,
+          summary: "摘".repeat(input.pipeline.defaults.summaryTargetChars)
+        })),
+        resultingReportHash: input.reportHash
+      })
+    );
     return contextFitsInteractionBudget(
       input.pipeline,
       createFieldBatchMergeContext({
         ...input,
         fieldManifest: input.fields,
-        completedBatches: [],
+        completedBatches: completedBatchPlaceholders,
         batchId: `batch-${String(ordinal + 1).padStart(4, "0")}`,
         batchOrdinal: ordinal,
         totalBatchCount: conservativeTotalBatchCount,
@@ -2083,7 +2541,7 @@ async function mergeWholeCard(input: {
   candidateState: StagedCardCandidateProcessingState;
   index: ReportCardIndex;
   usage: StagedCardPipelineResult["usage"];
-}): Promise<{ toolResult: MergeToolResult; index: ReportCardIndex }> {
+}): Promise<{ toolResult: MergeDecisionResult; index: ReportCardIndex }> {
   const content = await readReport(input.pipeline);
   const parsed = parseReportCards({
     content,
@@ -2122,6 +2580,7 @@ async function mergeWholeCard(input: {
     usesV2PromptContract(input.pipeline)
       ? buildWholeCardMergeStageContextV2({
           candidate: input.candidate,
+          candidateWillBeCreatedSeparately: input.candidateState.createCandidateCard === true,
           matchedCards: matched.map((card) => ({
             cardId: card.cardId,
             cardName: card.cardName,
@@ -2138,6 +2597,7 @@ async function mergeWholeCard(input: {
           reportHash: parsed.reportHash,
           indexHash: hashJson(input.index),
           candidate: input.candidate,
+          candidateWillBeCreatedSeparately: input.candidateState.createCandidateCard === true,
           matchedCards: matched.map((card) => ({
             cardId: card.cardId,
             cardName: card.cardName,
@@ -2176,8 +2636,12 @@ async function mergeWholeCard(input: {
     pipeline: input.pipeline,
     initialContext: context,
     scope,
+    allowMatchRejection: true,
     usage: input.usage
   });
+  if ("outcome" in toolResult) {
+    return { toolResult, index: input.index };
+  }
   if (toolResult.changed) {
     await input.pipeline.onReportWritten?.({
       candidateId: input.candidate.candidateId,
@@ -2315,6 +2779,7 @@ async function mergeFieldBatches(input: {
         candidateState.matchedCardIds ?? [],
         content
       ),
+      candidateWillBeCreatedSeparately: candidateState.createCandidateCard === true,
       fields: manifest.fields
     });
     state = transitionStagedCardCandidate(state, input.candidate.candidateId, {
@@ -2478,6 +2943,7 @@ async function mergeFieldBatches(input: {
       index: input.index,
       reportHash: parsed.reportHash,
       matched,
+      candidateWillBeCreatedSeparately: candidateState.createCandidateCard === true,
       fieldManifest: savedManifest,
       completedBatches,
       batchId: nextBatch.batchId,
@@ -2508,8 +2974,20 @@ async function mergeFieldBatches(input: {
       pipeline: input.pipeline,
       initialContext: context,
       scope,
+      allowMatchRejection: !changed,
       usage: input.usage
     });
+    if ("outcome" in toolResult) {
+      assertMatchRejectionLimit(input.pipeline, candidateState);
+      state = rejectStagedCardMatch(
+        state,
+        input.candidate.candidateId,
+        toolResult.rejectedCardIds,
+        input.pipeline.now()
+      );
+      await store.saveState(state);
+      return { state, index: input.index, changed: false };
+    }
     changed ||= toolResult.changed;
     state = transitionStagedCardCandidate(state, input.candidate.candidateId, {
       status: "merging_field_batch",
@@ -2546,7 +3024,7 @@ async function mergeFieldBatches(input: {
     usage: input.usage
   });
   state = transitionStagedCardCandidate(state, input.candidate.candidateId, {
-    status: "merged",
+    status: "related_cards_processed",
     resultingReportHash: index.reportHash,
     updatedAt: input.pipeline.now()
   });
@@ -2559,6 +3037,7 @@ function selectMergeMode(
   candidate: StagedCardCandidate,
   index: ReportCardIndex,
   matchedCardIds: readonly string[],
+  candidateWillBeCreatedSeparately: boolean,
   content: string
 ): "whole_card" | "field_batch" {
   const matched = currentMatchedCards(input, matchedCardIds, content);
@@ -2577,6 +3056,7 @@ function selectMergeMode(
   const context = usesV2PromptContract(input)
     ? buildWholeCardMergeStageContextV2({
         candidate,
+        candidateWillBeCreatedSeparately,
         matchedCards,
         templateFullText: input.template.templateFullText,
         summaryTargetChars: input.defaults.summaryTargetChars,
@@ -2587,6 +3067,7 @@ function selectMergeMode(
         reportHash: parsed.reportHash,
         indexHash: hashJson(index),
         candidate,
+        candidateWillBeCreatedSeparately,
         matchedCards,
         templateRules: input.template.mergeRules,
         summaryTargetChars: input.defaults.summaryTargetChars,
@@ -2683,6 +3164,28 @@ function hasActiveFieldBatchResume(state: StagedCardProcessingState): boolean {
   });
 }
 
+async function planCandidateCardIdentity(
+  input: StagedCardPipelineInput,
+  candidate: StagedCardCandidate
+): Promise<string> {
+  const parsed = parseReportCards({
+    content: await readReport(input),
+    reportRelativePath: input.reportRelativePath,
+    boundaryProfile: boundaryProfile(input)
+  });
+  const exact = parsed.cards.find(
+    (card) => card.cardName === candidate.cardName && card.cardMarkdown.trim() === candidate.cardMarkdown.trim()
+  );
+  if (exact) return exact.cardId;
+  const normalizedName = candidate.cardName.normalize("NFC").trim();
+  return createReportCardId({
+    reportRelativePath: input.reportRelativePath,
+    boundaryProfile: boundaryProfile(input),
+    cardName: candidate.cardName,
+    occurrence: parsed.cards.filter((card) => card.cardName.normalize("NFC").trim() === normalizedName).length
+  });
+}
+
 async function loadIndexForPipelineStart(
   input: StagedCardPipelineInput,
   state: StagedCardProcessingState,
@@ -2718,96 +3221,206 @@ export async function runStagedCardPipeline(
     state = createInitialStagedCardProcessingState(extraction.artifact, input.now());
     await store.saveState(state);
   }
-  await reconcileMergeReceiptBeforeRun(input, state);
+  const recoveredCommittedWrite = await reconcileMergeReceiptBeforeRun(input, state);
   let index = await loadIndexForPipelineStart(input, state, usage);
-  let wroteReport = false;
+  let wroteReport = recoveredCommittedWrite;
+  const retrievalCache: RetrievalDocumentCache = {};
+  const pendingWeakLabelTraces = new Map<string, PendingWeakLabelTrace>();
 
   for (const candidate of [...extraction.artifact.cards].sort((left, right) => left.ordinal - right.ordinal)) {
     try {
-      let current = state.candidates.find((item) => item.candidateId === candidate.candidateId)!;
-      if (
-        current.status === "written_new" ||
-        current.status === "merged" ||
-        current.status === "skipped_sensitive"
-      ) continue;
-      if (current.status === "failed") {
-        state = resumeFailedStagedCardCandidate(state, candidate.candidateId, input.now());
-        await store.saveState(state);
-        current = state.candidates.find((item) => item.candidateId === candidate.candidateId)!;
-      }
-      // A cleanup failure can mark a candidate as failed after its durable
-      // state checkpoint already reached a terminal status.  Once resumed,
-      // do not try to merge/write that same candidate a second time.
-      if (
-        current.status === "written_new" ||
-        current.status === "merged" ||
-        current.status === "skipped_sensitive"
-      ) continue;
-      if (current.status === "pending_match") {
-        const match = await matchCandidate(input, candidate, index, usage);
-        state = transitionStagedCardCandidate(state, candidate.candidateId, {
-          status: match.result === "new" ? "matched_new" : "matched_existing",
-          matchedCardIds: match.matchedCardIds,
-          updatedAt: input.now()
-        });
-        await store.saveState(state);
-        current = state.candidates.find((item) => item.candidateId === candidate.candidateId)!;
-      }
-      if (current.status === "matched_new") {
-        const write = await addNewCard(input, candidate);
-        wroteReport ||= write.changed;
-        index = (await ensureIndex(input, usage, new Map([[write.cardId, candidate.summary]]))).index;
-        state = transitionStagedCardCandidate(state, candidate.candidateId, {
-          status: "written_new",
-          resultingReportHash: write.reportHash,
-          updatedAt: input.now()
-        });
-        await store.saveState(state);
-        await store.deleteMergeReceipt(artifactKey(input));
-        continue;
-      }
-      if (current.status === "matched_existing") {
-        const mode = selectMergeMode(
-          input,
-          candidate,
-          index,
-          current.matchedCardIds ?? [],
-          await readReport(input)
-        );
-        state = transitionStagedCardCandidate(state, candidate.candidateId, {
-          status: "merge_pending",
-          mergeMode: mode,
-          updatedAt: input.now()
-        });
-        await store.saveState(state);
-        current = state.candidates.find((item) => item.candidateId === candidate.candidateId)!;
-      }
-      if (current.mergeMode === "whole_card") {
-        if (current.status === "merge_pending") {
+      while (true) {
+        let current = state.candidates.find((item) => item.candidateId === candidate.candidateId)!;
+        if (
+          current.status === "written_new" ||
+          current.status === "merged" ||
+          current.status === "skipped_sensitive"
+        ) break;
+        if (current.status === "failed") {
+          state = resumeFailedStagedCardCandidate(state, candidate.candidateId, input.now());
+          await store.saveState(state);
+          continue;
+        }
+        if (current.status === "pending_match") {
+          if ((current.matchRejectionCount ?? 0) > 0 && (current.rejectedCardIds?.length ?? 0) > 0) {
+            await finalizeWeakLabelTrace({
+              pipeline: input,
+              traces: pendingWeakLabelTraces,
+              candidateId: candidate.candidateId,
+              rematchRound: (current.matchRejectionCount ?? 1) - 1,
+              outcome: "rejected",
+              cardIds: current.rejectedCardIds ?? []
+            });
+          }
+          const matched = await matchCandidate(
+            input,
+            candidate,
+            index,
+            usage,
+            current.rejectedCardIds ?? [],
+            retrievalCache,
+            current.matchRejectionCount ?? 0
+          );
+          const { match, retrieval } = matched;
+          if (retrieval.requestedMode === "shadow") {
+            pendingWeakLabelTraces.set(candidate.candidateId, {
+              trace: retrieval.trace,
+              rematchRound: current.matchRejectionCount ?? 0
+            });
+          }
           state = transitionStagedCardCandidate(state, candidate.candidateId, {
-            status: "merging_whole_card",
+            status: match.result === "new" ? "matched_new" : "matched_existing",
+            matchedCardIds: match.matchedCardIds,
+            createCandidateCard: match.createCandidateCard,
+            retrievalPolicyHash: retrieval.policyHash,
+            matchIndexSource: retrieval.effectiveSource,
             updatedAt: input.now()
           });
           await store.saveState(state);
+          continue;
         }
-        current = state.candidates.find((item) => item.candidateId === candidate.candidateId)!;
-        const merged = await mergeWholeCard({ pipeline: input, candidate, candidateState: current, index, usage });
-        wroteReport ||= merged.toolResult.changed;
-        index = merged.index;
-        state = transitionStagedCardCandidate(state, candidate.candidateId, {
-          status: "merged",
-          resultingReportHash: merged.toolResult.newReportHash,
-          updatedAt: input.now()
-        });
-        await store.saveState(state);
-        await store.deleteMergeReceipt(artifactKey(input));
-        continue;
-      }
-      if (current.mergeMode === "field_batch") {
-        const merged = await mergeFieldBatches({ pipeline: input, candidate, state, index, usage });
-        state = merged.state;
-        index = merged.index;
-        wroteReport ||= merged.changed;
+        if (current.status === "matched_new") {
+          await finalizeWeakLabelTrace({
+            pipeline: input,
+            traces: pendingWeakLabelTraces,
+            candidateId: candidate.candidateId,
+            rematchRound: current.matchRejectionCount ?? 0,
+            outcome: "accepted",
+            cardIds: []
+          });
+          state = transitionStagedCardCandidate(state, candidate.candidateId, {
+            status: "writing_candidate_card",
+            createdCandidateCardId: await planCandidateCardIdentity(input, candidate),
+            updatedAt: input.now()
+          });
+          await store.saveState(state);
+          continue;
+        }
+        if (current.status === "writing_candidate_card") {
+          const write = await addNewCard(input, candidate, current.createdCandidateCardId!);
+          wroteReport ||= write.changed;
+          index = (await ensureIndex(input, usage, new Map([[write.cardId, candidate.summary]]))).index;
+          state = transitionStagedCardCandidate(state, candidate.candidateId, {
+            status: "written_new",
+            resultingReportHash: write.reportHash,
+            updatedAt: input.now()
+          });
+          await store.saveState(state);
+          await store.deleteMergeReceipt(artifactKey(input));
+          break;
+        }
+        if (current.status === "related_cards_processed") {
+          await finalizeWeakLabelTrace({
+            pipeline: input,
+            traces: pendingWeakLabelTraces,
+            candidateId: candidate.candidateId,
+            rematchRound: current.matchRejectionCount ?? 0,
+            outcome: "accepted",
+            cardIds: current.matchedCardIds ?? []
+          });
+          if (current.createCandidateCard === true) {
+            state = transitionStagedCardCandidate(state, candidate.candidateId, {
+              status: "writing_candidate_card",
+              createdCandidateCardId: await planCandidateCardIdentity(input, candidate),
+              updatedAt: input.now()
+            });
+            await store.saveState(state);
+            continue;
+          } else {
+            state = transitionStagedCardCandidate(state, candidate.candidateId, {
+              status: "merged",
+              resultingReportHash: current.resultingReportHash,
+              updatedAt: input.now()
+            });
+          }
+          await store.saveState(state);
+          await store.deleteMergeReceipt(artifactKey(input));
+          break;
+        }
+        if (current.status === "matched_existing") {
+          const mode = selectMergeMode(
+            input,
+            candidate,
+            index,
+            current.matchedCardIds ?? [],
+            current.createCandidateCard === true,
+            await readReport(input)
+          );
+          state = transitionStagedCardCandidate(state, candidate.candidateId, {
+            status: "merge_pending",
+            mergeMode: mode,
+            updatedAt: input.now()
+          });
+          await store.saveState(state);
+          continue;
+        }
+        if (current.mergeMode === "whole_card") {
+          if (current.status === "merge_pending") {
+            state = transitionStagedCardCandidate(state, candidate.candidateId, {
+              status: "merging_whole_card",
+              updatedAt: input.now()
+            });
+            await store.saveState(state);
+            current = state.candidates.find((item) => item.candidateId === candidate.candidateId)!;
+          }
+          const merged = await mergeWholeCard({ pipeline: input, candidate, candidateState: current, index, usage });
+          if ("outcome" in merged.toolResult) {
+            assertMatchRejectionLimit(input, current);
+            state = rejectStagedCardMatch(
+              state,
+              candidate.candidateId,
+              merged.toolResult.rejectedCardIds,
+              input.now()
+            );
+            await store.saveState(state);
+            await finalizeWeakLabelTrace({
+              pipeline: input,
+              traces: pendingWeakLabelTraces,
+              candidateId: candidate.candidateId,
+              rematchRound: current.matchRejectionCount ?? 0,
+              outcome: "rejected",
+              cardIds: merged.toolResult.rejectedCardIds
+            });
+            continue;
+          }
+          wroteReport ||= merged.toolResult.changed;
+          index = merged.index;
+          state = transitionStagedCardCandidate(state, candidate.candidateId, {
+            status: "related_cards_processed",
+            resultingReportHash: merged.toolResult.newReportHash,
+            updatedAt: input.now()
+          });
+          await store.saveState(state);
+          continue;
+        }
+        if (current.mergeMode === "field_batch") {
+          const merged = await mergeFieldBatches({ pipeline: input, candidate, state, index, usage });
+          state = merged.state;
+          index = merged.index;
+          wroteReport ||= merged.changed;
+          const afterMerge = state.candidates.find((item) => item.candidateId === candidate.candidateId)!;
+          if (afterMerge.status === "pending_match") {
+            const previouslyRejected = new Set(current.rejectedCardIds ?? []);
+            const newlyRejected = (afterMerge.rejectedCardIds ?? []).filter(
+              (cardId) => !previouslyRejected.has(cardId)
+            );
+            if (newlyRejected.length > 0) {
+              await finalizeWeakLabelTrace({
+                pipeline: input,
+                traces: pendingWeakLabelTraces,
+                candidateId: candidate.candidateId,
+                rematchRound: current.matchRejectionCount ?? 0,
+                outcome: "rejected",
+                cardIds: newlyRejected
+              });
+            }
+          }
+          continue;
+        }
+        throw new StagedCardPipelineError(
+          "STAGED_RESPONSE_INVALID",
+          `candidate ${candidate.candidateId} is in an unsupported state: ${current.status}`
+        );
       }
     } catch (error) {
       // Field-batch persistence happens inside mergeFieldBatches. Reload the most recent

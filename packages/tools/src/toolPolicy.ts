@@ -16,6 +16,7 @@ const TOOL_EFFECTS = {
   multi_edit: "write",
   upsert_report_section: "write",
   skip_report_card_changes: "state",
+  reject_report_card_match: "state",
   bash: "write",
   kill_shell: "write",
   mark_no_update: "state"
@@ -24,8 +25,8 @@ const TOOL_EFFECTS = {
 export const STAGED_CARD_MATCH_TOOL_NAME = "submit_match_result" as const;
 
 export const REPORT_CARD_MERGE_TOOL_NAMES = {
-  whole_card: ["apply_whole_card_changes", "skip_report_card_changes"],
-  field_batch: ["apply_field_batch_changes", "skip_report_card_changes"]
+  whole_card: ["apply_whole_card_changes", "skip_report_card_changes", "reject_report_card_match"],
+  field_batch: ["apply_field_batch_changes", "skip_report_card_changes", "reject_report_card_match"]
 } as const;
 
 export type ReportCardMergeToolName = (typeof REPORT_CARD_MERGE_TOOL_NAMES)[keyof typeof REPORT_CARD_MERGE_TOOL_NAMES][number];
@@ -35,7 +36,10 @@ export function reportCardMergeToolNames(mode: "whole_card" | "field_batch"): re
 }
 
 export function isReportCardMergeToolName(name: string): name is ReportCardMergeToolName {
-  return name === "apply_whole_card_changes" || name === "apply_field_batch_changes" || name === "skip_report_card_changes";
+  return name === "apply_whole_card_changes" ||
+    name === "apply_field_batch_changes" ||
+    name === "skip_report_card_changes" ||
+    name === "reject_report_card_match";
 }
 
 export type BuiltinToolName = keyof typeof TOOL_EFFECTS;

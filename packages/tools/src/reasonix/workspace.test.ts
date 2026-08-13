@@ -14,6 +14,7 @@ const reasonixOrder = [
   "multi_edit",
   "read_file",
   "read_report_excerpt",
+  "reject_report_card_match",
   "skip_report_card_changes",
   "upsert_report_section",
   "wait",
@@ -121,6 +122,7 @@ describe("Reasonix workspace parity", () => {
     expect(tools.read_report_excerpt.readOnly()).toBe(true);
     expect(tools.apply_whole_card_changes.readOnly()).toBe(false);
     expect(tools.apply_field_batch_changes.readOnly()).toBe(false);
+    expect(tools.reject_report_card_match.readOnly()).toBe(false);
     expect(tools.skip_report_card_changes.readOnly()).toBe(false);
     expect(tools.upsert_report_section.readOnly()).toBe(false);
     expect(tools.write_file.readOnly()).toBe(false);

@@ -8,7 +8,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./reportWriter": "./src/reportWriter.ts",
-    "./preview": "./src/preview.ts"
+    "./preview": "./src/preview.ts",
+    "./structure": "./src/structure.ts"
   },
   "scripts": {
     "test": "vitest run",

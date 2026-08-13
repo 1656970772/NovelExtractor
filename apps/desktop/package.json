@@ -20,6 +20,7 @@
     "@novel-extractor/jobs": "workspace:*",
     "@novel-extractor/llm": "workspace:*",
     "@novel-extractor/markdown": "workspace:*",
+    "@novel-extractor/retrieval": "workspace:*",
     "@novel-extractor/tools": "workspace:*",
     "lucide-react": "^1.23.0",
     "react": "^18.3.1",

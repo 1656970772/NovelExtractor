@@ -127,6 +127,128 @@ const DEFAULT_CONFIG_SOURCE = defineNovelExtractorConfig({
     cardIndexRelativeDirectory: "metadata/card-index",
     modelInteractionMaxChars: 500_000,
     maxStructuredCorrectionRounds: 3,
+    maxMatchRejectionRounds: 3,
+    cardRetrieval: {
+      contractVersion: "card-retrieval-v1",
+      // Hybrid sends the guarded retrieval pool to the match model. Explicit
+      // unavailable/empty/low-evidence states still fall back to the full index.
+      mode: "hybrid",
+      cacheRelativeDirectory: "metadata/card-retrieval",
+      fallback: {
+        onUnavailable: "full_index",
+        onEmptyPool: "full_index",
+        onLowEvidence: "full_index"
+      },
+      pool: {
+        minCandidates: 12,
+        maxCandidates: 30,
+        maxAdditionalCandidates: 12,
+        maxSerializedChars: 30_000,
+        relativeScoreFloor: 0.15,
+        rankGapStop: 0.03,
+        rrfK: 60
+      },
+      channels: {
+        exactName: { enabled: true, weight: 3 },
+        alias: { enabled: true, weight: 3 },
+        mention: {
+          enabled: true,
+          weight: 2,
+          minNameChars: 2,
+          stopNames: []
+        },
+        lexical: {
+          enabled: true,
+          weight: 1,
+          limit: 30,
+          chineseNgrams: [2, 3],
+          k1: 1.2,
+          b: 0.75,
+          fieldWeights: { cardName: 3, summary: 2, lexicalText: 1 },
+          queryViews: [
+            { sources: ["card_name"], weight: 1 },
+            { sources: ["summary"], weight: 1 },
+            { sources: ["card_markdown"], weight: 1 }
+          ]
+        },
+        semantic: {
+          enabled: false,
+          weight: 1,
+          limit: 20,
+          minSimilarity: 0,
+          normalized: false,
+          batchSize: 32,
+          timeoutMs: 30_000,
+          sendDimensions: true,
+          documentMaxChars: 2_000
+        },
+        relationship: {
+          enabled: true,
+          weight: 1,
+          limit: 30,
+          minScore: 0,
+          maxHops: 1,
+          hopDecay: 0.5,
+          minTargetNameChars: 2,
+          stopTargetNames: ["无", "未知", "不详", "原文未说明"],
+          relationTypes: {
+            located_in: { weight: 2 },
+            component_of: { weight: 2 },
+            member_of: { weight: 2 },
+            participates_in: { weight: 1.5 },
+            interacts_with: { weight: 1 }
+          },
+          fieldRules: [
+            {
+              fieldNames: ["空间父级", "父区域", "父级区域", "父级区域与层级", "所属区域", "所在区域", "上级区域"],
+              relationType: "located_in",
+              direction: "outbound"
+            },
+            {
+              fieldNames: ["子区域", "子区域与空间功能", "下级区域", "内部区域", "包含区域"],
+              relationType: "located_in",
+              direction: "inbound"
+            },
+            {
+              fieldNames: ["所属系统", "所属阵法", "所属法宝"],
+              relationType: "component_of",
+              direction: "outbound"
+            },
+            {
+              fieldNames: ["系统构成", "系统组件", "组件", "构成部件", "构成要素", "构成与核心部件", "阵眼", "阵眼/阵心", "阵基", "核心部件", "子阵"],
+              relationType: "component_of",
+              direction: "inbound"
+            },
+            {
+              fieldNames: ["所属势力", "所属组织", "所属阵营"],
+              relationType: "member_of",
+              direction: "outbound"
+            },
+            {
+              fieldNames: ["势力成员", "组织成员", "成员", "成员构成", "成员构成与规模", "成员规模与构成", "成员与规模", "成员分类", "下属组织", "组织结构"],
+              relationType: "member_of",
+              direction: "inbound"
+            },
+            {
+              fieldNames: ["参与事件", "相关事件"],
+              relationType: "participates_in",
+              direction: "outbound"
+            },
+            {
+              fieldNames: ["事件参与", "事件参与者", "参与者", "涉事角色"],
+              relationType: "participates_in",
+              direction: "inbound"
+            },
+            {
+              fieldNames: ["外部互动", "互动对象", "关联对象"],
+              relationType: "interacts_with",
+              direction: "undirected"
+            }
+          ]
+        }
+      },
+      profileOverrides: {}
+    },
     defaultCardBoundaryProfile: {
       cardHeadingLevel: 3,
       fieldStrategy: "markdown-fields"
@@ -158,8 +280,8 @@ const DEFAULT_CONFIG_SOURCE = defineNovelExtractorConfig({
       index: [],
       match: ["submit_match_result"],
       merge: {
-        whole_card: ["apply_whole_card_changes", "skip_report_card_changes"],
-        field_batch: ["apply_field_batch_changes", "skip_report_card_changes"]
+        whole_card: ["apply_whole_card_changes", "skip_report_card_changes", "reject_report_card_match"],
+        field_batch: ["apply_field_batch_changes", "skip_report_card_changes", "reject_report_card_match"]
       }
     }
   },
@@ -233,6 +355,12 @@ const DEFAULT_CONFIG_SOURCE = defineNovelExtractorConfig({
       "Token Plan usage limit",
       "Token Plan quota"
     ],
+    rateLimitMessageFragments: [
+      "Token Plan 速率限制",
+      "Token Plan rate limit",
+      "rate_limit_exceeded"
+    ],
+    rateLimitRetryDelayMs: 60000,
     textQuotaModelNamePatterns: ["^general$", "^MiniMax-M"],
     retrySafetyBufferMs: 30000
   },

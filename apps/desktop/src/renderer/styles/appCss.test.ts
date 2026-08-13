@@ -15,7 +15,7 @@ const appCss = readFileSync(appCssPath, "utf8").replace(/\r\n/g, "\n");
 
 function getRuleBody(selector: string): string {
   const escapedSelector = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const match = appCss.match(new RegExp(`${escapedSelector}\\s*\\{([^}]*)\\}`, "m"));
+  const match = appCss.match(new RegExp(`(?:^|\\n)\\s*${escapedSelector}\\s*\\{([^}]*)\\}`, "m"));
   return match?.[1] ?? "";
 }
 
@@ -158,6 +158,16 @@ describe("app css template modal layout", () => {
     expect(detailItemRule).toContain("white-space: nowrap");
     expect(detailItemRule).toContain("overflow-wrap: normal");
     expect(tokenRule).toContain("grid-column: 1 / -1");
+  });
+
+  it("wraps failed job timing and retry status before they can overlap", () => {
+    const failureMetaRule = getRuleBody(".job-card__failure-meta");
+    const failureMetaItemRule = getRuleBody(".job-card__failure-meta > span");
+
+    expect(failureMetaRule).toContain("grid-column: 1 / -1");
+    expect(failureMetaRule).toContain("display: flex");
+    expect(failureMetaRule).toContain("flex-wrap: wrap");
+    expect(failureMetaItemRule).toContain("white-space: nowrap");
   });
 
   it("lets failed job reasons use the full details width", () => {

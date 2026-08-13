@@ -59,6 +59,7 @@ export interface StagedCardArtifactPaths {
 export type StagedCardCandidateStatus =
   | "pending_match"
   | "matched_new"
+  | "writing_candidate_card"
   | "written_new"
   | "matched_existing"
   | "merge_pending"
@@ -66,6 +67,7 @@ export type StagedCardCandidateStatus =
   | "batching_fields"
   | "merging_field_batch"
   | "finalizing_index"
+  | "related_cards_processed"
   | "merged"
   | "skipped_sensitive"
   | "failed";
@@ -114,6 +116,15 @@ export interface StagedCardCandidateProcessingState {
   lastSuccessfulStage?: Exclude<StagedCardCandidateStatus, "failed" | "skipped_sensitive">;
   resumeStatus?: Exclude<StagedCardCandidateStatus, "failed" | "skipped_sensitive">;
   matchedCardIds?: string[];
+  /** Independent from matching: true means the candidate itself must also become a formal card. */
+  createCandidateCard?: boolean;
+  /** Wrong targets rejected by merge review; later match rounds must not see them again. */
+  rejectedCardIds?: string[];
+  matchRejectionCount?: number;
+  /** Match-input identity, persisted so an active candidate cannot silently switch retrieval policy. */
+  retrievalPolicyHash?: string;
+  matchIndexSource?: "full_index" | "retrieved_pool";
+  createdCandidateCardId?: string;
   mergeMode?: StagedCardMergeMode;
   fieldManifest?: StagedCardFieldManifestEntry[];
   fieldBatchPlan?: StagedCardFieldBatchPlan[];
@@ -160,6 +171,10 @@ export interface StagedCardMergeReceipt {
 export interface StagedCardCandidateTransition {
   status: StagedCardCandidateStatus;
   matchedCardIds?: string[];
+  createCandidateCard?: boolean;
+  retrievalPolicyHash?: string;
+  matchIndexSource?: "full_index" | "retrieved_pool";
+  createdCandidateCardId?: string;
   mergeMode?: StagedCardMergeMode;
   fieldManifest?: StagedCardFieldManifestEntry[];
   fieldBatchPlan?: StagedCardFieldBatchPlan[];
@@ -214,6 +229,7 @@ const defaultFileSystem: StagedCardArtifactFileSystem = {
 const validStatuses = new Set<StagedCardCandidateStatus>([
   "pending_match",
   "matched_new",
+  "writing_candidate_card",
   "written_new",
   "matched_existing",
   "merge_pending",
@@ -221,6 +237,7 @@ const validStatuses = new Set<StagedCardCandidateStatus>([
   "batching_fields",
   "merging_field_batch",
   "finalizing_index",
+  "related_cards_processed",
   "merged",
   "skipped_sensitive",
   "failed"
@@ -228,14 +245,16 @@ const validStatuses = new Set<StagedCardCandidateStatus>([
 
 const allowedTransitions: Readonly<Record<StagedCardCandidateStatus, readonly StagedCardCandidateStatus[]>> = {
   pending_match: ["matched_new", "matched_existing", "skipped_sensitive", "failed"],
-  matched_new: ["written_new", "skipped_sensitive", "failed"],
+  matched_new: ["writing_candidate_card", "skipped_sensitive", "failed"],
+  writing_candidate_card: ["written_new", "failed"],
   written_new: ["failed"],
   matched_existing: ["merge_pending", "skipped_sensitive", "failed"],
   merge_pending: ["merging_whole_card", "batching_fields", "skipped_sensitive", "failed"],
-  merging_whole_card: ["merged", "skipped_sensitive", "failed"],
+  merging_whole_card: ["related_cards_processed", "skipped_sensitive", "failed"],
   batching_fields: ["merging_field_batch", "skipped_sensitive", "failed"],
   merging_field_batch: ["merging_field_batch", "finalizing_index", "skipped_sensitive", "failed"],
-  finalizing_index: ["merged", "skipped_sensitive", "failed"],
+  finalizing_index: ["related_cards_processed", "skipped_sensitive", "failed"],
+  related_cards_processed: ["writing_candidate_card", "merged", "failed"],
   merged: ["failed"],
   skipped_sensitive: [],
   failed: []
@@ -312,6 +331,50 @@ function assertState(value: unknown): asserts value is StagedCardProcessingState
       throw new StagedCardArtifactError(
         "STAGED_CARD_ARTIFACT_CORRUPTED",
         "staged card state contains an invalid candidate"
+      );
+    }
+    if (candidate.createCandidateCard !== undefined && typeof candidate.createCandidateCard !== "boolean") {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_ARTIFACT_CORRUPTED",
+        "staged card state contains an invalid createCandidateCard flag"
+      );
+    }
+    if (candidate.rejectedCardIds !== undefined) {
+      if (!Array.isArray(candidate.rejectedCardIds)) {
+        throw new StagedCardArtifactError(
+          "STAGED_CARD_ARTIFACT_CORRUPTED",
+          "staged card state contains invalid rejected card IDs"
+        );
+      }
+      assertDistinctNonEmptyStrings(candidate.rejectedCardIds, "rejected card IDs must be unique");
+    }
+    if (
+      candidate.matchRejectionCount !== undefined &&
+      (typeof candidate.matchRejectionCount !== "number" ||
+        !Number.isSafeInteger(candidate.matchRejectionCount) ||
+        candidate.matchRejectionCount < 0)
+    ) {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_ARTIFACT_CORRUPTED",
+        "staged card state contains an invalid match rejection count"
+      );
+    }
+    if (candidate.createdCandidateCardId !== undefined && !isNonEmptyString(candidate.createdCandidateCardId)) {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_ARTIFACT_CORRUPTED",
+        "staged card state contains an invalid created candidate card ID"
+      );
+    }
+    if (
+      (candidate.retrievalPolicyHash === undefined) !== (candidate.matchIndexSource === undefined) ||
+      (candidate.retrievalPolicyHash !== undefined && !isNonEmptyString(candidate.retrievalPolicyHash)) ||
+      (candidate.matchIndexSource !== undefined &&
+        candidate.matchIndexSource !== "full_index" &&
+        candidate.matchIndexSource !== "retrieved_pool")
+    ) {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_ARTIFACT_CORRUPTED",
+        "staged card state contains an invalid retrieval match identity"
       );
     }
     candidateIds.add(candidate.candidateId);
@@ -654,6 +717,21 @@ export function transitionStagedCardCandidate(
       );
     }
     candidate.matchedCardIds = [];
+    candidate.createCandidateCard = transition.createCandidateCard ?? true;
+    if ((transition.retrievalPolicyHash === undefined) !== (transition.matchIndexSource === undefined)) {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_STATE_TRANSITION_INVALID",
+        "a matched candidate retrieval identity must include both policy hash and index source"
+      );
+    }
+    candidate.retrievalPolicyHash = transition.retrievalPolicyHash;
+    candidate.matchIndexSource = transition.matchIndexSource;
+    if (!candidate.createCandidateCard) {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_STATE_TRANSITION_INVALID",
+        "a new candidate must be created as a formal card"
+      );
+    }
   }
 
   if (transition.status === "matched_existing") {
@@ -668,6 +746,25 @@ export function transitionStagedCardCandidate(
       "matched card IDs must be non-empty and unique"
     );
     candidate.matchedCardIds = [...transition.matchedCardIds];
+    candidate.createCandidateCard = transition.createCandidateCard ?? false;
+    if ((transition.retrievalPolicyHash === undefined) !== (transition.matchIndexSource === undefined)) {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_STATE_TRANSITION_INVALID",
+        "a matched candidate retrieval identity must include both policy hash and index source"
+      );
+    }
+    candidate.retrievalPolicyHash = transition.retrievalPolicyHash;
+    candidate.matchIndexSource = transition.matchIndexSource;
+  }
+
+  if (transition.status === "writing_candidate_card") {
+    if (candidate.createCandidateCard !== true || !isNonEmptyString(transition.createdCandidateCardId)) {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_STATE_TRANSITION_INVALID",
+        "writing a candidate card requires a saved creation decision and card ID"
+      );
+    }
+    candidate.createdCandidateCardId = transition.createdCandidateCardId;
   }
 
   if (transition.status === "merge_pending") {
@@ -791,6 +888,77 @@ export function transitionStagedCardCandidate(
 
   candidate.status = transition.status;
   next.updatedAt = transition.updatedAt ?? new Date().toISOString();
+  return next;
+}
+
+/**
+ * Atomically records a merge-stage identity rejection and returns the candidate
+ * to matching. This deliberately bypasses the ordinary frozen matching-set
+ * transition because it is the only protocol operation allowed to replace it.
+ */
+export function rejectStagedCardMatch(
+  state: StagedCardProcessingState,
+  candidateId: string,
+  rejectedCardIds: readonly string[],
+  updatedAt = new Date().toISOString()
+): StagedCardProcessingState {
+  assertState(state);
+  const next = clone(state);
+  const candidate = next.candidates.find((item) => item.candidateId === candidateId);
+  if (!candidate) {
+    throw new StagedCardArtifactError(
+      "STAGED_CARD_STATE_TRANSITION_INVALID",
+      `candidate ${candidateId} does not exist in the staged-card state`
+    );
+  }
+  if (
+    candidate.status !== "merging_whole_card" &&
+    candidate.status !== "batching_fields" &&
+    candidate.status !== "merging_field_batch"
+  ) {
+    throw new StagedCardArtifactError(
+      "STAGED_CARD_STATE_TRANSITION_INVALID",
+      `candidate ${candidateId} cannot reject a match from ${candidate.status}`
+    );
+  }
+  assertDistinctNonEmptyStrings(rejectedCardIds, "rejected card IDs must be non-empty and unique");
+  if (rejectedCardIds.length === 0) {
+    throw new StagedCardArtifactError(
+      "STAGED_CARD_STATE_TRANSITION_INVALID",
+      "at least one rejected card ID is required"
+    );
+  }
+  const matched = new Set(candidate.matchedCardIds ?? []);
+  if (!rejectedCardIds.every((cardId) => matched.has(cardId))) {
+    throw new StagedCardArtifactError(
+      "STAGED_CARD_STATE_TRANSITION_INVALID",
+      "rejected card IDs must be a subset of the saved matching set"
+    );
+  }
+  if (candidate.fieldBatches?.some((batch) => (batch.changedFieldIds?.length ?? 0) > 0)) {
+    throw new StagedCardArtifactError(
+      "STAGED_CARD_STATE_TRANSITION_INVALID",
+      "a match cannot be rejected after a field batch changed the formal report"
+    );
+  }
+
+  candidate.rejectedCardIds = [...new Set([...(candidate.rejectedCardIds ?? []), ...rejectedCardIds])];
+  candidate.matchRejectionCount = (candidate.matchRejectionCount ?? 0) + 1;
+  candidate.status = "pending_match";
+  delete candidate.lastSuccessfulStage;
+  delete candidate.resumeStatus;
+  delete candidate.matchedCardIds;
+  delete candidate.createCandidateCard;
+  delete candidate.createdCandidateCardId;
+  delete candidate.retrievalPolicyHash;
+  delete candidate.matchIndexSource;
+  delete candidate.mergeMode;
+  delete candidate.fieldManifest;
+  delete candidate.fieldBatchPlan;
+  delete candidate.fieldBatches;
+  delete candidate.resultingReportHash;
+  delete candidate.failure;
+  next.updatedAt = updatedAt;
   return next;
 }
 

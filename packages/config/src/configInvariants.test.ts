@@ -42,6 +42,13 @@ describe("config invariants", () => {
     expectInvariantViolation(config, /model id/i);
   });
 
+  it("requires model fallback priorities to be non-negative integers", () => {
+    const config = getDefaultConfig();
+    config.providerPresets[0].models[0].fallbackPriority = -1;
+
+    expectInvariantViolation(config, /model fallback priority/i);
+  });
+
   it("requires official provider presets to keep cc-switch protocol metadata", () => {
     const missingFormat = getDefaultConfig();
     delete (missingFormat.providerPresets[0] as unknown as Record<string, unknown>).apiFormat;
@@ -50,6 +57,11 @@ describe("config invariants", () => {
     const missingBaseCandidate = getDefaultConfig();
     missingBaseCandidate.providerPresets[0].endpointCandidates = ["https://mirror.example.com/v1"];
     expectInvariantViolation(missingBaseCandidate, /endpoint candidates/i);
+
+    const invalidToolChoicePolicy = getDefaultConfig();
+    (invalidToolChoicePolicy.providerPresets[0] as unknown as Record<string, unknown>)
+      .toolChoicePolicy = "unsupported";
+    expectInvariantViolation(invalidToolChoicePolicy, /provider tool choice policy/i);
 
     const invalidReasoning = getDefaultConfig();
     (invalidReasoning.providerPresets[0] as unknown as Record<string, unknown>).reasoning = {
@@ -306,6 +318,10 @@ describe("config invariants", () => {
     invalidInteractionLimit.stagedCardFlowDefaults.modelInteractionMaxChars = 0;
     expectInvariantViolation(invalidInteractionLimit, /model interaction max chars/i);
 
+    const invalidMatchRejectionLimit = getDefaultConfig();
+    invalidMatchRejectionLimit.stagedCardFlowDefaults.maxMatchRejectionRounds = 0;
+    expectInvariantViolation(invalidMatchRejectionLimit, /max match rejection rounds/i);
+
     const invalidTools = getDefaultConfig();
     (invalidTools.stagedCardFlowDefaults.stageToolNames as {
       merge: { whole_card: string[] };
@@ -324,6 +340,319 @@ describe("config invariants", () => {
     const invalidSensitiveAttemptLimit = getDefaultConfig();
     invalidSensitiveAttemptLimit.stagedCardFlowDefaults.sensitiveInputPolicy.scopes.raw_window.maxAttempts = 0;
     expectInvariantViolation(invalidSensitiveAttemptLimit, /raw_window max attempts/i);
+  });
+
+  it("requires a versioned staged-card retrieval mode and safe cache path", () => {
+    const missingRetrieval = getDefaultConfig();
+    delete (missingRetrieval.stagedCardFlowDefaults as unknown as Record<string, unknown>)
+      .cardRetrieval;
+    expectInvariantViolation(missingRetrieval, /staged card retrieval defaults/i);
+
+    const invalidVersion = getDefaultConfig();
+    invalidVersion.stagedCardFlowDefaults.cardRetrieval.contractVersion = "card-retrieval-v2" as never;
+    expectInvariantViolation(invalidVersion, /retrieval contract version/i);
+
+    const invalidMode = getDefaultConfig();
+    invalidMode.stagedCardFlowDefaults.cardRetrieval.mode = "vector_only" as never;
+    expectInvariantViolation(invalidMode, /retrieval mode/i);
+
+    for (const unsafePath of [
+      "C:/tmp/card-retrieval",
+      "../card-retrieval",
+      "reports",
+      "reports/.retrieval"
+    ]) {
+      const config = getDefaultConfig();
+      config.stagedCardFlowDefaults.cardRetrieval.cacheRelativeDirectory = unsafePath;
+      expectInvariantViolation(config, /retrieval cache relative directory/i);
+    }
+  });
+
+  it("requires staged-card retrieval fallback and pool values to be safe", () => {
+    const invalidFallback = getDefaultConfig();
+    invalidFallback.stagedCardFlowDefaults.cardRetrieval.fallback.onUnavailable = "ignore" as never;
+    expectInvariantViolation(invalidFallback, /retrieval unavailable fallback/i);
+
+    const reversedPool = getDefaultConfig();
+    reversedPool.stagedCardFlowDefaults.cardRetrieval.pool.minCandidates = 31;
+    expectInvariantViolation(reversedPool, /min candidates must not exceed max candidates/i);
+
+    const invalidBudget = getDefaultConfig();
+    invalidBudget.stagedCardFlowDefaults.cardRetrieval.pool.maxSerializedChars = 0;
+    expectInvariantViolation(invalidBudget, /pool max serialized chars/i);
+
+    const invalidAdditionalCandidates = getDefaultConfig();
+    invalidAdditionalCandidates.stagedCardFlowDefaults.cardRetrieval.pool.maxAdditionalCandidates = -1;
+    expectInvariantViolation(invalidAdditionalCandidates, /pool max additional candidates/i);
+
+    const invalidFloor = getDefaultConfig();
+    invalidFloor.stagedCardFlowDefaults.cardRetrieval.pool.relativeScoreFloor = 1.1;
+    expectInvariantViolation(invalidFloor, /relative score floor/i);
+
+    const invalidRrfK = getDefaultConfig();
+    invalidRrfK.stagedCardFlowDefaults.cardRetrieval.pool.rrfK = Number.POSITIVE_INFINITY;
+    expectInvariantViolation(invalidRrfK, /pool RRF K/i);
+  });
+
+  it("requires valid local staged-card retrieval channels", () => {
+    const noLocalChannel = getDefaultConfig();
+    const channels = noLocalChannel.stagedCardFlowDefaults.cardRetrieval.channels;
+    channels.exactName.enabled = false;
+    channels.alias.enabled = false;
+    channels.mention.enabled = false;
+    channels.lexical.enabled = false;
+    channels.relationship.enabled = false;
+    expectInvariantViolation(noLocalChannel, /at least one local retrieval channel/i);
+
+    const invalidWeight = getDefaultConfig();
+    invalidWeight.stagedCardFlowDefaults.cardRetrieval.channels.exactName.weight = 0;
+    expectInvariantViolation(invalidWeight, /exact-name channel weight/i);
+
+    const duplicateStopNames = getDefaultConfig();
+    duplicateStopNames.stagedCardFlowDefaults.cardRetrieval.channels.mention.stopNames = ["其", "其"];
+    expectInvariantViolation(duplicateStopNames, /mention channel stop names/i);
+
+    const invalidNgrams = getDefaultConfig();
+    invalidNgrams.stagedCardFlowDefaults.cardRetrieval.channels.lexical.chineseNgrams = [2, 0];
+    expectInvariantViolation(invalidNgrams, /Chinese n-gram/i);
+
+    const invalidK1 = getDefaultConfig();
+    invalidK1.stagedCardFlowDefaults.cardRetrieval.channels.lexical.k1 = 0;
+    expectInvariantViolation(invalidK1, /BM25 k1/i);
+
+    const duplicateQueryView = getDefaultConfig();
+    duplicateQueryView.stagedCardFlowDefaults.cardRetrieval.channels.lexical.queryViews.push({
+      sources: ["card_name"],
+      weight: 1
+    });
+    expectInvariantViolation(duplicateQueryView, /query views must be unique/i);
+  });
+
+  it("requires relationship retrieval limits, thresholds and relation policies to be valid", () => {
+    const invalidLimit = getDefaultConfig();
+    invalidLimit.stagedCardFlowDefaults.cardRetrieval.channels.relationship.limit = 0;
+    expectInvariantViolation(invalidLimit, /relationship channel limit/i);
+
+    const invalidThreshold = getDefaultConfig();
+    invalidThreshold.stagedCardFlowDefaults.cardRetrieval.channels.relationship.minScore = -0.1;
+    expectInvariantViolation(invalidThreshold, /relationship channel min score/i);
+
+    const invalidMaxHops = getDefaultConfig();
+    invalidMaxHops.stagedCardFlowDefaults.cardRetrieval.channels.relationship.maxHops = 0;
+    expectInvariantViolation(invalidMaxHops, /relationship channel max hops/i);
+
+    const invalidHopDecay = getDefaultConfig();
+    invalidHopDecay.stagedCardFlowDefaults.cardRetrieval.channels.relationship.hopDecay = 1.1;
+    expectInvariantViolation(invalidHopDecay, /relationship channel hop decay/i);
+
+    const invalidInfiniteThreshold = getDefaultConfig();
+    invalidInfiniteThreshold.stagedCardFlowDefaults.cardRetrieval.channels.relationship.minScore =
+      Number.POSITIVE_INFINITY;
+    expectInvariantViolation(invalidInfiniteThreshold, /relationship channel min score/i);
+
+    const invalidMinTargetNameChars = getDefaultConfig();
+    invalidMinTargetNameChars.stagedCardFlowDefaults.cardRetrieval.channels.relationship.minTargetNameChars = 0;
+    expectInvariantViolation(invalidMinTargetNameChars, /min target name chars/i);
+
+    const duplicateStopTargetNames = getDefaultConfig();
+    duplicateStopTargetNames.stagedCardFlowDefaults.cardRetrieval.channels.relationship.stopTargetNames = [
+      "未知",
+      " 未知 "
+    ];
+    expectInvariantViolation(duplicateStopTargetNames, /stop target names must be unique/i);
+
+    const blankStopTargetName = getDefaultConfig();
+    blankStopTargetName.stagedCardFlowDefaults.cardRetrieval.channels.relationship.stopTargetNames = [
+      " "
+    ];
+    expectInvariantViolation(blankStopTargetName, /stop target names 1/i);
+
+    const invalidWeight = getDefaultConfig();
+    invalidWeight.stagedCardFlowDefaults.cardRetrieval.channels.relationship.relationTypes = {
+      parent: { weight: 0 }
+    };
+    expectInvariantViolation(invalidWeight, /relation type parent weight/i);
+
+    const missingPolicies = getDefaultConfig();
+    missingPolicies.stagedCardFlowDefaults.cardRetrieval.channels.relationship = {
+      ...missingPolicies.stagedCardFlowDefaults.cardRetrieval.channels.relationship,
+      enabled: true,
+      relationTypes: {},
+      fieldRules: []
+    };
+    expectInvariantViolation(missingPolicies, /must configure relation types and field rules/i);
+
+    const duplicateFieldName = getDefaultConfig();
+    duplicateFieldName.stagedCardFlowDefaults.cardRetrieval.channels.relationship.fieldRules[0] = {
+      ...duplicateFieldName.stagedCardFlowDefaults.cardRetrieval.channels.relationship.fieldRules[0],
+      fieldNames: ["空间父级", " 空间父级 "]
+    };
+    expectInvariantViolation(duplicateFieldName, /field rule 1 field names must be unique/i);
+
+    const emptyFieldNames = getDefaultConfig();
+    emptyFieldNames.stagedCardFlowDefaults.cardRetrieval.channels.relationship.fieldRules[0] = {
+      ...emptyFieldNames.stagedCardFlowDefaults.cardRetrieval.channels.relationship.fieldRules[0],
+      fieldNames: []
+    };
+    expectInvariantViolation(emptyFieldNames, /field rule 1 field names must contain/i);
+
+    const blankFieldName = getDefaultConfig();
+    blankFieldName.stagedCardFlowDefaults.cardRetrieval.channels.relationship.fieldRules[0] = {
+      ...blankFieldName.stagedCardFlowDefaults.cardRetrieval.channels.relationship.fieldRules[0],
+      fieldNames: [" "]
+    };
+    expectInvariantViolation(blankFieldName, /field rule 1 field names 1/i);
+
+    const unknownRelationType = getDefaultConfig();
+    unknownRelationType.stagedCardFlowDefaults.cardRetrieval.channels.relationship.fieldRules[0] = {
+      ...unknownRelationType.stagedCardFlowDefaults.cardRetrieval.channels.relationship.fieldRules[0],
+      relationType: "missing_relation"
+    };
+    expectInvariantViolation(unknownRelationType, /field rule 1 relation type must exist/i);
+
+    const invalidDirection = getDefaultConfig();
+    invalidDirection.stagedCardFlowDefaults.cardRetrieval.channels.relationship.fieldRules[0] = {
+      ...invalidDirection.stagedCardFlowDefaults.cardRetrieval.channels.relationship.fieldRules[0],
+      direction: "sideways" as never
+    };
+    expectInvariantViolation(invalidDirection, /field rule 1 direction/i);
+
+    const validRelationship = getDefaultConfig();
+    validRelationship.stagedCardFlowDefaults.cardRetrieval.channels.relationship = {
+      enabled: true,
+      weight: 2,
+      limit: 40,
+      minScore: 2.5,
+      maxHops: 2,
+      hopDecay: 0.5,
+      minTargetNameChars: 2,
+      stopTargetNames: [],
+      relationTypes: {
+        parent: { weight: 2 },
+        component: { weight: 1.5 }
+      },
+      fieldRules: [
+        {
+          fieldNames: ["父级"],
+          relationType: "parent",
+          direction: "outbound"
+        },
+        {
+          fieldNames: ["组件"],
+          relationType: "component",
+          direction: "inbound"
+        }
+      ]
+    };
+    validRelationship.stagedCardFlowDefaults.cardRetrieval.channels.exactName.enabled = false;
+    validRelationship.stagedCardFlowDefaults.cardRetrieval.channels.alias.enabled = false;
+    validRelationship.stagedCardFlowDefaults.cardRetrieval.channels.mention.enabled = false;
+    validRelationship.stagedCardFlowDefaults.cardRetrieval.channels.lexical.enabled = false;
+    expect(() => assertValidConfigInvariants(validRelationship)).not.toThrow();
+  });
+
+  it("requires enabled semantic retrieval to resolve provider, model and dimensions", () => {
+    const missingProviderFields = getDefaultConfig();
+    missingProviderFields.stagedCardFlowDefaults.cardRetrieval.channels.semantic.enabled = true;
+    expectInvariantViolation(missingProviderFields, /enabled semantic channel provider id/i);
+
+    const blankProvider = getDefaultConfig();
+    blankProvider.stagedCardFlowDefaults.cardRetrieval.channels.semantic.providerId = " ";
+    expectInvariantViolation(blankProvider, /semantic channel provider id/i);
+
+    const invalidDimensions = getDefaultConfig();
+    invalidDimensions.stagedCardFlowDefaults.cardRetrieval.channels.semantic.dimensions = 0;
+    expectInvariantViolation(invalidDimensions, /semantic channel dimensions/i);
+
+    const invalidNormalized = getDefaultConfig();
+    (invalidNormalized.stagedCardFlowDefaults.cardRetrieval.channels.semantic as unknown as Record<string, unknown>)
+      .normalized = "false";
+    expectInvariantViolation(invalidNormalized, /semantic channel normalized/i);
+
+    const invalidTimeout = getDefaultConfig();
+    invalidTimeout.stagedCardFlowDefaults.cardRetrieval.channels.semantic.timeoutMs = 0;
+    expectInvariantViolation(invalidTimeout, /semantic channel timeout/i);
+
+    const invalidSendDimensions = getDefaultConfig();
+    (invalidSendDimensions.stagedCardFlowDefaults.cardRetrieval.channels.semantic as unknown as Record<string, unknown>)
+      .sendDimensions = "yes";
+    expectInvariantViolation(invalidSendDimensions, /semantic channel send dimensions/i);
+
+    const validSemantic = getDefaultConfig();
+    validSemantic.stagedCardFlowDefaults.cardRetrieval.channels.semantic = {
+      ...validSemantic.stagedCardFlowDefaults.cardRetrieval.channels.semantic,
+      enabled: true,
+      // Runtime provider configs have instance IDs that intentionally differ
+      // from the static preset catalog IDs.
+      providerId: "provider-config-instance-1",
+      model: "embedding-test-model",
+      dimensions: 768
+    };
+    expect(() => assertValidConfigInvariants(validSemantic)).not.toThrow();
+  });
+
+  it("validates staged-card retrieval profile overrides after merging with base defaults", () => {
+    const reversedPool = getDefaultConfig();
+    reversedPool.stagedCardFlowDefaults.cardRetrieval.profileOverrides["template:test"] = {
+      pool: { minCandidates: 40 }
+    };
+    expectInvariantViolation(reversedPool, /profile template:test pool min candidates/i);
+
+    const malformedChannel = getDefaultConfig();
+    malformedChannel.stagedCardFlowDefaults.cardRetrieval.profileOverrides["report:test"] = {
+      channels: { lexical: 1 as never }
+    };
+    expectInvariantViolation(malformedChannel, /lexical channel override/i);
+
+    const noLocalChannel = getDefaultConfig();
+    noLocalChannel.stagedCardFlowDefaults.cardRetrieval.profileOverrides["template:no-local"] = {
+      channels: {
+        exactName: { enabled: false },
+        alias: { enabled: false },
+        mention: { enabled: false },
+        lexical: { enabled: false },
+        relationship: { enabled: false }
+      }
+    };
+    expectInvariantViolation(noLocalChannel, /at least one local retrieval channel/i);
+
+    const validOverride = getDefaultConfig();
+    validOverride.stagedCardFlowDefaults.cardRetrieval.profileOverrides["template:large-system"] = {
+      pool: { minCandidates: 20, maxCandidates: 40 },
+      channels: {
+        mention: { weight: 3, minNameChars: 1 },
+        lexical: { limit: 40 },
+        relationship: {
+          enabled: true,
+          limit: 40,
+          stopTargetNames: ["无结果"],
+          relationTypes: {
+            component: { weight: 2 }
+          },
+          fieldRules: [
+            {
+              fieldNames: ["自定义组件"],
+              relationType: "component",
+              direction: "inbound"
+            }
+          ]
+        }
+      }
+    };
+    expect(() => assertValidConfigInvariants(validOverride)).not.toThrow();
+
+    const invalidRelationshipOverride = getDefaultConfig();
+    invalidRelationshipOverride.stagedCardFlowDefaults.cardRetrieval.profileOverrides[
+      "template:invalid-relationship"
+    ] = {
+      channels: {
+        relationship: {
+          enabled: true,
+          relationTypes: { parent: { weight: 0 } }
+        }
+      }
+    };
+    expectInvariantViolation(invalidRelationshipOverride, /relation type parent weight/i);
   });
 
   it("requires report path policy, rule layers and quantity policy defaults", () => {
@@ -367,6 +696,17 @@ describe("config invariants", () => {
     const invalidModelPattern = getDefaultConfig();
     invalidModelPattern.minimaxTokenPlanWaitDefaults.textQuotaModelNamePatterns = ["["];
     expectInvariantViolation(invalidModelPattern, /text quota model name pattern is invalid/i);
+
+    const duplicateRateLimitFragment = getDefaultConfig();
+    duplicateRateLimitFragment.minimaxTokenPlanWaitDefaults.rateLimitMessageFragments = [
+      "rate_limit_exceeded",
+      "rate_limit_exceeded"
+    ];
+    expectInvariantViolation(duplicateRateLimitFragment, /rate limit message fragments/i);
+
+    const invalidRateLimitDelay = getDefaultConfig();
+    invalidRateLimitDelay.minimaxTokenPlanWaitDefaults.rateLimitRetryDelayMs = 0;
+    expectInvariantViolation(invalidRateLimitDelay, /rate limit retry delay/i);
   });
 
   it("requires valid initial window timing estimate bounds", () => {

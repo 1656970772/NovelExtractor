@@ -103,9 +103,10 @@ describe("P0 tool registry", () => {
       properties: {
         result: { type: "string", enum: ["new", "matched", "uncertain"] },
         matchedCardIds: { type: "array", uniqueItems: true, items: { type: "string" } },
-        reason: { type: "string" }
+        reason: { type: "string" },
+        createCandidateCard: { type: "boolean" }
       },
-      required: ["result", "matchedCardIds", "reason"],
+      required: ["result", "matchedCardIds", "reason", "createCandidateCard"],
       additionalProperties: false
     });
     expect(tools[7].parameters).toMatchObject({
@@ -304,7 +305,8 @@ describe("P0 tool registry", () => {
         "submit_match_result",
         "apply_whole_card_changes",
         "apply_field_batch_changes",
-        "skip_report_card_changes"
+        "skip_report_card_changes",
+        "reject_report_card_match"
       ]).map((tool) => [tool.name, tool])
     ) as Record<string, { description: string; parameters: any }>;
 
@@ -324,6 +326,7 @@ describe("P0 tool registry", () => {
       items: { type: "string", minLength: 1 }
     });
     expect(matchSchema.properties.reason).toMatchObject({ type: "string", minLength: 1 });
+    expect(matchSchema.properties.createCandidateCard).toMatchObject({ type: "boolean" });
 
     const wholeSchema = tools.apply_whole_card_changes.parameters;
     const wholeChange = wholeSchema.properties.changes.items;
@@ -349,6 +352,15 @@ describe("P0 tool registry", () => {
 
     const skipSchema = tools.skip_report_card_changes.parameters;
     expect(skipSchema.properties.reason).toMatchObject({ type: "string", minLength: 1 });
+
+    const rejectSchema = tools.reject_report_card_match.parameters;
+    expect(rejectSchema.required).toEqual(["rejectedCardIds", "reason"]);
+    expect(rejectSchema.properties.rejectedCardIds).toMatchObject({
+      type: "array",
+      minItems: 1,
+      uniqueItems: true,
+      items: { type: "string", minLength: 1 }
+    });
 
     for (const schema of [
       matchSchema.properties.matchedCardIds.items,

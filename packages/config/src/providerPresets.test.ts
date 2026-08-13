@@ -49,9 +49,9 @@ describe("provider presets", () => {
       icon: "deepseek",
       iconColor: "#1E88E5"
     });
-    expect(byId.get("deepseek")?.models.map((model) => model.id)).toEqual([
-      "deepseek-v4-flash",
-      "deepseek-v4-pro"
+    expect(byId.get("deepseek")?.models).toEqual([
+      expect.objectContaining({ id: "deepseek-v4-flash", fallbackPriority: 500 }),
+      expect.objectContaining({ id: "deepseek-v4-pro", fallbackPriority: 500 })
     ]);
     expect(byId.get("deepseek")?.modelsUrl).toBe("https://api.deepseek.com/models");
     expect(byId.get("deepseek")?.reasoning).toMatchObject({
@@ -84,16 +84,58 @@ describe("provider presets", () => {
       baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
       apiFormat: "openai_responses"
     });
-    expect(byId.get("minimax")?.models).toEqual([
-      expect.objectContaining({
-        id: "MiniMax-M3",
-        displayName: "MiniMax-M3",
-        contextWindow: 1000000,
-        supportsParallelToolCalls: true,
-        inputModalities: ["text", "image"],
-        baseInstructions: expect.stringContaining("MiniMax-M3")
-      })
+    expect(byId.get("minimax")?.models.map((model) => model.id)).toEqual([
+      "MiniMax-M3",
+      "MiniMax-M2.7",
+      "MiniMax-M2.7-highspeed",
+      "MiniMax-M2.5",
+      "MiniMax-M2.5-highspeed",
+      "MiniMax-M2.1",
+      "MiniMax-M2.1-highspeed",
+      "MiniMax-M2"
     ]);
+    expect(byId.get("minimax")?.models[0]).toMatchObject({
+      id: "MiniMax-M3",
+      displayName: "MiniMax-M3",
+      fallbackPriority: 1000,
+      contextWindow: 1000000,
+      supportsParallelToolCalls: true,
+      inputModalities: ["text", "image"],
+      baseInstructions: expect.stringContaining("MiniMax-M3")
+    });
+    expect(byId.get("minimax")?.models[1]).toMatchObject({
+      id: "MiniMax-M2.7",
+      displayName: "MiniMax-M2.7",
+      fallbackPriority: 700,
+      contextWindow: 204800,
+      supportsParallelToolCalls: true,
+      inputModalities: ["text"],
+      baseInstructions: expect.stringContaining("MiniMax-M2.7")
+    });
+    expect(byId.get("minimax")?.models[3]).toMatchObject({
+      id: "MiniMax-M2.5",
+      fallbackPriority: 600,
+      contextWindow: 204800
+    });
+    expect(byId.get("minimax")?.models[2]).toMatchObject({
+      id: "MiniMax-M2.7-highspeed",
+      fallbackPriority: 450
+    });
+    expect(byId.get("minimax")?.models[4]).toMatchObject({
+      id: "MiniMax-M2.5-highspeed",
+      fallbackPriority: 440
+    });
+    expect(byId.get("minimax")?.models[5]).toMatchObject({
+      id: "MiniMax-M2.1",
+      fallbackPriority: 400,
+      contextWindow: 204800
+    });
+    expect(byId.get("minimax")?.models[6]).toMatchObject({
+      id: "MiniMax-M2.1-highspeed",
+      fallbackPriority: 390
+    });
+    expect(byId.get("minimax")?.toolChoicePolicy).toBe("omit");
+    expect(byId.get("minimax-en")?.toolChoicePolicy).toBe("omit");
     expect(byId.get("minimax")?.reasoning).toBeUndefined();
     expect(byId.get("xiaomi-mimo")).toMatchObject({
       displayName: "Xiaomi MiMo"
@@ -122,6 +164,7 @@ describe("provider presets", () => {
     expect(byId.get("custom-openai-compatible")).toMatchObject({
       allowsUserModels: true,
       defaultModelPolicy: "user-required",
+      toolChoicePolicy: "emit",
       models: []
     });
   });

@@ -376,7 +376,7 @@ export class OpenAiCompatibleClient {
       modelId: request.modelId,
       messages: request.messages,
       tools: request.tools ?? [],
-      toolChoice: request.toolChoice,
+      toolChoice: this.provider.toolChoicePolicy === "omit" ? undefined : request.toolChoice,
       providerOptions: request.providerOptions ?? {}
     });
     const url = `${this.provider.baseUrl.replace(/\/+$/, "")}${adapter.path({

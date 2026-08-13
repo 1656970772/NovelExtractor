@@ -919,6 +919,18 @@ p {
   white-space: nowrap;
 }
 
+.job-card__failure-meta {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  min-width: 0;
+}
+
+.job-card__failure-meta > span {
+  white-space: nowrap;
+}
+
 .job-card__retry-toggle {
   display: inline-flex;
   align-items: center;

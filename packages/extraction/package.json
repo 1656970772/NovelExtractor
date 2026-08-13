@@ -23,6 +23,7 @@
   },
   "dependencies": {
     "@novel-extractor/domain": "workspace:*",
+    "@novel-extractor/markdown": "workspace:*",
     "@novel-extractor/persistence": "workspace:*",
     "iconv-lite": "0.7.2"
   }

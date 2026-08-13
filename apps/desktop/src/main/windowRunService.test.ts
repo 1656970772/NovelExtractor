@@ -2,12 +2,14 @@ import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { getDefaultConfig } from "@novel-extractor/config";
 import type { ApiKeyRef, ProviderConfig } from "@novel-extractor/domain";
 import * as templatePromptProfile from "@novel-extractor/extraction/templatePromptProfile";
 import type { JobRuntime, JobRuntimeState } from "@novel-extractor/jobs";
 import { hashReportContent, parseReportCards } from "@novel-extractor/tools";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMemoryCredentialStore } from "./credentials";
+import { createMiniMaxTokenPlanWaitGate } from "./minimaxTokenPlanWaitGate";
 import { createTaskTextLogger } from "./taskTextLogger";
 import { createWindowRunService } from "./windowRunService";
 import { toReportCardIndexIdentity } from "./templateBatchArtifacts";
@@ -1343,6 +1345,123 @@ describe("window run parallel template batches", () => {
     expect(runtimeStates.at(-1)?.executedWindowElapsedMs).toBe(0);
   }, 20000);
 
+  it("keeps the task running while retrying a MiniMax Token Plan rate limit during index bootstrap", async () => {
+    vi.useFakeTimers();
+    try {
+      const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-token-plan-rate-limit-"));
+      scratchDirs.push(projectRoot);
+      await writeSingleWindowText(projectRoot);
+      const reportPath = path.join(
+        projectRoot,
+        "assets",
+        "books",
+        "book-1",
+        "reports",
+        "人物.md"
+      );
+      await fs.mkdir(path.dirname(reportPath), { recursive: true });
+      await fs.writeFile(reportPath, "# 人物\n\n### 韩立\n\n- 身份：修士\n", "utf8");
+      const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+      const apiKeyRef = credentialStore.saveApiKey({
+        providerConfigId: "provider-1",
+        apiKey: "sk-window-loop"
+      });
+      let indexAttemptCount = 0;
+      const fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        const input = body.input as Array<Record<string, unknown>>;
+        const system = String(input.find((item) => item.role === "system")?.content ?? "");
+        const user = String(input.find((item) => item.role === "user")?.content ?? "{}");
+        if (system.includes("独立中间卡片")) {
+          return new Response(JSON.stringify({ output_text: JSON.stringify({ cards: [] }) }), {
+            headers: { "Content-Type": "application/json" },
+            status: 200
+          });
+        }
+        if (system.includes("同一份正式报告中的旧卡片生成当前内容摘要")) {
+          indexAttemptCount += 1;
+          if (indexAttemptCount === 1) {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  code: "rate_limit_exceeded",
+                  message: "已达到 Token Plan 速率限制，请升级 Token Plan 套餐或切换为按量付费 API 使用。 (2062)"
+                }
+              }),
+              { headers: { "Content-Type": "application/json" }, status: 429 }
+            );
+          }
+          const payload = JSON.parse(user) as { cards?: Array<{ cardId: string }> };
+          return new Response(
+            JSON.stringify({
+              output_text: JSON.stringify({
+                summaries: (payload.cards ?? []).map((card) => ({
+                  cardId: card.cardId,
+                  summary: "韩立是修士。"
+                }))
+              })
+            }),
+            { headers: { "Content-Type": "application/json" }, status: 200 }
+          );
+        }
+        throw new Error(`unexpected MiniMax request: ${system}`);
+      });
+      const defaults = getDefaultConfig().minimaxTokenPlanWaitDefaults;
+      const tokenPlanWaitGate = createMiniMaxTokenPlanWaitGate({
+        defaults,
+        fetch,
+        resolveApiKey: (ref) => credentialStore.readApiKey(ref)
+      });
+      const append = vi.fn(async () => {});
+      const minimaxProvider: ProviderConfig = {
+        ...createProviderConfig(apiKeyRef, {
+          baseUrl: "https://minimax.local/v1",
+          modelId: "MiniMax-M3"
+        }),
+        presetId: "minimax"
+      };
+      const service = createWindowRunService({
+        clock: { now: () => "2026-07-01T00:00:00.000Z" },
+        credentialStore,
+        fetch,
+        findExistingReport: () => undefined,
+        idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+        onRuntimeState: async () => {},
+        providerStore: createProviderStore(minimaxProvider),
+        registerReport: () => {},
+        taskLogger: { append, setSecrets: vi.fn() } as any,
+        templateBatchFailureRetryIntervalMs: 5,
+        tokenPlanWaitGate
+      });
+
+      const runPromise = service.runJobWindows({
+        artifacts: createWindowArtifacts({
+          projectRoot,
+          templates: [createTemplate({ id: "template-1", name: "人物", fileName: "人物.md" })]
+        }),
+        job: createWindowRunJob({ modelId: "MiniMax-M3", templateIds: ["template-1"] })
+      });
+
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+      await vi.advanceTimersByTimeAsync(defaults.rateLimitRetryDelayMs - 1);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(runPromise).resolves.toMatchObject({ ok: true });
+      expect(fetch).toHaveBeenCalledTimes(3);
+      expect(indexAttemptCount).toBe(2);
+      expect(append).toHaveBeenCalledWith(
+        ["简要流程", "限流"],
+        expect.objectContaining({ 下次重试延迟毫秒: defaults.rateLimitRetryDelayMs })
+      );
+      expect(append).not.toHaveBeenCalledWith(
+        ["简要流程", "执行失败"],
+        expect.anything()
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  }, 20000);
+
   it("freezes each job independently when concurrent jobs wait for Token Plan reset", async () => {
     const projectRoots = await Promise.all([
       fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-token-plan-job-a-")),
@@ -2126,6 +2245,7 @@ describe("window run parallel template batches", () => {
                     createToolCall("match-after-broken-retry", "submit_match_result", {
                       result: "new",
                       matchedCardIds: [],
+                      createCandidateCard: true,
                       reason: "仅用于限制回归测试失败时的重试次数。"
                     })
                   ]
@@ -2142,6 +2262,7 @@ describe("window run parallel template batches", () => {
                   createToolCall("match-1", "submit_match_result", {
                     result: "matched",
                     matchedCardIds: [payload.indexCards[0]!.cardId],
+                    createCandidateCard: false,
                     reason: "同一人物"
                   })
                 ]
@@ -2508,6 +2629,7 @@ describe("window run parallel template batches", () => {
                 createToolCall("match-1", "submit_match_result", {
                   result: "new",
                   matchedCardIds: [],
+                  createCandidateCard: true,
                   reason: "独立候选卡。"
                 })
               ]
@@ -2776,6 +2898,7 @@ describe("window run parallel template batches", () => {
               toolCalls: [createToolCall("match-1", "submit_match_result", {
                 result: "new",
                 matchedCardIds: [],
+                createCandidateCard: true,
                 reason: "独立候选卡。"
               })]
             })
@@ -2953,6 +3076,7 @@ describe("window run parallel template batches", () => {
               toolCalls: [createToolCall("match-1", "submit_match_result", {
                 result: "new",
                 matchedCardIds: [],
+                createCandidateCard: true,
                 reason: "报告中尚无此卡。"
               })]
             })
@@ -3082,6 +3206,7 @@ describe("window run parallel template batches", () => {
               toolCalls: [createToolCall("match-1", "submit_match_result", {
                 result: "matched",
                 matchedCardIds: [payload.indexCards[0]!.cardId],
+                createCandidateCard: false,
                 reason: "同一人物"
               })]
             })
@@ -3784,12 +3909,14 @@ describe("window run Runtime facade controls", () => {
     });
     const firstWindowCanFinish = createDeferred<void>();
     const startedPrompts: string[] = [];
+    let matchRequestCount = 0;
     const runtimeStates: JobRuntimeState[] = [];
     let monotonicMs = 0;
     let runtime!: JobRuntime;
     const fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
       const messages = messagesOf(body);
+      const system = String(messages.find((message) => message.role === "system")?.content ?? "");
       const userPrompt = messages.find((message) => message.role === "user")?.content as string | undefined;
       const hasToolMessage = messages.some((message) => message.role === "tool");
       if (!hasToolMessage && typeof userPrompt === "string" && userPrompt.includes('"rawNovelText"')) {
@@ -3800,10 +3927,34 @@ describe("window run Runtime facade controls", () => {
         } else {
           monotonicMs += 120000;
         }
-        return new Response(JSON.stringify(createChatCompletionResponse({ content: "NO_UPDATE" })), {
+        const content = windowLabel === "window-1"
+          ? JSON.stringify({
+              cards: [{
+                cardName: "韩立",
+                summary: "韩立继续前进。",
+                cardMarkdown: "### 韩立\n\n- 行动：继续前进。",
+                evidence: [{ chapterTitle: "第一章", excerpt: "韩立出场。" }]
+              }]
+            })
+          : "NO_UPDATE";
+        return new Response(JSON.stringify(createChatCompletionResponse({ content })), {
           headers: { "Content-Type": "application/json" },
           status: 200
         });
+      }
+      if (system.includes("判断当前一张中间候选卡片")) {
+        matchRequestCount += 1;
+        return new Response(
+          JSON.stringify(createChatCompletionResponse({
+            toolCalls: [createToolCall("pause-match-1", "submit_match_result", {
+              result: "new",
+              matchedCardIds: [],
+              createCandidateCard: true,
+              reason: "新角色"
+            })]
+          })),
+          { headers: { "Content-Type": "application/json" }, status: 200 }
+        );
       }
       return new Response(JSON.stringify(createChatCompletionResponse({ content: "NO_UPDATE" })), {
         headers: { "Content-Type": "application/json" },
@@ -3841,6 +3992,7 @@ describe("window run Runtime facade controls", () => {
     firstWindowCanFinish.resolve();
     await vi.waitFor(() => expect(runtime.getJobState("job-1")?.status).toBe("paused"));
     expect(startedPrompts).toEqual(["window-1"]);
+    expect(matchRequestCount).toBe(1);
 
     monotonicMs = 1000000;
     await expect(runtime.resumeJob("job-1")).resolves.toEqual({ ok: true });
@@ -4004,6 +4156,56 @@ describe("window run Runtime facade controls", () => {
       expect(eventTypes).toContain(caseInput.requestedEvent);
     }
     expect(eventTypes).toContain(caseInput.terminalEvent);
+  }, 20000);
+
+  it("lets delete override an earlier cancel signal before terminal settlement", async () => {
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-window-cancel-delete-priority-"));
+    scratchDirs.push(projectRoot);
+    await writeSingleWindowText(projectRoot);
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+    const apiKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-1",
+      apiKey: "sk-window-loop"
+    });
+    let runtime!: JobRuntime;
+    const fetch = vi.fn(async () =>
+      new Response(JSON.stringify({ error: { message: "temporary provider failure" } }), {
+        headers: { "Content-Type": "application/json" },
+        status: 500
+      })
+    );
+    const service = createWindowRunService({
+      clock: { now: () => "2026-07-01T00:00:00.000Z" },
+      credentialStore,
+      fetch,
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      onRuntimeCreated: ({ runtime: createdRuntime }) => {
+        runtime = createdRuntime;
+      },
+      onRuntimeState: async () => {},
+      providerStore: createProviderStore(createProviderConfig(apiKeyRef)),
+      registerReport: () => {},
+      templateBatchFailureRetryIntervalMs: 60_000
+    });
+    const runPromise = service.runJobWindows({
+      artifacts: createWindowArtifacts({
+        projectRoot,
+        templates: [createTemplate({ id: "template-1", name: "人物", fileName: "人物.md" })]
+      }),
+      job: createWindowRunJob({ templateIds: ["template-1"] })
+    });
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+
+    const cancelPromise = runtime.cancelJob("job-1");
+    const deletePromise = runtime.deleteJob("job-1");
+    await expect(cancelPromise).resolves.toEqual({ ok: true });
+    await expect(deletePromise).resolves.toEqual({ ok: true });
+
+    await expect(runPromise).resolves.toMatchObject({
+      ok: true,
+      state: { status: "deleted" }
+    });
   }, 20000);
 
   it("waits for delete during batch retry sleep to settle before resolving deleteJob", async () => {

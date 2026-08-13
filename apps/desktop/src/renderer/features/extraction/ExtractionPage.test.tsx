@@ -819,8 +819,12 @@ describe("ExtractionPage", () => {
     expect(screen.getByText("预计总耗时：已暂停 00:07:00")).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "失败的书" })).toBeInTheDocument();
     expect(screen.getByText("模型返回格式无效")).toBeInTheDocument();
-    expect(screen.getByText("失败时间：2026-07-02 17:40:30")).toBeInTheDocument();
-    expect(screen.getByText("任务失败，5 分钟后自动续跑")).toBeInTheDocument();
+    const failureTime = screen.getByText("失败时间：2026-07-02 17:40:30");
+    const retryStatus = screen.getByText("任务失败，5 分钟后自动续跑");
+    expect(failureTime).toBeInTheDocument();
+    expect(retryStatus).toBeInTheDocument();
+    expect(failureTime.parentElement).toBe(retryStatus.parentElement);
+    expect(failureTime.parentElement).toHaveClass("job-card__failure-meta");
   });
 
   it("marks job cards with status-specific classes for visual state colors", () => {

@@ -118,6 +118,32 @@ describe("LLM provider registry", () => {
     expect(resolved.provider.models[0]?.contextWindow).toBe(32_768);
   });
 
+  it("applies the MiniMax tool choice policy to configured legacy models", () => {
+    const minimaxProvider: ProviderConfig = {
+      id: "minimax-user",
+      presetId: "minimax",
+      displayName: "MiniMax",
+      kind: "openai-compatible",
+      apiKeyRef: { id: "key-minimax", providerConfigId: "minimax-user" },
+      models: [
+        {
+          id: "MiniMax-M2",
+          displayName: "MiniMax-M2",
+          enabled: true,
+          isDefault: true
+        }
+      ],
+      enabled: true
+    };
+
+    const resolved = createProviderRegistry({
+      presets: getProviderPresets(),
+      providerConfigs: [minimaxProvider]
+    }).resolveModelRef("minimax-user/MiniMax-M2");
+
+    expect(resolved.provider.toolChoicePolicy).toBe("omit");
+  });
+
   it("resolves P1 cc-switch providers with protocol and catalog metadata", () => {
     const registry = createProviderRegistry({ presets: getProviderPresets() });
 
@@ -130,8 +156,12 @@ describe("LLM provider registry", () => {
       inputModalities: ["text", "image"]
     });
 
+    const minimax = registry.resolveModelRef("minimax/MiniMax-M3");
+    expect(minimax.provider.toolChoicePolicy).toBe("omit");
+
     const glm = registry.resolveModelRef("zhipu-glm/glm-5.2");
     expect(glm.provider.apiFormat).toBe("openai_chat");
+    expect(glm.provider.toolChoicePolicy).toBe("emit");
     expect(glm.provider.reasoning).toMatchObject({
       supportsThinking: true,
       supportsEffort: false,

@@ -3,6 +3,7 @@ import {
   StagedCardProtocolError,
   countUnicodeCodePoints,
   createStagedCardFile,
+  inspectStagedCardMarkdownStructure,
   normalizeStagedCardMarkdown,
   normalizeStagedCardFile,
   repairStagedCardFileReportSuffixes
@@ -167,6 +168,31 @@ describe("staged card file protocol", () => {
         ),
       "CARD_OUTSIDE_CONTENT"
     );
+  });
+
+  it("rejects an unclosed fenced block before a staged card can reach the report writer", () => {
+    expectProtocolError(
+      () =>
+        normalizeStagedCardMarkdown(
+          "### 韩立\n\n- 身份：修炼者。\n\n```\n\n- **证据**：[\n  {\"chapterTitle\":\"第一章\"}\n]",
+          "韩立"
+        ),
+      "UNCLOSED_CODE_FENCE"
+    );
+  });
+
+  it("collects Markdown structure issues independently from protocol error codes", () => {
+    const result = inspectStagedCardMarkdownStructure(
+      "前置正文\n\n### 王林\n\n## 报告级内容\n",
+      "韩立"
+    );
+
+    expect(result.valid).toBe(false);
+    expect(result.issues.map((issue) => issue.code)).toEqual([
+      "CARD_HEADING_NOT_FIRST",
+      "CARD_TITLE_MISMATCH",
+      "CARD_OUTSIDE_CONTENT"
+    ]);
   });
 
   it("repairs only an appended report suffix while preserving persisted candidate identity", () => {

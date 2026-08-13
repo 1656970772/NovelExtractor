@@ -15,6 +15,8 @@ export type ProviderAuthScheme =
   | "google-api-key"
   | "aws-sigv4";
 
+export type ProviderToolChoicePolicy = "emit" | "omit";
+
 export interface ProviderReasoningCapability {
   supportsThinking: boolean;
   supportsEffort: boolean;
@@ -40,6 +42,8 @@ export type ProviderPresetId =
 export interface ModelOption {
   id: string;
   displayName: string;
+  /** Higher values are tried first after the active model fails. */
+  fallbackPriority?: number;
   contextWindow?: number;
   supportsTools: boolean;
   supportsReasoning: boolean;
@@ -59,6 +63,7 @@ export interface ProviderPreset {
   modelsUrl?: string;
   endpointCandidates?: string[];
   apiFormat: ProviderApiFormat;
+  toolChoicePolicy: ProviderToolChoicePolicy;
   reasoning?: ProviderReasoningCapability;
   icon?: string;
   iconColor?: string;
@@ -149,6 +154,123 @@ export interface StagedSensitiveInputPolicy {
   };
 }
 
+export const CARD_RETRIEVAL_CONTRACT_VERSION = "card-retrieval-v1" as const;
+
+export type CardRetrievalMode = "full_index" | "shadow" | "hybrid";
+export type CardRetrievalUnavailableFallback = "full_index" | "fail";
+export type CardRetrievalEmptyPoolFallback = "full_index" | "use_empty";
+export type CardRetrievalLowEvidenceFallback = "full_index" | "use_pool";
+
+export interface CardRetrievalFallbackDefaults {
+  onUnavailable: CardRetrievalUnavailableFallback;
+  onEmptyPool: CardRetrievalEmptyPoolFallback;
+  onLowEvidence: CardRetrievalLowEvidenceFallback;
+}
+
+export interface CardRetrievalPoolDefaults {
+  minCandidates: number;
+  maxCandidates: number;
+  /** Maximum auxiliary candidates, also bounded by the total maxCandidates soft cap. */
+  maxAdditionalCandidates: number;
+  maxSerializedChars: number;
+  relativeScoreFloor: number;
+  rankGapStop: number;
+  rrfK: number;
+}
+
+export interface CardRetrievalWeightedChannelDefaults {
+  enabled: boolean;
+  weight: number;
+}
+
+export interface CardRetrievalMentionChannelDefaults extends CardRetrievalWeightedChannelDefaults {
+  minNameChars: number;
+  stopNames: string[];
+}
+
+export interface CardRetrievalLexicalChannelDefaults extends CardRetrievalWeightedChannelDefaults {
+  limit: number;
+  chineseNgrams: number[];
+  k1: number;
+  b: number;
+  fieldWeights: {
+    cardName: number;
+    summary: number;
+    lexicalText: number;
+  };
+  queryViews: Array<{
+    sources: Array<"card_name" | "summary" | "card_markdown">;
+    weight: number;
+  }>;
+}
+
+export interface CardRetrievalSemanticChannelDefaults extends CardRetrievalWeightedChannelDefaults {
+  limit: number;
+  minSimilarity: number;
+  providerId?: string;
+  model?: string;
+  dimensions?: number;
+  normalized: boolean;
+  batchSize: number;
+  timeoutMs: number;
+  sendDimensions: boolean;
+  documentMaxChars: number;
+}
+
+export interface CardRetrievalRelationshipTypeDefaults {
+  weight: number;
+}
+
+export interface CardRetrievalRelationshipFieldRule {
+  fieldNames: string[];
+  relationType: string;
+  /** Direction relative to the card that owns the configured field. */
+  direction: "outbound" | "inbound" | "undirected";
+}
+
+export interface CardRetrievalRelationshipChannelDefaults
+  extends CardRetrievalWeightedChannelDefaults {
+  limit: number;
+  minScore: number;
+  maxHops: number;
+  hopDecay: number;
+  minTargetNameChars: number;
+  stopTargetNames: string[];
+  relationTypes: Record<string, CardRetrievalRelationshipTypeDefaults>;
+  fieldRules: CardRetrievalRelationshipFieldRule[];
+}
+
+export interface CardRetrievalChannelsDefaults {
+  exactName: CardRetrievalWeightedChannelDefaults;
+  alias: CardRetrievalWeightedChannelDefaults;
+  mention: CardRetrievalMentionChannelDefaults;
+  lexical: CardRetrievalLexicalChannelDefaults;
+  semantic: CardRetrievalSemanticChannelDefaults;
+  relationship: CardRetrievalRelationshipChannelDefaults;
+}
+
+export interface CardRetrievalStrategyProfile {
+  pool?: Partial<CardRetrievalPoolDefaults>;
+  channels?: {
+    exactName?: Partial<CardRetrievalWeightedChannelDefaults>;
+    alias?: Partial<CardRetrievalWeightedChannelDefaults>;
+    mention?: Partial<CardRetrievalMentionChannelDefaults>;
+    lexical?: Partial<CardRetrievalLexicalChannelDefaults>;
+    semantic?: Partial<CardRetrievalSemanticChannelDefaults>;
+    relationship?: Partial<CardRetrievalRelationshipChannelDefaults>;
+  };
+}
+
+export interface StagedCardRetrievalDefaults {
+  contractVersion: typeof CARD_RETRIEVAL_CONTRACT_VERSION;
+  mode: CardRetrievalMode;
+  cacheRelativeDirectory: string;
+  fallback: CardRetrievalFallbackDefaults;
+  pool: CardRetrievalPoolDefaults;
+  channels: CardRetrievalChannelsDefaults;
+  profileOverrides: Record<string, CardRetrievalStrategyProfile>;
+}
+
 export interface StagedCardFlowDefaults {
   flowVersion: typeof STAGED_CARD_FLOW_VERSION;
   summaryTargetChars: number;
@@ -157,6 +279,8 @@ export interface StagedCardFlowDefaults {
   cardIndexRelativeDirectory: string;
   modelInteractionMaxChars: number;
   maxStructuredCorrectionRounds: number;
+  maxMatchRejectionRounds: number;
+  cardRetrieval: StagedCardRetrievalDefaults;
   defaultCardBoundaryProfile: StagedCardBoundaryProfile;
   cardBoundaryProfileOverrides: Record<string, StagedCardBoundaryProfile>;
   sensitiveInputPolicy: StagedSensitiveInputPolicy;
@@ -165,8 +289,8 @@ export interface StagedCardFlowDefaults {
     index: [];
     match: ["submit_match_result"];
     merge: {
-      whole_card: ["apply_whole_card_changes", "skip_report_card_changes"];
-      field_batch: ["apply_field_batch_changes", "skip_report_card_changes"];
+      whole_card: ["apply_whole_card_changes", "skip_report_card_changes", "reject_report_card_match"];
+      field_batch: ["apply_field_batch_changes", "skip_report_card_changes", "reject_report_card_match"];
     };
   };
 }
@@ -231,6 +355,8 @@ export interface MiniMaxTokenPlanWaitDefaults {
   providerPresetIds: string[];
   quotaEndpointPath: string;
   exhaustedMessageFragments: string[];
+  rateLimitMessageFragments: string[];
+  rateLimitRetryDelayMs: number;
   textQuotaModelNamePatterns: string[];
   retrySafetyBufferMs: number;
 }

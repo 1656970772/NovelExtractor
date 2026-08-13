@@ -139,6 +139,17 @@ describe("builtin file tools", () => {
         }
       )
     ).rejects.toMatchObject({ code: "INVALID_ARGUMENTS" });
+
+    await expect(
+      executeBuiltinFileTool(
+        "reject_report_card_match",
+        { rejectedCardIds: [target.cardId], reason: "错误匹配" },
+        scopedContext
+      )
+    ).rejects.toMatchObject({
+      code: "INVALID_ARGUMENTS",
+      message: expect.stringContaining("staged-pipeline control decision")
+    });
   });
 
   it("prepares a verifiable merge result before atomically replacing the formal report", async () => {

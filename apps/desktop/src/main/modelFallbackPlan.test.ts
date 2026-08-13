@@ -102,6 +102,154 @@ describe("createModelFallbackPlan", () => {
     expect(plan.advance()?.modelId).toBe("default");
   });
 
+  it("tries higher-priority models before legacy siblings and later providers", () => {
+    const plan = createModelFallbackPlan(
+      [
+        {
+          id: "minimax",
+          displayName: "MiniMax",
+          enabled: true,
+          hasApiKey: true,
+          models: [
+            {
+              id: "MiniMax-M2.1",
+              displayName: "MiniMax-M2.1",
+              enabled: true,
+              isDefault: true,
+              fallbackPriority: 400
+            },
+            {
+              id: "MiniMax-M2.1-highspeed",
+              displayName: "MiniMax-M2.1 Highspeed",
+              enabled: true,
+              isDefault: false,
+              fallbackPriority: 390
+            },
+            {
+              id: "MiniMax-M2.5",
+              displayName: "MiniMax-M2.5",
+              enabled: true,
+              isDefault: false,
+              fallbackPriority: 600
+            },
+            {
+              id: "MiniMax-M2.7",
+              displayName: "MiniMax-M2.7",
+              enabled: true,
+              isDefault: false,
+              fallbackPriority: 700
+            },
+            {
+              id: "MiniMax-M2.7-highspeed",
+              displayName: "MiniMax-M2.7 Highspeed",
+              enabled: true,
+              isDefault: false,
+              fallbackPriority: 450
+            },
+            {
+              id: "MiniMax-M2.5-highspeed",
+              displayName: "MiniMax-M2.5 Highspeed",
+              enabled: true,
+              isDefault: false,
+              fallbackPriority: 440
+            }
+          ]
+        },
+        {
+          id: "deepseek",
+          displayName: "DeepSeek",
+          enabled: true,
+          hasApiKey: true,
+          models: [
+            {
+              id: "deepseek-v4-flash",
+              displayName: "DeepSeek V4 Flash",
+              enabled: true,
+              isDefault: true,
+              fallbackPriority: 500
+            }
+          ]
+        }
+      ],
+      "minimax",
+      "MiniMax-M2.1"
+    );
+
+    expect(plan.current()?.modelId).toBe("MiniMax-M2.1");
+    expect(plan.advance()?.modelId).toBe("MiniMax-M2.7");
+    expect(plan.advance()?.modelId).toBe("MiniMax-M2.5");
+    expect(plan.advance()?.modelId).toBe("deepseek-v4-flash");
+    expect(plan.advance()?.modelId).toBe("MiniMax-M2.7-highspeed");
+    expect(plan.advance()?.modelId).toBe("MiniMax-M2.5-highspeed");
+    expect(plan.advance()?.modelId).toBe("MiniMax-M2.1-highspeed");
+  });
+
+  it("falls back from MiniMax-M3 to M2.7, M2.5, and then DeepSeek", () => {
+    const plan = createModelFallbackPlan(
+      [
+        {
+          id: "minimax",
+          displayName: "MiniMax",
+          enabled: true,
+          hasApiKey: true,
+          models: [
+            {
+              id: "MiniMax-M3",
+              displayName: "MiniMax-M3",
+              enabled: true,
+              isDefault: true,
+              fallbackPriority: 1000
+            },
+            {
+              id: "MiniMax-M2.1",
+              displayName: "MiniMax-M2.1",
+              enabled: true,
+              isDefault: false,
+              fallbackPriority: 400
+            },
+            {
+              id: "MiniMax-M2.7",
+              displayName: "MiniMax-M2.7",
+              enabled: true,
+              isDefault: false,
+              fallbackPriority: 700
+            },
+            {
+              id: "MiniMax-M2.5",
+              displayName: "MiniMax-M2.5",
+              enabled: true,
+              isDefault: false,
+              fallbackPriority: 600
+            }
+          ]
+        },
+        {
+          id: "deepseek",
+          displayName: "DeepSeek",
+          enabled: true,
+          hasApiKey: true,
+          models: [
+            {
+              id: "deepseek-v4-flash",
+              displayName: "DeepSeek V4 Flash",
+              enabled: true,
+              isDefault: true,
+              fallbackPriority: 500
+            }
+          ]
+        }
+      ],
+      "minimax",
+      "MiniMax-M3"
+    );
+
+    expect(plan.current()?.modelId).toBe("MiniMax-M3");
+    expect(plan.advance()?.modelId).toBe("MiniMax-M2.7");
+    expect(plan.advance()?.modelId).toBe("MiniMax-M2.5");
+    expect(plan.advance()?.modelId).toBe("deepseek-v4-flash");
+    expect(plan.advance()?.modelId).toBe("MiniMax-M2.1");
+  });
+
   it("falls back to the first enabled model when no enabled default exists", () => {
     const plan = createModelFallbackPlan(
       [

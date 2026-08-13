@@ -72,5 +72,13 @@ export default defineWorkspace([
       include: ["src/**/*.test.ts"],
       environment: "node"
     }
+  },
+  {
+    test: {
+      name: "retrieval",
+      root: "packages/retrieval",
+      include: ["src/**/*.test.ts"],
+      environment: "node"
+    }
   }
 ]);

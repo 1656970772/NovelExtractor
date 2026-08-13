@@ -28,6 +28,22 @@ function tokenPlanLimitError(): OpenAiCompatibleRequestError {
   );
 }
 
+function tokenPlanRateLimitError(): OpenAiCompatibleRequestError {
+  return new OpenAiCompatibleRequestError(
+    "HTTP 429 Too Many Requests: 已达到 Token Plan 速率限制，请升级 Token Plan 套餐或切换为按量付费 API 使用。 (2062)",
+    "http",
+    {
+      status: 429,
+      body: {
+        error: {
+          code: "rate_limit_exceeded",
+          message: "已达到 Token Plan 速率限制，请升级 Token Plan 套餐或切换为按量付费 API 使用。 (2062)"
+        }
+      }
+    }
+  );
+}
+
 describe("createMiniMaxTokenPlanWaitGate", () => {
   it("queries the official quota endpoint and waits for the matching text window", async () => {
     const now = Date.UTC(2026, 6, 12, 0, 0, 0);
@@ -111,6 +127,23 @@ describe("createMiniMaxTokenPlanWaitGate", () => {
 
     await expect(Promise.all([first, second])).resolves.toEqual([90_000, 90_000]);
     expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("waits for the configured interval when MiniMax reports a Token Plan rate limit", async () => {
+    const fetch = vi.fn();
+    const defaults = getDefaultConfig().minimaxTokenPlanWaitDefaults;
+    const gate = createMiniMaxTokenPlanWaitGate({
+      defaults,
+      fetch,
+      now: () => 1_000,
+      resolveApiKey: () => "sk-test-secret"
+    });
+
+    const delayMs = await gate.recordFailure(context, tokenPlanRateLimitError());
+
+    expect(delayMs).toBe(defaults.rateLimitRetryDelayMs);
+    expect(gate.getRemainingDelayMs(context)).toBe(defaults.rateLimitRetryDelayMs);
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it("does not probe quota for unrelated provider failures", async () => {

@@ -20,6 +20,11 @@ import {
   type StagedCardArtifactStore,
   type StagedCardProcessingState
 } from "./stagedCardArtifacts";
+import type { CardRetrievalTrace } from "./reportCardRetrievalTrace";
+import {
+  toReportCardIndexIdentity,
+  toStagedCardRetrievalTraceRelativePath
+} from "./templateBatchArtifacts";
 
 const tempRoots: string[] = [];
 
@@ -96,15 +101,55 @@ function matchToolResponse(arguments_: {
   result: "new" | "matched" | "uncertain";
   matchedCardIds: Array<string | undefined>;
   reason: string;
+  createCandidateCard?: boolean;
 }): StagedCardPipelineModelResponse {
   return {
     content: "",
     toolCalls: [{
       id: "match-1",
       name: "submit_match_result",
-      arguments: arguments_
+      arguments: {
+        ...arguments_,
+        createCandidateCard: arguments_.createCandidateCard ?? arguments_.result === "new"
+      }
     }]
   };
+}
+
+function stagedRetrievalDefaults(
+  mode: "full_index" | "shadow" | "hybrid",
+  overrides: {
+    minCandidates?: number;
+    maxCandidates?: number;
+    onLowEvidence?: "full_index" | "use_pool";
+  } = {}
+): StagedCardFlowDefaults {
+  const defaults = stagedDefaults();
+  defaults.cardRetrieval = {
+    ...defaults.cardRetrieval,
+    mode,
+    fallback: {
+      ...defaults.cardRetrieval.fallback,
+      onLowEvidence: overrides.onLowEvidence ?? "use_pool"
+    },
+    pool: {
+      ...defaults.cardRetrieval.pool,
+      minCandidates: overrides.minCandidates ?? 1,
+      maxCandidates: overrides.maxCandidates ?? 2
+    },
+    channels: {
+      ...defaults.cardRetrieval.channels,
+      exactName: { ...defaults.cardRetrieval.channels.exactName },
+      alias: { ...defaults.cardRetrieval.channels.alias },
+      mention: { ...defaults.cardRetrieval.channels.mention },
+      lexical: { ...defaults.cardRetrieval.channels.lexical },
+      semantic: { ...defaults.cardRetrieval.channels.semantic },
+      // General hybrid tests exercise deterministic/semantic pool behavior.
+      // Relationship recall remains Shadow-only until non-regression gates pass.
+      relationship: { ...defaults.cardRetrieval.channels.relationship, enabled: false }
+    }
+  };
+  return defaults;
 }
 
 function baseInput(input: {
@@ -343,6 +388,36 @@ describe("stagedCardPipeline", () => {
     expect(requests.map((request) => request.stage)).toEqual(["extract", "repair"]);
     expect(requests[1]?.body).not.toContain("十章原文专用标记-RAW-NOVEL");
     expect(requests[1]?.toolNames).toEqual([]);
+  });
+
+  it("inspects extracted Markdown structure and asks the model to regenerate invalid card structure", async () => {
+    const projectRoot = await createProjectRoot();
+    const invalidCandidate = {
+      ...candidate("韩立"),
+      cardMarkdown: "### 韩立\n\n```json\n{\"身份\":\"修炼者\"}\n"
+    };
+    const { model, requests } = createModel((request) => {
+      if (request.stage === "extract") {
+        return { content: JSON.stringify({ cards: [invalidCandidate] }) };
+      }
+
+      expect(request.stage).toBe("repair");
+      expect(request.context.manifest.validationErrors).toEqual([
+        expect.stringContaining("UNCLOSED_CODE_FENCE")
+      ]);
+      const repairPayload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+        invalidOutput?: string;
+      };
+      expect(repairPayload.invalidOutput).toContain("```json");
+      return { content: JSON.stringify({ cards: [candidate("韩立")] }) };
+    });
+
+    const result = await extractStagedCardArtifact(baseInput({ projectRoot, model }));
+    const persisted = await readFile(result.paths.cardsPath, "utf8");
+
+    expect(requests.map((request) => request.stage)).toEqual(["extract", "repair"]);
+    expect(result.artifact.cards[0]?.cardMarkdown).toBe(candidate("韩立").cardMarkdown.trim());
+    expect(persisted).not.toContain("```json");
   });
 
   it("repairs missing and aliased evidence with the complete canonical response contract", async () => {
@@ -961,6 +1036,404 @@ describe("stagedCardPipeline", () => {
     expect(switchEvents).toEqual(["tool_call_correction"]);
   });
 
+  it("runs local retrieval in shadow mode while the model still receives the full index", async () => {
+    const projectRoot = await createProjectRoot();
+    await writeReport(
+      projectRoot,
+      "# 角色卡\n\n### 韩立\n\n- 身份：修炼者\n\n### 张铁\n\n- 身份：凡人\n\n### 墨大夫\n\n- 身份：医者\n"
+    );
+    const savedTraces: Array<{
+      selectedCardIds: string[];
+      weakLabelMissedCardIds?: string[];
+      effectiveSource: string;
+    }> = [];
+    let matchManifest: StagedCardPipelineModelRequest["context"]["manifest"] | undefined;
+    const { model } = createModel((request) => {
+      if (request.stage === "extract") {
+        return { content: JSON.stringify({ cards: [candidate("韩立", "经历", "新经历")] }) };
+      }
+      if (request.stage === "index") return responseWithSummaries(request);
+      if (request.stage === "match") {
+        matchManifest = request.context.manifest;
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+          indexCards: Array<{ cardId: string; cardName: string }>;
+        };
+        expect(payload.indexCards).toHaveLength(3);
+        const weakLabelOutsidePool = payload.indexCards.find((card) => card.cardName === "张铁")!;
+        return matchToolResponse({
+          result: "matched",
+          matchedCardIds: [weakLabelOutsidePool.cardId],
+          reason: "用于验证影子漏召回观测"
+        });
+      }
+      if (request.stage === "merge") {
+        return {
+          content: "",
+          toolCalls: [{
+            id: "shadow-no-change",
+            name: "skip_report_card_changes",
+            arguments: { reason: "影子模式不改变现有匹配结果" }
+          }]
+        };
+      }
+      throw new Error(`unexpected ${request.stage}`);
+    });
+    const input = baseInput({
+      projectRoot,
+      model,
+      defaults: stagedRetrievalDefaults("shadow", { maxCandidates: 1 })
+    });
+    input.saveRetrievalTrace = async (trace) => {
+      savedTraces.push(trace);
+    };
+
+    const result = await runStagedCardPipeline(input);
+
+    expect(result.state.candidates[0]).toMatchObject({
+      status: "merged",
+      matchIndexSource: "full_index",
+      retrievalPolicyHash: expect.any(String)
+    });
+    expect(matchManifest).toMatchObject({
+      retrievalMode: "shadow",
+      retrievalSource: "full_index",
+      retrievalFullIndexCount: 3,
+      retrievalCandidateCount: 1
+    });
+    expect(savedTraces).toHaveLength(2);
+    expect(savedTraces[0]).toMatchObject({
+      weakLabelStatus: "pending",
+      weakLabelMissedCardIds: undefined
+    });
+    expect(savedTraces[1]?.selectedCardIds).toHaveLength(1);
+    expect(savedTraces[1]).toMatchObject({ weakLabelStatus: "accepted" });
+    expect(savedTraces[1]?.weakLabelMissedCardIds).toHaveLength(1);
+  });
+
+  it("sends only the guarded retrieval pool to the model in hybrid mode", async () => {
+    const projectRoot = await createProjectRoot();
+    await writeReport(
+      projectRoot,
+      "# 角色卡\n\n### 韩立\n\n- 身份：修炼者\n\n### 张铁\n\n- 身份：凡人\n\n### 墨大夫\n\n- 身份：医者\n"
+    );
+    const seenMatchCards: string[][] = [];
+    const { model } = createModel((request) => {
+      if (request.stage === "extract") {
+        return { content: JSON.stringify({ cards: [candidate("韩立", "经历", "新经历")] }) };
+      }
+      if (request.stage === "index") return responseWithSummaries(request);
+      if (request.stage === "match") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+          indexCards: Array<{ cardId: string; cardName: string }>;
+        };
+        seenMatchCards.push(payload.indexCards.map((card) => card.cardName));
+        expect(payload.indexCards).toHaveLength(1);
+        expect(payload.indexCards[0]?.cardName).toBe("韩立");
+        return matchToolResponse({
+          result: "matched",
+          matchedCardIds: [payload.indexCards[0]!.cardId],
+          reason: "候选池中的同名卡"
+        });
+      }
+      if (request.stage === "merge") {
+        return {
+          content: "",
+          toolCalls: [{
+            id: "hybrid-no-change",
+            name: "skip_report_card_changes",
+            arguments: { reason: "现有卡片已覆盖" }
+          }]
+        };
+      }
+      throw new Error(`unexpected ${request.stage}`);
+    });
+
+    const input = baseInput({
+      projectRoot,
+      model,
+      defaults: stagedRetrievalDefaults("hybrid", { maxCandidates: 1 })
+    });
+    input.saveRetrievalTrace = async () => {
+      throw new Error("diagnostic trace disk full");
+    };
+    input.onRetrievalTraceError = async () => {
+      throw new Error("diagnostic logger also unavailable");
+    };
+    const result = await runStagedCardPipeline(input);
+
+    expect(seenMatchCards).toEqual([["韩立"]]);
+    expect(result.state.candidates[0]).toMatchObject({
+      status: "merged",
+      matchIndexSource: "retrieved_pool",
+      retrievalPolicyHash: expect.any(String)
+    });
+  });
+
+  it("finalizes shadow weak labels only after merge acceptance and marks rejected rounds separately", async () => {
+    const projectRoot = await createProjectRoot();
+    await writeReport(
+      projectRoot,
+      "# 丹药报告\n\n### 补元丹\n\n- 功效：补气\n\n### 清心丹\n\n- 功效：静心\n"
+    );
+    const savedTraces: CardRetrievalTrace[] = [];
+    let mergeRound = 0;
+    const { model } = createModel((request) => {
+      if (request.stage === "extract") {
+        return { content: JSON.stringify({ cards: [candidate("化清丹", "功效", "解除异常状态")] }) };
+      }
+      if (request.stage === "index") return responseWithSummaries(request);
+      const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+        indexCards?: Array<{ cardId: string }>;
+        matchedCards?: Array<{ cardId: string }>;
+      };
+      if (request.stage === "match") {
+        return matchToolResponse({
+          result: "matched",
+          matchedCardIds: [payload.indexCards![0]!.cardId],
+          reason: "先交给合并阶段复核"
+        });
+      }
+      mergeRound += 1;
+      if (mergeRound === 1) {
+        return {
+          content: "",
+          toolCalls: [{
+            id: "shadow-reject",
+            name: "reject_report_card_match",
+            arguments: {
+              rejectedCardIds: [payload.matchedCards![0]!.cardId],
+              reason: "不是同一种丹药"
+            }
+          }]
+        };
+      }
+      return {
+        content: "",
+        toolCalls: [{
+          id: "shadow-accept",
+          name: "skip_report_card_changes",
+          arguments: { reason: "匹配成立但没有新事实" }
+        }]
+      };
+    });
+    const input = baseInput({
+      projectRoot,
+      model,
+      defaults: stagedRetrievalDefaults("shadow", { minCandidates: 1, maxCandidates: 1 })
+    });
+    input.saveRetrievalTrace = async (trace) => {
+      savedTraces.push(trace);
+    };
+
+    const result = await runStagedCardPipeline(input);
+
+    expect(result.state.candidates[0]?.status).toBe("merged");
+    expect(savedTraces.map((trace) => trace.weakLabelStatus)).toEqual([
+      "pending",
+      "rejected",
+      "pending",
+      "accepted"
+    ]);
+    expect(savedTraces[1]?.weakLabelRejectedCardIds).toHaveLength(1);
+    expect(savedTraces[1]?.weakLabelCardIds).toBeUndefined();
+    expect(savedTraces[3]?.weakLabelCardIds).toHaveLength(1);
+  });
+
+  it("recovers a pending shadow trace after a merge checkpoint interruption", async () => {
+    const projectRoot = await createProjectRoot();
+    await writeReport(projectRoot, "# 角色卡\n\n### 韩立\n\n- 身份：修炼者\n");
+    const defaults = stagedRetrievalDefaults("shadow", { minCandidates: 1, maxCandidates: 1 });
+    const first = createModel((request) => {
+      if (request.stage === "extract") {
+        return { content: JSON.stringify({ cards: [candidate("韩立", "经历", "新经历")] }) };
+      }
+      if (request.stage === "index") return responseWithSummaries(request);
+      if (request.stage === "match") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+          indexCards: Array<{ cardId: string }>;
+        };
+        return matchToolResponse({
+          result: "matched",
+          matchedCardIds: [payload.indexCards[0]!.cardId],
+          reason: "同一人物"
+        });
+      }
+      return {
+        content: "",
+        toolCalls: [{
+          id: "shadow-recovery-skip",
+          name: "skip_report_card_changes",
+          arguments: { reason: "没有新增事实" }
+        }]
+      };
+    });
+    const durableStore = createStagedCardArtifactStore({
+      projectRoot,
+      intermediateDirectoryName: defaults.intermediateDirectoryName,
+      summaryMaxChars: defaults.summaryMaxChars
+    });
+    const interrupted = baseInput({ projectRoot, model: first.model, defaults });
+    interrupted.artifactStore = failOneStateCheckpoint(
+      durableStore,
+      (state) => state.candidates[0]?.status === "related_cards_processed",
+      "simulated shadow merge checkpoint interruption"
+    );
+
+    await expect(runStagedCardPipeline(interrupted)).rejects.toThrow(
+      "simulated shadow merge checkpoint interruption"
+    );
+    const relativeTracePath = toStagedCardRetrievalTraceRelativePath(
+      "job-1",
+      "591-600",
+      "character-card",
+      "candidate-0001"
+    );
+    const tracePath = path.join(projectRoot, ...relativeTracePath.split("/"));
+    expect(JSON.parse(await readFile(tracePath, "utf8"))).toMatchObject({
+      weakLabelStatus: "pending"
+    });
+
+    const recoveredModel = createModel(() => {
+      throw new Error("recovery must consume the durable merge receipt without another model call");
+    });
+    const recovered = baseInput({ projectRoot, model: recoveredModel.model, defaults });
+    recovered.artifactStore = durableStore;
+    const result = await runStagedCardPipeline(recovered);
+
+    expect(result.state.candidates[0]?.status).toBe("merged");
+    expect(recoveredModel.requests).toHaveLength(0);
+    expect(JSON.parse(await readFile(tracePath, "utf8"))).toMatchObject({
+      weakLabelStatus: "accepted",
+      weakLabelCardIds: [expect.any(String)]
+    });
+  });
+
+  it("uses the report retrieval profile instead of layering it over the template profile", async () => {
+    const projectRoot = await createProjectRoot();
+    await writeReport(projectRoot, "# 角色卡\n\n### 韩立\n\n- 身份：修炼者\n");
+    const observedPools: Array<{ minCandidates: number; maxCandidates: number }> = [];
+    const { model } = createModel((request) => {
+      if (request.stage === "extract") {
+        return { content: JSON.stringify({ cards: [candidate("韩立", "经历", "新经历")] }) };
+      }
+      if (request.stage === "index") return responseWithSummaries(request);
+      if (request.stage === "match") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+          indexCards: Array<{ cardId: string }>;
+        };
+        return matchToolResponse({
+          result: "matched",
+          matchedCardIds: [payload.indexCards[0]!.cardId],
+          reason: "验证报告级检索策略优先"
+        });
+      }
+      if (request.stage === "merge") {
+        return {
+          content: "",
+          toolCalls: [{
+            id: "profile-precedence-no-change",
+            name: "skip_report_card_changes",
+            arguments: { reason: "无需变化" }
+          }]
+        };
+      }
+      throw new Error(`unexpected ${request.stage}`);
+    });
+    const defaults = stagedRetrievalDefaults("hybrid", {
+      minCandidates: 1,
+      maxCandidates: 30
+    });
+    const reportIdentity = toReportCardIndexIdentity(
+      "reports/[报告]角色卡.md",
+      "[报告]角色卡.md"
+    );
+    defaults.cardRetrieval.profileOverrides = {
+      "character-card": { pool: { minCandidates: 20 } },
+      [reportIdentity]: { pool: { maxCandidates: 10 } }
+    };
+    const input = baseInput({ projectRoot, model, defaults });
+    input.retrievalEngine = {
+      async retrieve({ documents, policy }) {
+        observedPools.push({
+          minCandidates: policy.pool.minCandidates,
+          maxCandidates: policy.pool.maxCandidates
+        });
+        return {
+          available: true,
+          candidates: documents.map((document) => ({ cardId: document.cardId, score: 1 })),
+          channelResults: [{
+            channel: "test",
+            cardIds: documents.map((document) => document.cardId),
+            ranks: documents.map((_, index) => index + 1)
+          }]
+        };
+      }
+    };
+
+    await expect(runStagedCardPipeline(input)).resolves.toMatchObject({ status: "completed" });
+
+    expect(observedPools).toEqual([{ minCandidates: 1, maxCandidates: 10 }]);
+  });
+
+  it("falls back explicitly to the full index when retrieval documents cannot be rebuilt", async () => {
+    const projectRoot = await createProjectRoot();
+    await writeReport(
+      projectRoot,
+      "# 角色卡\n\n### 韩立\n\n- 身份：修炼者\n\n### 张铁\n\n- 身份：凡人\n"
+    );
+    let matchManifest: StagedCardPipelineModelRequest["context"]["manifest"] | undefined;
+    const { model } = createModel((request) => {
+      if (request.stage === "extract") {
+        return { content: JSON.stringify({ cards: [candidate("韩立", "经历", "新经历")] }) };
+      }
+      if (request.stage === "index") return responseWithSummaries(request);
+      if (request.stage === "match") {
+        matchManifest = request.context.manifest;
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+          indexCards: Array<{ cardId: string }>;
+        };
+        expect(payload.indexCards).toHaveLength(2);
+        return matchToolResponse({
+          result: "matched",
+          matchedCardIds: [payload.indexCards[0]!.cardId],
+          reason: "检索不可用时沿用完整索引"
+        });
+      }
+      return {
+        content: "",
+        toolCalls: [{
+          id: "fallback-no-change",
+          name: "skip_report_card_changes",
+          arguments: { reason: "无需变化" }
+        }]
+      };
+    });
+    const input = baseInput({
+      projectRoot,
+      model,
+      defaults: stagedRetrievalDefaults("hybrid", { maxCandidates: 1 })
+    });
+    input.retrievalDocumentAdapter = {
+      lexicalText() {
+        throw new Error("simulated retrieval document failure");
+      }
+    };
+
+    const result = await runStagedCardPipeline(input);
+
+    expect(matchManifest).toMatchObject({
+      retrievalMode: "hybrid",
+      retrievalSource: "full_index",
+      retrievalFallbackReason: "retrieval_unavailable",
+      retrievalFullIndexCount: 2,
+      retrievalCandidateCount: 0
+    });
+    expect(result.state.candidates[0]).toMatchObject({
+      status: "merged",
+      matchIndexSource: "full_index"
+    });
+  });
+
   it("keeps all small matched cards in one merge context and updates only changed-card summaries", async () => {
     const projectRoot = await createProjectRoot();
     await writeReport(projectRoot, "# 角色卡\n\n### 韩立\n\n- 身份：旧身份\n\n### 化身\n\n- 身份：旧化身\n");
@@ -1015,8 +1488,272 @@ describe("stagedCardPipeline", () => {
     expect(changed?.summary).toBe("韩立的重评摘要。");
     expect(unchanged?.summary).toBe("化身 的最新摘要。");
     const mergeRequest = requests.find((request) => request.stage === "merge");
-    expect(mergeRequest?.toolNames).toEqual(["apply_whole_card_changes", "skip_report_card_changes"]);
+    expect(mergeRequest?.toolNames).toEqual(["apply_whole_card_changes", "skip_report_card_changes", "reject_report_card_match"]);
     expect(mergeRequest?.body).not.toContain("十章原文专用标记-RAW-NOVEL");
+  });
+
+  it("creates the candidate itself after updating related existing cards", async () => {
+    const projectRoot = await createProjectRoot();
+    await writeReport(projectRoot, "# 灵植报告\n\n### 灵谷\n\n- 状态：正常\n");
+    const incoming = candidate("无名杂草", "影响", "侵入灵谷并危害既有灵植");
+    const { model, requests } = createModel((request) => {
+      if (request.stage === "extract") {
+        return { content: JSON.stringify({ cards: [incoming] }) };
+      }
+      if (request.stage === "index") return responseWithSummaries(request);
+      if (request.stage === "match") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+          indexCards: Array<{ cardId: string }>;
+        };
+        return matchToolResponse({
+          result: "matched",
+          matchedCardIds: [payload.indexCards[0]!.cardId],
+          createCandidateCard: true,
+          reason: "候选自身应独立成卡，同时会影响灵谷。"
+        });
+      }
+      if (request.stage === "merge") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+          candidateWillBeCreatedSeparately: boolean;
+          matchedCards: Array<{ cardId: string }>;
+        };
+        expect(payload.candidateWillBeCreatedSeparately).toBe(true);
+        return {
+          content: "",
+          toolCalls: [{
+            id: "merge-related-card",
+            name: "apply_whole_card_changes",
+            arguments: {
+              changes: [{
+                targetCardId: payload.matchedCards[0]!.cardId,
+                content: "### 灵谷\n\n- 状态：受到无名杂草入侵。\n",
+                summary: "灵谷受到无名杂草入侵。"
+              }]
+            }
+          }]
+        };
+      }
+      throw new Error(`unexpected ${request.stage}`);
+    });
+
+    const result = await runStagedCardPipeline(baseInput({ projectRoot, model }));
+
+    expect(requests.filter((request) => request.stage === "match")).toHaveLength(1);
+    expect(result.coverageOutcome).toBe("written");
+    expect(result.state.candidates[0]).toMatchObject({
+      status: "written_new",
+      createCandidateCard: true,
+      matchedCardIds: [expect.any(String)]
+    });
+    const report = await readFile(path.join(projectRoot, "reports", "[报告]角色卡.md"), "utf8");
+    expect(report).toContain("### 灵谷\n\n- 状态：受到无名杂草入侵。");
+    expect(report).toContain("### 无名杂草\n\n- 影响：侵入灵谷并危害既有灵植");
+  });
+
+  it("rematches without a rejected target and creates the candidate when no match remains", async () => {
+    const projectRoot = await createProjectRoot();
+    await writeReport(projectRoot, "# 丹药报告\n\n### 补元丹\n\n- 功效：补充元气\n");
+    const incoming = candidate("化清丹", "功效", "解除特定异常状态");
+    let matchAttempt = 0;
+    const seenMatchIndexes: string[][] = [];
+    const { model, requests } = createModel((request) => {
+      if (request.stage === "extract") {
+        return { content: JSON.stringify({ cards: [incoming] }) };
+      }
+      if (request.stage === "index") return responseWithSummaries(request);
+      if (request.stage === "match") {
+        matchAttempt += 1;
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+          indexCards: Array<{ cardId: string }>;
+        };
+        seenMatchIndexes.push(payload.indexCards.map((card) => card.cardId));
+        if (matchAttempt === 1) {
+          return matchToolResponse({
+            result: "matched",
+            matchedCardIds: [payload.indexCards[0]!.cardId],
+            reason: "初次误认为是同一种丹药。"
+          });
+        }
+        expect(payload.indexCards).toEqual([]);
+        return matchToolResponse({
+          result: "new",
+          matchedCardIds: [],
+          createCandidateCard: true,
+          reason: "排除错配后没有其他候选。"
+        });
+      }
+      if (request.stage === "merge") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+          matchedCards: Array<{ cardId: string }>;
+        };
+        return {
+          content: "",
+          toolCalls: [{
+            id: "reject-wrong-match",
+            name: "reject_report_card_match",
+            arguments: {
+              rejectedCardIds: [payload.matchedCards[0]!.cardId],
+              reason: "化清丹与补元丹是不同丹药，不能合并。"
+            }
+          }]
+        };
+      }
+      throw new Error(`unexpected ${request.stage}`);
+    });
+
+    const result = await runStagedCardPipeline(baseInput({ projectRoot, model }));
+
+    expect(requests.filter((request) => request.stage === "match")).toHaveLength(2);
+    expect(requests.filter((request) => request.stage === "merge")).toHaveLength(1);
+    expect(seenMatchIndexes[0]).toHaveLength(1);
+    expect(seenMatchIndexes[1]).toEqual([]);
+    expect(result.state.candidates[0]).toMatchObject({
+      status: "written_new",
+      createCandidateCard: true,
+      rejectedCardIds: [seenMatchIndexes[0]![0]]
+    });
+    const report = await readFile(path.join(projectRoot, "reports", "[报告]角色卡.md"), "utf8");
+    expect(report).toContain("### 补元丹\n\n- 功效：补充元气");
+    expect(report).toContain("### 化清丹\n\n- 功效：解除特定异常状态");
+  });
+
+  it("reruns hybrid retrieval after merge rejection and excludes the rejected target in every channel", async () => {
+    const projectRoot = await createProjectRoot();
+    await writeReport(
+      projectRoot,
+      "# 丹药报告\n\n### 补元丹\n\n- 功效：补气\n\n### 清心丹\n\n- 功效：静心\n"
+    );
+    const incoming = candidate("化清丹", "功效", "解除异常状态");
+    const matchPools: string[][] = [];
+    const traces: Array<{ selectedCardIds: string[]; excludedCardIds: string[] }> = [];
+    let mergeAttempt = 0;
+    const { model } = createModel((request) => {
+      if (request.stage === "extract") return { content: JSON.stringify({ cards: [incoming] }) };
+      if (request.stage === "index") return responseWithSummaries(request);
+      const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+        indexCards?: Array<{ cardId: string }>;
+        matchedCards?: Array<{ cardId: string }>;
+      };
+      if (request.stage === "match") {
+        const ids = payload.indexCards!.map((card) => card.cardId);
+        matchPools.push(ids);
+        return matchToolResponse({
+          result: "matched",
+          matchedCardIds: [ids[0]!],
+          reason: "测试候选池逐轮排除"
+        });
+      }
+      mergeAttempt += 1;
+      if (mergeAttempt === 1) {
+        return {
+          content: "",
+          toolCalls: [{
+            id: "hybrid-reject-first",
+            name: "reject_report_card_match",
+            arguments: {
+              rejectedCardIds: [payload.matchedCards![0]!.cardId],
+              reason: "第一个候选不是同一种丹药"
+            }
+          }]
+        };
+      }
+      return {
+        content: "",
+        toolCalls: [{
+          id: "hybrid-second-no-change",
+          name: "skip_report_card_changes",
+          arguments: { reason: "第二个候选无需补充" }
+        }]
+      };
+    });
+    const input = baseInput({
+      projectRoot,
+      model,
+      defaults: stagedRetrievalDefaults("hybrid", { maxCandidates: 1 })
+    });
+    input.retrievalEngine = {
+      async retrieve({ documents, query }) {
+        const visibleDocuments = documents.filter(
+          (document) => !query.excludedCardIds.includes(document.cardId)
+        );
+        return {
+          available: true,
+          candidates: visibleDocuments.map((document, index) => ({
+            cardId: document.cardId,
+            score: 1 - index * 0.1
+          })),
+          channelResults: [{
+            channel: "semantic",
+            cardIds: visibleDocuments.map((document) => document.cardId),
+            ranks: visibleDocuments.map((_, index) => index + 1)
+          }]
+        };
+      }
+    };
+    input.saveRetrievalTrace = async (trace) => {
+      traces.push(trace);
+    };
+
+    const result = await runStagedCardPipeline(input);
+
+    expect(matchPools).toHaveLength(2);
+    expect(matchPools[0]).toHaveLength(1);
+    expect(matchPools[1]).toHaveLength(1);
+    expect(matchPools[1]?.[0]).not.toBe(matchPools[0]?.[0]);
+    expect(traces).toHaveLength(2);
+    expect(traces[1]?.excludedCardIds).toEqual([matchPools[0]![0]]);
+    expect(result.state.candidates[0]).toMatchObject({
+      status: "merged",
+      matchRejectionCount: 1,
+      rejectedCardIds: [matchPools[0]![0]],
+      matchIndexSource: "retrieved_pool"
+    });
+  });
+
+  it("stops with a typed failure after the configured number of match rejections", async () => {
+    const projectRoot = await createProjectRoot();
+    await writeReport(projectRoot, "# 丹药报告\n\n### 补元丹\n\n- 功效：补气\n\n### 清心丹\n\n- 功效：静心\n");
+    const incoming = candidate("化清丹", "功效", "解除异常状态");
+    let matchCount = 0;
+    const { model, requests } = createModel((request) => {
+      if (request.stage === "extract") return { content: JSON.stringify({ cards: [incoming] }) };
+      if (request.stage === "index") return responseWithSummaries(request);
+      const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+        indexCards?: Array<{ cardId: string }>;
+        matchedCards?: Array<{ cardId: string }>;
+      };
+      if (request.stage === "match") {
+        matchCount += 1;
+        return matchToolResponse({
+          result: "matched",
+          matchedCardIds: [payload.indexCards![0]!.cardId],
+          reason: `第 ${matchCount} 次错误候选`
+        });
+      }
+      return {
+        content: "",
+        toolCalls: [{
+          id: `reject-${matchCount}`,
+          name: "reject_report_card_match",
+          arguments: {
+            rejectedCardIds: [payload.matchedCards![0]!.cardId],
+            reason: "不是同一种丹药"
+          }
+        }]
+      };
+    });
+
+    await expect(
+      runStagedCardPipeline(baseInput({
+        projectRoot,
+        model,
+        defaults: stagedDefaults({ maxMatchRejectionRounds: 1 })
+      }))
+    ).rejects.toMatchObject({ code: "STAGED_MATCH_REJECTION_LIMIT_EXCEEDED" });
+    expect(requests.filter((request) => request.stage === "match")).toHaveLength(2);
+    expect(requests.filter((request) => request.stage === "merge")).toHaveLength(2);
+    expect(await readFile(path.join(projectRoot, "reports", "[报告]角色卡.md"), "utf8"))
+      .not.toContain("### 化清丹");
   });
 
   it("repairs a mismatched whole-card title and then a summary above the hard limit", async () => {
@@ -1080,6 +1817,69 @@ describe("stagedCardPipeline", () => {
     expect(await readFile(path.join(projectRoot, "reports", "[报告]角色卡.md"), "utf8")).toContain(
       "- 身份：新身份。"
     );
+  });
+
+  it("retries a merge from the Markdown structure result without an error-code allowlist", async () => {
+    const projectRoot = await createProjectRoot();
+    await writeReport(projectRoot, "# 角色卡\n\n### 韩立\n\n- 身份：旧身份\n");
+    let mergeAttempt = 0;
+    const parameterErrors: Array<{ errorCode: string; errorMessage: string }> = [];
+    const { model, requests } = createModel((request) => {
+      if (request.stage === "extract") {
+        return { content: JSON.stringify({ cards: [candidate("韩立", "身份", "新身份")] }) };
+      }
+      if (request.stage === "index") return responseWithSummaries(request);
+      if (request.stage === "match") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+          indexCards: Array<{ cardId: string }>;
+        };
+        return matchToolResponse({
+          result: "matched",
+          matchedCardIds: [payload.indexCards[0]!.cardId],
+          reason: "same"
+        });
+      }
+
+      mergeAttempt += 1;
+      const payload = JSON.parse(
+        request.context.messages.find((message) => message.role === "user")?.content ?? "{}"
+      ) as { matchedCards: Array<{ cardId: string }> };
+      return {
+        content: "",
+        toolCalls: [{
+          id: `merge-structure-${mergeAttempt}`,
+          name: "apply_whole_card_changes",
+          arguments: {
+            changes: [{
+              targetCardId: payload.matchedCards[0]!.cardId,
+              content:
+                mergeAttempt === 1
+                  ? "### 韩立\n\n- 身份：新身份。\n\n```json\n{\"证据\":true}\n"
+                  : "### 韩立\n\n- 身份：新身份。\n",
+              summary: "韩立身份已更新。"
+            }]
+          }
+        }]
+      };
+    });
+    const input = baseInput({ projectRoot, model });
+    input.onMergeToolParameterError = async (event) => {
+      parameterErrors.push(event);
+    };
+
+    const result = await runStagedCardPipeline(input);
+
+    expect(result.status).toBe("completed");
+    expect(requests.filter((request) => request.stage === "merge")).toHaveLength(2);
+    expect(parameterErrors).toEqual([
+      expect.objectContaining({
+        errorCode: "INVALID_CARD_CONTENT",
+        errorMessage: expect.stringContaining("Markdown 结构无效")
+      })
+    ]);
+    const report = await readFile(path.join(projectRoot, "reports", "[报告]角色卡.md"), "utf8");
+    expect(report).toContain("- 身份：新身份。");
+    expect(report).not.toContain("```json");
   });
 
   it("switches models after merge correction attempts are exhausted and resets the correction context", async () => {
@@ -1234,7 +2034,7 @@ describe("stagedCardPipeline", () => {
     const mergeRequests = requests.filter((request) => request.stage === "merge");
     expect(mergeRequests.length).toBeGreaterThan(1);
     for (const request of mergeRequests) {
-      expect(request.toolNames).toEqual(["apply_field_batch_changes", "skip_report_card_changes"]);
+      expect(request.toolNames).toEqual(["apply_field_batch_changes", "skip_report_card_changes", "reject_report_card_match"]);
       expect(request.body).not.toContain("十章原文专用标记-RAW-NOVEL");
     }
     const batchReportHashes = mergeRequests.map((request) => {
@@ -1482,6 +2282,54 @@ describe("stagedCardPipeline", () => {
     expect(recovered.requests.filter((request) => request.stage === "merge")).toHaveLength(0);
     expect((await readFile(path.join(projectRoot, "reports", "[报告]角色卡.md"), "utf8")).match(/- 身份：新身份/gu)).toHaveLength(1);
     await expect(durableStore.loadMergeReceipt(pipelineArtifactKey())).resolves.toBeUndefined();
+  });
+
+  it("recognizes a self-created card by its saved identity after its body changes before recovery", async () => {
+    const projectRoot = await createProjectRoot();
+    const incoming = candidate("无名杂草", "影响", "侵入灵田");
+    const first = createModel((request) => {
+      if (request.stage === "extract") return { content: JSON.stringify({ cards: [incoming] }) };
+      if (request.stage === "match") {
+        return matchToolResponse({ result: "new", matchedCardIds: [], reason: "独立新对象" });
+      }
+      return responseWithSummaries(request);
+    });
+    const defaults = stagedDefaults();
+    const durableStore = createStagedCardArtifactStore({
+      projectRoot,
+      intermediateDirectoryName: defaults.intermediateDirectoryName,
+      summaryMaxChars: defaults.summaryMaxChars
+    });
+    const firstInput = baseInput({ projectRoot, model: first.model, defaults });
+    firstInput.artifactStore = failOneStateCheckpoint(
+      durableStore,
+      (state) => state.candidates.some((candidateState) => candidateState.status === "written_new"),
+      "simulated self-card checkpoint failure"
+    );
+
+    await expect(runStagedCardPipeline(firstInput)).rejects.toThrow("simulated self-card checkpoint failure");
+    const reportPath = path.join(projectRoot, "reports", "[报告]角色卡.md");
+    const externallyUpdated = (await readFile(reportPath, "utf8")).replace(
+      "- 影响：侵入灵田",
+      "- 影响：侵入灵田，后续又影响灵谷"
+    );
+    await writeFile(reportPath, externallyUpdated, "utf8");
+
+    const recovered = createModel((request) => {
+      if (request.stage === "extract" || request.stage === "match" || request.stage === "merge") {
+        throw new Error(`${request.stage} must not repeat after the self-card write`);
+      }
+      return responseWithSummaries(request);
+    });
+    const result = await runStagedCardPipeline(baseInput({ projectRoot, model: recovered.model, defaults }));
+
+    expect(result.state.candidates[0]).toMatchObject({
+      status: "written_new",
+      createdCandidateCardId: expect.any(String)
+    });
+    const finalReport = await readFile(reportPath, "utf8");
+    expect(finalReport.match(/### 无名杂草/gu)).toHaveLength(1);
+    expect(finalReport).toContain("后续又影响灵谷");
   });
 
   it("recognizes a report replacement after an abrupt post-write stop because the tool saved its receipt first", async () => {

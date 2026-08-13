@@ -225,9 +225,13 @@ export function JobList({
                       <span>完成时间：{card.completedAtText}</span>
                     </>
                   ) : null}
-                  {job.status === "failed" ? <span>失败时间：{card.failedAtText}</span> : null}
-                  {job.status === "failed" && job.autoRetryOnFailure && card.hasStructuredProgress ? (
-                    <span className="job-card__retry-status">{card.progressText}</span>
+                  {job.status === "failed" ? (
+                    <div className="job-card__failure-meta">
+                      <span>失败时间：{card.failedAtText}</span>
+                      {job.autoRetryOnFailure && card.hasStructuredProgress ? (
+                        <span className="job-card__retry-status">{card.progressText}</span>
+                      ) : null}
+                    </div>
                   ) : null}
                   {isRuntimeActiveJobStatus(job.status) || job.status === "paused" ? (
                     <>

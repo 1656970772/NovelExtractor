@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { inspectMarkdownStructure } from "@novel-extractor/markdown";
 import {
   parseMarkdownCardBlocks,
   parseMarkdownFieldBlocks,
@@ -160,6 +161,7 @@ export type ReportCardChangeResult =
       changedFieldIds: [];
       code: ReportCardChangeErrorCode;
       message: string;
+      recoverableByModel: boolean;
     };
 
 export type WholeCardChange =
@@ -495,12 +497,16 @@ export function applyWholeCardChanges(input: ApplyWholeCardChangesInput): Report
 
   for (const change of input.changes) {
     if (change.operation === "add_card") {
-      const candidate = parseSingleCardContent(change.content, change.cardName);
-      additions.push({
-        change,
-        cardName: candidate.card.name,
-        cardMarkdown: normalizeBlock(change.content, lineEnding)
-      });
+      try {
+        const candidate = parseSingleCardContent(change.content, change.cardName);
+        additions.push({
+          change,
+          cardName: candidate.card.name,
+          cardMarkdown: normalizeBlock(change.content, lineEnding)
+        });
+      } catch (error) {
+        return validationFailure(input.content, error);
+      }
       continue;
     }
 
@@ -893,6 +899,14 @@ function parseSingleCardContent(
   content: string,
   expectedCardName: string | undefined
 ): { card: MarkdownCardBlock } {
+  const markdownStructure = inspectMarkdownStructure(content);
+  if (markdownStructure.issues.length > 0) {
+    throw new ReportCardValidationError(
+      "INVALID_CARD_CONTENT",
+      "INVALID_CARD_CONTENT: content Markdown 结构无效：" +
+        markdownStructure.issues.map((issue) => issue.message).join("；")
+    );
+  }
   const cards = parseMarkdownCardBlocks(content);
   if (cards.length !== 1) {
     throw new ReportCardValidationError(
@@ -1071,7 +1085,8 @@ function success(
 function failure(
   content: string,
   code: ReportCardChangeErrorCode,
-  message: string
+  message: string,
+  recoverableByModel = false
 ): Extract<ReportCardChangeResult, { ok: false }> {
   return {
     ok: false,
@@ -1082,7 +1097,8 @@ function failure(
     changedCardIds: [],
     changedFieldIds: [],
     code,
-    message
+    message,
+    recoverableByModel
   };
 }
 
@@ -1091,7 +1107,7 @@ function validationFailure(
   error: unknown
 ): Extract<ReportCardChangeResult, { ok: false }> {
   if (error instanceof ReportCardValidationError) {
-    return failure(content, error.code, error.message);
+    return failure(content, error.code, error.message, true);
   }
   return failure(content, "INVALID_FIELD_MANIFEST", "INVALID_FIELD_MANIFEST: " + String(error));
 }

@@ -1,10 +1,15 @@
 import type {
+  CardRetrievalEmptyPoolFallback,
+  CardRetrievalLowEvidenceFallback,
+  CardRetrievalMode,
+  CardRetrievalUnavailableFallback,
   CoverageIndexCorruptionStrategy,
   MenuItemConfig,
   NovelExtractorConfig,
   ProviderApiFormat,
   ProviderAuthScheme,
   ProviderReasoningCapability,
+  ProviderToolChoicePolicy,
   QuantityPolicyDefaults,
   ReportPathPolicyMode,
   TaskAction,
@@ -49,6 +54,10 @@ const ALLOWED_PROVIDER_AUTH_SCHEMES = new Set<ProviderAuthScheme>([
   "google-api-key",
   "aws-sigv4"
 ]);
+const ALLOWED_PROVIDER_TOOL_CHOICE_POLICIES = new Set<ProviderToolChoicePolicy>([
+  "emit",
+  "omit"
+]);
 const PROVIDER_AUTH_SCHEMES_BY_API_FORMAT: Record<ProviderApiFormat, Set<ProviderAuthScheme>> = {
   openai_chat: new Set(["bearer"]),
   openai_responses: new Set(["bearer"]),
@@ -78,6 +87,22 @@ const ALLOWED_REPORT_PATH_POLICY_MODES = new Set<ReportPathPolicyMode>(["flat"])
 const ALLOWED_QUANTITY_EVIDENCE_SCOPES = new Set<QuantityPolicyDefaults["evidenceScope"]>([
   "current-window"
 ]);
+const ALLOWED_CARD_RETRIEVAL_MODES = new Set<CardRetrievalMode>([
+  "full_index",
+  "shadow",
+  "hybrid"
+]);
+const ALLOWED_CARD_RETRIEVAL_UNAVAILABLE_FALLBACKS =
+  new Set<CardRetrievalUnavailableFallback>(["full_index", "fail"]);
+const ALLOWED_CARD_RETRIEVAL_EMPTY_POOL_FALLBACKS =
+  new Set<CardRetrievalEmptyPoolFallback>(["full_index", "use_empty"]);
+const ALLOWED_CARD_RETRIEVAL_LOW_EVIDENCE_FALLBACKS =
+  new Set<CardRetrievalLowEvidenceFallback>(["full_index", "use_pool"]);
+const ALLOWED_CARD_RETRIEVAL_RELATION_DIRECTIONS = new Set([
+  "outbound",
+  "inbound",
+  "undirected"
+]);
 const ALLOWED_STAGED_CARD_FIELD_STRATEGIES = new Set(["markdown-fields", "level-four-sections"]);
 const WINDOWS_DRIVE_PATH_PREFIX = /^[A-Za-z]:/;
 const EXPECTED_STAGED_PROMPT_KINDS = [
@@ -97,6 +122,7 @@ const FORBIDDEN_STAGED_PROMPT_STATIC_FRAGMENTS = [
   "apply_whole_card_changes",
   "apply_field_batch_changes",
   "skip_report_card_changes",
+  "reject_report_card_match",
   "toolChoice",
   "summaryTargetChars",
   "outputContract",
@@ -147,6 +173,24 @@ function assertNonNegativeInteger(value: number, label: string): void {
   }
 }
 
+function assertPositiveFiniteNumber(value: unknown, label: string): asserts value is number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    throw new ConfigInvariantError(`${label} must be a positive finite number.`);
+  }
+}
+
+function assertNonNegativeFiniteNumber(value: unknown, label: string): asserts value is number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    throw new ConfigInvariantError(`${label} must be a non-negative finite number.`);
+  }
+}
+
+function assertUnitInterval(value: unknown, label: string): asserts value is number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1) {
+    throw new ConfigInvariantError(`${label} must be between 0 and 1.`);
+  }
+}
+
 function assertAllowedValue(value: string, allowedValues: Set<string>, label: string): void {
   if (!allowedValues.has(value)) {
     throw new ConfigInvariantError(`${label} is not allowed: ${value}.`);
@@ -176,6 +220,28 @@ function assertNonEmptyStringArray(value: unknown, label: string): asserts value
 
   value.forEach((item, index) => {
     assertNonEmpty(item, `${label} ${index + 1}`);
+  });
+}
+
+function assertSemanticallyUniqueStringArray(
+  value: unknown,
+  label: string,
+  allowEmpty: boolean
+): asserts value is string[] {
+  if (!Array.isArray(value) || (!allowEmpty && value.length === 0)) {
+    throw new ConfigInvariantError(
+      `${label} must ${allowEmpty ? "be an array" : "contain at least one value"}.`
+    );
+  }
+
+  const seen = new Set<string>();
+  value.forEach((item, index) => {
+    assertNonEmpty(item, `${label} ${index + 1}`);
+    const normalized = item.trim().toLowerCase();
+    if (seen.has(normalized)) {
+      throw new ConfigInvariantError(`${label} must be unique after trimming: ${item}.`);
+    }
+    seen.add(normalized);
   });
 }
 
@@ -336,6 +402,11 @@ function assertProviderPresets(config: NovelExtractorConfig): void {
       PROVIDER_AUTH_SCHEMES_BY_API_FORMAT[provider.apiFormat] as Set<string>,
       `provider auth scheme for ${provider.id} api format ${provider.apiFormat}`
     );
+    assertAllowedValue(
+      String(provider.toolChoicePolicy),
+      ALLOWED_PROVIDER_TOOL_CHOICE_POLICIES as Set<string>,
+      `provider tool choice policy for ${provider.id}`
+    );
 
     if (provider.reasoning !== undefined) {
       assertProviderReasoning(provider.reasoning, `provider reasoning for ${provider.id}`);
@@ -363,6 +434,12 @@ function assertProviderPresets(config: NovelExtractorConfig): void {
     }
     for (const model of provider.models) {
       assertNonEmpty(model.id, `model id for provider ${provider.id}`);
+      if (model.fallbackPriority !== undefined) {
+        assertNonNegativeInteger(
+          model.fallbackPriority,
+          `model fallback priority for provider ${provider.id} model ${model.id}`
+        );
+      }
     }
     assertUnique(
       provider.models.map((model) => model.id),
@@ -393,6 +470,344 @@ function assertSafeDirectoryName(value: unknown, label: string): void {
 
   if (value === "." || value === ".." || /[\\/]/u.test(value)) {
     throw new ConfigInvariantError(`${label} must be a single directory name.`);
+  }
+}
+
+function assertCardRetrievalPool(value: unknown, label: string): void {
+  assertConfigObject(value, `${label} pool`);
+  const pool = value as Record<string, unknown>;
+
+  assertPositiveInteger(pool.minCandidates as number, `${label} pool min candidates`);
+  assertPositiveInteger(pool.maxCandidates as number, `${label} pool max candidates`);
+  assertNonNegativeInteger(
+    pool.maxAdditionalCandidates as number,
+    `${label} pool max additional candidates`
+  );
+  if ((pool.minCandidates as number) > (pool.maxCandidates as number)) {
+    throw new ConfigInvariantError(`${label} pool min candidates must not exceed max candidates.`);
+  }
+  assertPositiveInteger(pool.maxSerializedChars as number, `${label} pool max serialized chars`);
+  assertUnitInterval(pool.relativeScoreFloor, `${label} pool relative score floor`);
+  assertUnitInterval(pool.rankGapStop, `${label} pool rank gap stop`);
+  assertPositiveFiniteNumber(pool.rrfK, `${label} pool RRF K`);
+}
+
+function assertCardRetrievalWeightedChannel(value: unknown, label: string): Record<string, unknown> {
+  assertConfigObject(value, label);
+  const channel = value as Record<string, unknown>;
+  assertBoolean(channel.enabled, `${label} enabled`);
+  assertPositiveFiniteNumber(channel.weight, `${label} weight`);
+  return channel;
+}
+
+function assertCardRetrievalChannels(
+  value: unknown,
+  label: string
+): void {
+  assertConfigObject(value, `${label} channels`);
+  const channels = value as Record<string, unknown>;
+  const exactName = assertCardRetrievalWeightedChannel(
+    channels.exactName,
+    `${label} exact-name channel`
+  );
+  const alias = assertCardRetrievalWeightedChannel(channels.alias, `${label} alias channel`);
+  const mention = assertCardRetrievalWeightedChannel(channels.mention, `${label} mention channel`);
+  const lexical = assertCardRetrievalWeightedChannel(channels.lexical, `${label} lexical channel`);
+  const semantic = assertCardRetrievalWeightedChannel(channels.semantic, `${label} semantic channel`);
+  const relationship = assertCardRetrievalWeightedChannel(
+    channels.relationship,
+    `${label} relationship channel`
+  );
+
+  assertPositiveInteger(mention.minNameChars as number, `${label} mention channel min name chars`);
+  if (!Array.isArray(mention.stopNames)) {
+    throw new ConfigInvariantError(`${label} mention channel stop names must be an array.`);
+  }
+  mention.stopNames.forEach((name, index) => {
+    assertNonEmpty(name, `${label} mention channel stop name ${index + 1}`);
+  });
+  assertUnique(mention.stopNames as string[], `${label} mention channel stop names`);
+
+  assertPositiveInteger(lexical.limit as number, `${label} lexical channel limit`);
+  if (!Array.isArray(lexical.chineseNgrams) || lexical.chineseNgrams.length === 0) {
+    throw new ConfigInvariantError(`${label} lexical channel Chinese n-grams must be configured.`);
+  }
+  lexical.chineseNgrams.forEach((size, index) => {
+    assertPositiveInteger(size as number, `${label} lexical channel Chinese n-gram ${index + 1}`);
+  });
+  assertUnique(
+    lexical.chineseNgrams.map(String),
+    `${label} lexical channel Chinese n-grams`
+  );
+  assertPositiveFiniteNumber(lexical.k1, `${label} lexical channel BM25 k1`);
+  assertUnitInterval(lexical.b, `${label} lexical channel BM25 b`);
+  assertConfigObject(lexical.fieldWeights, `${label} lexical channel field weights`);
+  const lexicalFieldWeights = lexical.fieldWeights as Record<string, unknown>;
+  for (const field of ["cardName", "summary", "lexicalText"] as const) {
+    assertNonNegativeFiniteNumber(
+      lexicalFieldWeights[field],
+      `${label} lexical channel ${field} field weight`
+    );
+  }
+  if (["cardName", "summary", "lexicalText"].every(
+    (field) => lexicalFieldWeights[field] === 0
+  )) {
+    throw new ConfigInvariantError(`${label} lexical channel requires a positive field weight.`);
+  }
+  if (!Array.isArray(lexical.queryViews) || lexical.queryViews.length === 0) {
+    throw new ConfigInvariantError(`${label} lexical channel query views must not be empty.`);
+  }
+  const allowedLexicalSources = new Set(["card_name", "summary", "card_markdown"]);
+  const queryViewSignatures = new Set<string>();
+  for (const [index, rawView] of lexical.queryViews.entries()) {
+    assertConfigObject(rawView, `${label} lexical channel query view ${index + 1}`);
+    const view = rawView as Record<string, unknown>;
+    assertPositiveFiniteNumber(view.weight, `${label} lexical channel query view ${index + 1} weight`);
+    if (!Array.isArray(view.sources) || view.sources.length === 0) {
+      throw new ConfigInvariantError(`${label} lexical channel query view ${index + 1} sources must not be empty.`);
+    }
+    const sources = view.sources.map(String);
+    if (sources.some((source) => !allowedLexicalSources.has(source))) {
+      throw new ConfigInvariantError(`${label} lexical channel query view ${index + 1} source is not allowed.`);
+    }
+    assertUnique(sources, `${label} lexical channel query view ${index + 1} sources`);
+    const signature = [...sources].sort().join("\u0000");
+    if (queryViewSignatures.has(signature)) {
+      throw new ConfigInvariantError(`${label} lexical channel query views must be unique by sources.`);
+    }
+    queryViewSignatures.add(signature);
+  }
+
+  assertPositiveInteger(semantic.limit as number, `${label} semantic channel limit`);
+  assertUnitInterval(semantic.minSimilarity, `${label} semantic channel min similarity`);
+  assertBoolean(semantic.normalized, `${label} semantic channel normalized`);
+  assertPositiveInteger(semantic.batchSize as number, `${label} semantic channel batch size`);
+  assertPositiveInteger(semantic.timeoutMs as number, `${label} semantic channel timeout`);
+  assertBoolean(semantic.sendDimensions, `${label} semantic channel send dimensions`);
+  assertPositiveInteger(
+    semantic.documentMaxChars as number,
+    `${label} semantic channel document max chars`
+  );
+  if (semantic.providerId !== undefined) {
+    assertNonEmpty(semantic.providerId, `${label} semantic channel provider id`);
+  }
+  if (semantic.model !== undefined) {
+    assertNonEmpty(semantic.model, `${label} semantic channel model`);
+  }
+  if (semantic.dimensions !== undefined) {
+    assertPositiveInteger(semantic.dimensions as number, `${label} semantic channel dimensions`);
+  }
+  if (semantic.enabled) {
+    assertNonEmpty(semantic.providerId, `${label} enabled semantic channel provider id`);
+    assertNonEmpty(semantic.model, `${label} enabled semantic channel model`);
+    assertPositiveInteger(
+      semantic.dimensions as number,
+      `${label} enabled semantic channel dimensions`
+    );
+  }
+
+  assertPositiveInteger(relationship.limit as number, `${label} relationship channel limit`);
+  assertPositiveInteger(
+    relationship.maxHops as number,
+    `${label} relationship channel max hops`
+  );
+  assertPositiveFiniteNumber(
+    relationship.hopDecay,
+    `${label} relationship channel hop decay`
+  );
+  if ((relationship.hopDecay as number) > 1) {
+    throw new ConfigInvariantError(`${label} relationship channel hop decay must not exceed 1.`);
+  }
+  // Relationship scores are accumulated weighted evidence, not normalized
+  // similarities, so thresholds above 1 are valid and useful.
+  assertNonNegativeFiniteNumber(
+    relationship.minScore,
+    `${label} relationship channel min score`
+  );
+  assertPositiveInteger(
+    relationship.minTargetNameChars as number,
+    `${label} relationship channel min target name chars`
+  );
+  assertSemanticallyUniqueStringArray(
+    relationship.stopTargetNames,
+    `${label} relationship channel stop target names`,
+    true
+  );
+  assertConfigObject(
+    relationship.relationTypes,
+    `${label} relationship channel relation types`
+  );
+  const relationTypes = relationship.relationTypes as Record<string, unknown>;
+  const normalizedRelationTypes = new Set<string>();
+  for (const [relationType, rawPolicy] of Object.entries(relationTypes)) {
+    assertNonEmpty(relationType, `${label} relationship channel relation type`);
+    const normalizedRelationType = relationType.trim().toLowerCase();
+    if (normalizedRelationTypes.has(normalizedRelationType)) {
+      throw new ConfigInvariantError(
+        `${label} relationship channel relation types must be unique after trimming: ${relationType}.`
+      );
+    }
+    normalizedRelationTypes.add(normalizedRelationType);
+    assertConfigObject(
+      rawPolicy,
+      `${label} relationship channel relation type ${relationType}`
+    );
+    const policy = rawPolicy as Record<string, unknown>;
+    assertPositiveFiniteNumber(
+      policy.weight,
+      `${label} relationship channel relation type ${relationType} weight`
+    );
+  }
+  if (!Array.isArray(relationship.fieldRules)) {
+    throw new ConfigInvariantError(`${label} relationship channel field rules must be an array.`);
+  }
+  for (const [index, rawRule] of relationship.fieldRules.entries()) {
+    assertConfigObject(rawRule, `${label} relationship channel field rule ${index + 1}`);
+    const rule = rawRule as Record<string, unknown>;
+    assertSemanticallyUniqueStringArray(
+      rule.fieldNames,
+      `${label} relationship channel field rule ${index + 1} field names`,
+      false
+    );
+    assertNonEmpty(
+      rule.relationType,
+      `${label} relationship channel field rule ${index + 1} relation type`
+    );
+    if (!Object.prototype.hasOwnProperty.call(relationTypes, rule.relationType)) {
+      throw new ConfigInvariantError(
+        `${label} relationship channel field rule ${index + 1} relation type must exist in relation types.`
+      );
+    }
+    assertAllowedValue(
+      String(rule.direction),
+      ALLOWED_CARD_RETRIEVAL_RELATION_DIRECTIONS,
+      `${label} relationship channel field rule ${index + 1} direction`
+    );
+  }
+  if (
+    relationship.enabled &&
+    (Object.keys(relationTypes).length === 0 || relationship.fieldRules.length === 0)
+  ) {
+    throw new ConfigInvariantError(
+      `${label} enabled relationship channel must configure relation types and field rules.`
+    );
+  }
+
+  if (
+    ![exactName, alias, mention, lexical, relationship].some(
+      (channel) => channel.enabled === true
+    )
+  ) {
+    throw new ConfigInvariantError(`${label} must enable at least one local retrieval channel.`);
+  }
+}
+
+function assertCardRetrievalProfileOverride(
+  value: unknown,
+  basePool: Record<string, unknown>,
+  baseChannels: Record<string, unknown>,
+  label: string
+): void {
+  assertConfigObject(value, label);
+  const profile = value as Record<string, unknown>;
+  if (profile.pool !== undefined) {
+    assertConfigObject(profile.pool, `${label} pool override`);
+  }
+  if (profile.channels !== undefined) {
+    assertConfigObject(profile.channels, `${label} channels override`);
+  }
+  const channelOverrides = (profile.channels ?? {}) as Record<string, unknown>;
+  for (const channelName of [
+    "exactName",
+    "alias",
+    "mention",
+    "lexical",
+    "semantic",
+    "relationship"
+  ] as const) {
+    if (channelOverrides[channelName] !== undefined) {
+      assertConfigObject(channelOverrides[channelName], `${label} ${channelName} channel override`);
+    }
+  }
+
+  const mergedPool = {
+    ...basePool,
+    ...((profile.pool ?? {}) as Record<string, unknown>)
+  };
+  const mergedChannels = Object.fromEntries(
+    ["exactName", "alias", "mention", "lexical", "semantic", "relationship"].map((channelName) => [
+      channelName,
+      {
+        ...(baseChannels[channelName] as Record<string, unknown>),
+        ...((channelOverrides[channelName] ?? {}) as Record<string, unknown>)
+      }
+    ])
+  );
+  assertCardRetrievalPool(mergedPool, label);
+  assertCardRetrievalChannels(mergedChannels, label);
+}
+
+function assertStagedCardRetrievalDefaults(value: unknown): void {
+  assertConfigObject(value, "staged card retrieval defaults");
+  const retrieval = value as Record<string, unknown>;
+  if (retrieval.contractVersion !== "card-retrieval-v1") {
+    throw new ConfigInvariantError(
+      "staged card retrieval contract version must be card-retrieval-v1."
+    );
+  }
+  assertAllowedValue(
+    String(retrieval.mode),
+    ALLOWED_CARD_RETRIEVAL_MODES as Set<string>,
+    "staged card retrieval mode"
+  );
+  assertSafeRelativePath(
+    retrieval.cacheRelativeDirectory,
+    "staged card retrieval cache relative directory"
+  );
+  const normalizedCacheDirectory = (retrieval.cacheRelativeDirectory as string)
+    .replace(/\\/g, "/")
+    .toLowerCase();
+  if (
+    normalizedCacheDirectory === "reports" ||
+    normalizedCacheDirectory.startsWith("reports/")
+  ) {
+    throw new ConfigInvariantError(
+      "staged card retrieval cache relative directory must not be under reports."
+    );
+  }
+
+  assertConfigObject(retrieval.fallback, "staged card retrieval fallback");
+  const fallback = retrieval.fallback as Record<string, unknown>;
+  assertAllowedValue(
+    String(fallback.onUnavailable),
+    ALLOWED_CARD_RETRIEVAL_UNAVAILABLE_FALLBACKS as Set<string>,
+    "staged card retrieval unavailable fallback"
+  );
+  assertAllowedValue(
+    String(fallback.onEmptyPool),
+    ALLOWED_CARD_RETRIEVAL_EMPTY_POOL_FALLBACKS as Set<string>,
+    "staged card retrieval empty-pool fallback"
+  );
+  assertAllowedValue(
+    String(fallback.onLowEvidence),
+    ALLOWED_CARD_RETRIEVAL_LOW_EVIDENCE_FALLBACKS as Set<string>,
+    "staged card retrieval low-evidence fallback"
+  );
+
+  assertCardRetrievalPool(retrieval.pool, "staged card retrieval");
+  assertCardRetrievalChannels(retrieval.channels, "staged card retrieval");
+  const basePool = retrieval.pool as Record<string, unknown>;
+  const baseChannels = retrieval.channels as Record<string, unknown>;
+
+  assertConfigObject(retrieval.profileOverrides, "staged card retrieval profile overrides");
+  for (const [profileId, profile] of Object.entries(retrieval.profileOverrides)) {
+    assertNonEmpty(profileId, "staged card retrieval profile override id");
+    assertCardRetrievalProfileOverride(
+      profile,
+      basePool,
+      baseChannels,
+      `staged card retrieval profile ${profileId}`
+    );
   }
 }
 
@@ -442,6 +857,11 @@ function assertStagedCardFlowDefaults(config: NovelExtractorConfig): void {
     defaults.maxStructuredCorrectionRounds as number,
     "staged card max structured correction rounds"
   );
+  assertPositiveInteger(
+    defaults.maxMatchRejectionRounds as number,
+    "staged card max match rejection rounds"
+  );
+  assertStagedCardRetrievalDefaults(defaults.cardRetrieval);
 
   assertStagedCardBoundaryProfile(defaults.defaultCardBoundaryProfile, "staged card default");
   assertConfigObject(defaults.cardBoundaryProfileOverrides, "staged card boundary profile overrides");
@@ -493,8 +913,8 @@ function assertStagedCardFlowDefaults(config: NovelExtractorConfig): void {
   }
   const mergeToolsByMode = mergeToolNames as Record<string, unknown>;
   const expectedMergeTools = {
-    whole_card: ["apply_whole_card_changes", "skip_report_card_changes"],
-    field_batch: ["apply_field_batch_changes", "skip_report_card_changes"]
+      whole_card: ["apply_whole_card_changes", "skip_report_card_changes", "reject_report_card_match"],
+      field_batch: ["apply_field_batch_changes", "skip_report_card_changes", "reject_report_card_match"]
   } as const;
   for (const mode of ["whole_card", "field_batch"] as const) {
     const actual = mergeToolsByMode[mode];
@@ -668,6 +1088,18 @@ function assertMiniMaxTokenPlanWaitDefaults(config: NovelExtractorConfig): void 
   assertUnique(
     defaults.exhaustedMessageFragments,
     "MiniMax Token Plan exhausted message fragments"
+  );
+  assertNonEmptyStringArray(
+    defaults.rateLimitMessageFragments,
+    "MiniMax Token Plan rate limit message fragments"
+  );
+  assertUnique(
+    defaults.rateLimitMessageFragments,
+    "MiniMax Token Plan rate limit message fragments"
+  );
+  assertPositiveInteger(
+    defaults.rateLimitRetryDelayMs,
+    "MiniMax Token Plan rate limit retry delay"
   );
   assertNonEmptyStringArray(
     defaults.textQuotaModelNamePatterns,

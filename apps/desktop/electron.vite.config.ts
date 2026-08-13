@@ -29,6 +29,7 @@ export default defineConfig(({ command }) => ({
           "@novel-extractor/llm",
           "@novel-extractor/markdown",
           "@novel-extractor/persistence",
+          "@novel-extractor/retrieval",
           "@novel-extractor/tools",
           "iconv-lite"
         ]

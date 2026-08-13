@@ -17,6 +17,7 @@ function createProvider(): OpenAiCompatibleProviderDefinition {
     baseUrl: "https://api.deepseek.com",
     authScheme: "bearer",
     apiFormat: "openai_chat",
+    toolChoicePolicy: "emit",
     apiKeyRef: { id: "key-1", providerConfigId: "deepseek-user" },
     allowsUserModels: false,
     models: [
@@ -42,6 +43,7 @@ function createResponsesProvider(): OpenAiCompatibleProviderDefinition {
     baseUrl: "https://api.minimaxi.com/v1",
     authScheme: "bearer",
     apiFormat: "openai_responses",
+    toolChoicePolicy: "omit",
     apiKeyRef: { id: "key-1", providerConfigId: "minimax-user" },
     allowsUserModels: false,
     models: []
@@ -804,6 +806,40 @@ describe("OpenAiCompatibleClient", () => {
         arguments: { path: "丹药分析.md", content: "# 丹药分析" }
       }
     ]);
+  });
+
+  it("keeps MiniMax tools while omitting its unsupported tool_choice field", async () => {
+    const requestBodies: Record<string, unknown>[] = [];
+    const client = new OpenAiCompatibleClient(
+      createResponsesProvider(),
+      { resolveApiKey: async () => "test-minimax-api-key" },
+      {
+        fetch: async (_url, init) => {
+          requestBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+          return new Response(JSON.stringify({ output_text: "完成" }), { status: 200 });
+        }
+      }
+    );
+
+    await client.chatCompletion({
+      providerId: "minimax-user",
+      modelId: "MiniMax-M2",
+      messages: [{ role: "user", content: "匹配候选卡片" }],
+      tools: [
+        {
+          name: "submit_match_result",
+          description: "提交匹配结果。",
+          inputSchema: { type: "object" }
+        }
+      ],
+      toolChoice: "required"
+    });
+
+    expect(requestBodies[0]).toMatchObject({
+      model: "MiniMax-M2",
+      tools: [expect.objectContaining({ name: "submit_match_result" })]
+    });
+    expect(requestBodies[0]).not.toHaveProperty("tool_choice");
   });
 
   it("serializes Responses function-call history for tool follow-up rounds", async () => {

@@ -1,6 +1,6 @@
 import { app, BrowserWindow, Menu, dialog, ipcMain, net, safeStorage, shell } from "electron";
 import type { OpenDialogOptions } from "electron";
-import { getThemeTokens } from "@novel-extractor/config";
+import { getProviderPresets, getThemeTokens } from "@novel-extractor/config";
 import { join } from "node:path";
 import type { JobDto } from "../shared/ipcTypes";
 import { createAppPaths } from "./appPaths";
@@ -14,7 +14,7 @@ import { createNotImplementedIpcHandlers, registerIpcHandlers } from "./ipc";
 import { createMainBrowserWindowOptions } from "./mainWindowOptions";
 import { createP0IpcHandlers } from "./p0Handlers";
 import { createProviderIpcHandlers } from "./providerHandlers";
-import { createFileProviderStore } from "./providerStore";
+import { createCatalogAwareProviderStore, createFileProviderStore } from "./providerStore";
 import { createWindowIpcHandlers } from "./windowHandlers";
 
 function canOpenExternalUrl(url: string): boolean {
@@ -114,8 +114,11 @@ void app.whenReady().then(async () => {
     filePath: join(appPaths.credentialsRoot, "api-keys.json"),
     ...createSafeStorageCredentialCodec()
   });
-  const providerStore = createFileProviderStore({
-    filePath: join(appPaths.userDataDir, "providers.json")
+  const providerStore = createCatalogAwareProviderStore({
+    store: createFileProviderStore({
+      filePath: join(appPaths.userDataDir, "providers.json")
+    }),
+    presets: getProviderPresets()
   });
   const desktopFetch = createElectronFetch(net as { fetch: typeof fetch });
   registerIpcHandlers(ipcMain, {
