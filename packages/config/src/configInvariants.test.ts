@@ -5,6 +5,7 @@ import type { NovelExtractorConfig } from "./schema";
 
 interface JobFailureRetryDefaultsTestShape {
   failureRetryIntervalMs: number;
+  nonAutoRetryableFailureCodes: string[];
 }
 
 interface LlmFailurePolicyDefaultsTestShape {
@@ -317,6 +318,11 @@ describe("config invariants", () => {
     const invalidInteractionLimit = getDefaultConfig();
     invalidInteractionLimit.stagedCardFlowDefaults.modelInteractionMaxChars = 0;
     expectInvariantViolation(invalidInteractionLimit, /model interaction max chars/i);
+
+    const invalidWholeCardMergeLimit = getDefaultConfig();
+    invalidWholeCardMergeLimit.stagedCardFlowDefaults.wholeCardMergeMaxChars =
+      invalidWholeCardMergeLimit.stagedCardFlowDefaults.modelInteractionMaxChars + 1;
+    expectInvariantViolation(invalidWholeCardMergeLimit, /whole-card merge max chars/i);
 
     const invalidMatchRejectionLimit = getDefaultConfig();
     invalidMatchRejectionLimit.stagedCardFlowDefaults.maxMatchRejectionRounds = 0;
@@ -736,6 +742,25 @@ describe("config invariants", () => {
       withJobFailureRetryDefaults({ failureRetryIntervalMs: 1.5 }),
       /failure retry interval/i
     );
+
+    expect(() =>
+      assertValidConfigInvariants(
+        withJobFailureRetryDefaults({ nonAutoRetryableFailureCodes: [] })
+      )
+    ).not.toThrow();
+    expectInvariantViolation(
+      withJobFailureRetryDefaults({ nonAutoRetryableFailureCodes: [" "] }),
+      /non-auto-retryable failure codes/i
+    );
+    expectInvariantViolation(
+      withJobFailureRetryDefaults({
+        nonAutoRetryableFailureCodes: [
+          "STAGED_MATCH_REJECTION_LIMIT_EXCEEDED",
+          " staged_match_rejection_limit_exceeded "
+        ]
+      }),
+      /non-auto-retryable failure codes.*unique/i
+    );
   });
 
   it("requires LLM failure policy defaults to contain switchable error rules", () => {
@@ -809,6 +834,7 @@ function withJobFailureRetryDefaults(
   (config as unknown as { jobFailureRetryDefaults: JobFailureRetryDefaultsTestShape })
     .jobFailureRetryDefaults = {
       failureRetryIntervalMs: 300000,
+      nonAutoRetryableFailureCodes: ["STAGED_MATCH_REJECTION_LIMIT_EXCEEDED"],
       ...overrides
     };
   return config;

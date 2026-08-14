@@ -126,7 +126,8 @@ const DEFAULT_CONFIG_SOURCE = defineNovelExtractorConfig({
     intermediateDirectoryName: "intermediate",
     cardIndexRelativeDirectory: "metadata/card-index",
     modelInteractionMaxChars: 500_000,
-    maxStructuredCorrectionRounds: 3,
+    wholeCardMergeMaxChars: 80_000,
+    maxStructuredCorrectionRounds: 2,
     maxMatchRejectionRounds: 3,
     cardRetrieval: {
       contractVersion: "card-retrieval-v1",
@@ -344,7 +345,8 @@ const DEFAULT_CONFIG_SOURCE = defineNovelExtractorConfig({
     initialWindowEstimateMaxMs: 120000
   },
   jobFailureRetryDefaults: {
-    failureRetryIntervalMs: 300000
+    failureRetryIntervalMs: 300000,
+    nonAutoRetryableFailureCodes: ["STAGED_MATCH_REJECTION_LIMIT_EXCEEDED"]
   },
   minimaxTokenPlanWaitDefaults: {
     enabled: true,

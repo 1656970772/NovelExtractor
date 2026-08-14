@@ -9,13 +9,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   getDefaultConfig
 } from "@novel-extractor/config";
-import type { ApiKeyRef, ProviderConfig } from "@novel-extractor/domain";
+import type { ApiKeyRef, Book, Project, ProviderConfig, ReportAsset } from "@novel-extractor/domain";
 import type { JobRuntimeState } from "@novel-extractor/jobs";
 import type { CreateJobDto, JobDto } from "../shared/ipcTypes";
 import { createMemoryCredentialStore, type MemoryCredentialStore } from "./credentials";
 import { createIpcContract, createNotImplementedIpcHandlers } from "./ipc";
 import * as p0HandlersModule from "./p0Handlers";
 import { createP0IpcHandlers } from "./p0Handlers";
+import { loadReportCoverageIndex } from "./reportCoverageIndex";
 import type {
   ProjectRuntimeJobRecord,
   ProjectRuntimeState,
@@ -355,6 +356,16 @@ function createProjectRuntimeStoreFixture(input: {
         cloneJson(reportInput.report)
       ];
       state.reportPathById[reportInput.report.id] = reportInput.path;
+    },
+    async deleteReportsForBook(bookId) {
+      const deletedReportIds = new Set(
+        state.reports.filter((report) => report.bookId === bookId).map((report) => report.id)
+      );
+      state.reports = state.reports.filter((report) => !deletedReportIds.has(report.id));
+      for (const reportId of deletedReportIds) {
+        delete state.reportPathById[reportId];
+      }
+      return deletedReportIds.size;
     }
   };
 }
@@ -445,6 +456,58 @@ describe("P0 desktop IPC handlers", () => {
       simpleText: await fs.readFile(simpleLogPath, "utf8")
     };
   }
+
+  it("preserves a structured runtime failure code in the persisted job patch", () => {
+    const previousJob = {
+      id: "job-structured-failure",
+      bookId: "book-1",
+      flowVersion: "staged-card-v1",
+      promptContractVersion: "staged-prompt-v2",
+      status: "running",
+      progressText: "进度：1/4 模板窗口",
+      input: {
+        bookId: "book-1",
+        templateIds: ["world-building"],
+        providerConfigId: "provider-1",
+        modelId: "mock-model",
+        singleRunChapterCount: 10,
+        extractionChapterCount: 10,
+        overlapChapterCount: 0,
+        templateBatchSize: 1,
+        skipAlreadyExtracted: true
+      },
+      createdAt: "2026-07-02T10:00:00.000Z",
+      updatedAt: "2026-07-02T10:01:00.000Z"
+    } as ProjectRuntimeJobRecord;
+    const runtimeState: JobRuntimeState = {
+      jobId: previousJob.id,
+      status: "failed",
+      completedWindowCount: 1,
+      totalWindowCount: 4,
+      usage: {
+        inputTokens: 10,
+        outputTokens: 5,
+        totalTokens: 15,
+        cacheHitTokens: 0,
+        cacheMissTokens: 10
+      },
+      fee: null,
+      failureReason: "candidate candidate-0004 exceeded the rejection limit",
+      failureCode: "STAGED_MATCH_REJECTION_LIMIT_EXCEEDED"
+    };
+
+    const patch = p0HandlersModule.toJobPatchFromRuntimeState(
+      runtimeState,
+      previousJob,
+      { now: () => "2026-07-02T10:02:00.000Z" }
+    );
+
+    expect(patch).toMatchObject({
+      status: "failed",
+      failureReason: "candidate candidate-0004 exceeded the rejection limit",
+      failureCode: "STAGED_MATCH_REJECTION_LIMIT_EXCEEDED"
+    });
+  });
 
   it("freezes the total time estimate when a runtime state pauses", () => {
     const buildPatch = (p0HandlersModule as {
@@ -1738,7 +1801,7 @@ describe("P0 desktop IPC handlers", () => {
     expect(job.modelSelectionMode).toBe("auto");
   });
 
-  it("updates job input summary when auto fallback switches the active model", async () => {
+  it("preserves the selected model when auto fallback temporarily switches the active model", async () => {
     const firstServer = await startMockOpenAiServer({
       expectedApiKey: "sk-one",
       expectedModel: "model-one",
@@ -1820,19 +1883,13 @@ describe("P0 desktop IPC handlers", () => {
       expect(completedJob).toMatchObject({
         status: "completed",
         inputSummary: expect.objectContaining({
-          modelId: "model-two"
+          modelId: "model-one"
         })
       });
-      expect(pushedJobs).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            id: job.id,
-            inputSummary: expect.objectContaining({
-              modelId: "model-two"
-            })
-          })
-        ])
-      );
+      expect(pushedJobs.length).toBeGreaterThan(0);
+      expect(
+        pushedJobs.every((pushedJob) => pushedJob.inputSummary?.modelId === "model-one")
+      ).toBe(true);
     } finally {
       await firstServer.close();
       await secondServer.close();
@@ -1916,6 +1973,99 @@ describe("P0 desktop IPC handlers", () => {
       await mockServer.close();
     }
   }, 20000);
+
+  it("does not schedule a persisted non-retryable failed job after project hydration", async () => {
+    const project: Project = {
+      id: "project-a",
+      displayName: "仙途资料",
+      slug: "project-a",
+      rootPath: path.join(tempRoot, "projects", "project-a"),
+      createdAt: fixedNow
+    };
+    const book: Book = {
+      id: "book-1",
+      projectId: project.id,
+      displayName: "修真世界.txt",
+      sourceAssetId: "source-1",
+      sourceTextPath: "assets/books/book-1/source/original.txt",
+      chapterCount: 10,
+      createdAt: fixedNow
+    };
+    const runtimeStore = createProjectRuntimeStoreFixture();
+    await runtimeStore.saveUploadedBook({
+      book,
+      upload: {
+        bookId: book.id,
+        displayName: book.displayName,
+        sourceAssetId: book.sourceAssetId,
+        sourceTextPath: book.sourceTextPath,
+        fileName: book.displayName,
+        byteSize: 1024,
+        encoding: "utf-8",
+        chapterCount: book.chapterCount
+      }
+    });
+    await runtimeStore.saveJob({
+      id: "job-1",
+      bookId: book.id,
+      flowVersion: "staged-card-v1",
+      promptContractVersion: "staged-prompt-v2",
+      status: "failed",
+      progressText: "任务失败，5 分钟后自动续跑",
+      failureReason: "candidate candidate-0004 exceeded the rejection limit",
+      failureCode: "STAGED_MATCH_REJECTION_LIMIT_EXCEEDED",
+      input: {
+        bookId: book.id,
+        templateIds: ["world-building"],
+        providerConfigId: "provider-1",
+        modelId: "mock-model",
+        autoRetryOnFailure: true,
+        singleRunChapterCount: 10,
+        extractionChapterCount: 10,
+        overlapChapterCount: 0,
+        templateBatchSize: 1,
+        skipAlreadyExtracted: true
+      },
+      createdAt: fixedNow,
+      updatedAt: fixedNow
+    });
+    const onJobUpdated = vi.fn();
+    const handlers = createHandlers({
+      failureRetryIntervalMs: 10,
+      onJobUpdated,
+      projectRuntimeStoreFactory: () => runtimeStore,
+      projectStore: {
+        async createProject() {
+          return project;
+        },
+        async ensureProject() {
+          return project;
+        },
+        async getProject() {
+          return project;
+        },
+        async listProjects() {
+          return [project];
+        }
+      }
+    });
+    const contract = createIpcContract();
+
+    const runtime = await contract.invoke(handlers, "projectRuntime:get", {
+      projectId: project.id
+    });
+    expect(runtime.jobs[0]).toMatchObject({
+      status: "failed",
+      progressText: "任务失败"
+    });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    expect(onJobUpdated).not.toHaveBeenCalled();
+    expect(runtimeStore.readState().jobs[0]).toMatchObject({
+      status: "failed",
+      failureCode: "STAGED_MATCH_REJECTION_LIMIT_EXCEEDED"
+    });
+  });
 
   it("schedules retry when enabling policy on a failed job and cancels when disabled", async () => {
     const mockServer = await startMockOpenAiServer({
@@ -4049,6 +4199,88 @@ describe("P0 desktop IPC handlers", () => {
 
     const job = await contract.invoke(handlers, "jobs:create", validPayload);
     expect(job.id).toBe("job-1");
+  });
+
+  it("deletes all selected-book report files, records, and coverage through IPC", async () => {
+    const contract = createIpcContract();
+    const project: Project = {
+      id: "project-a",
+      displayName: "仙途资料",
+      slug: "xian-tu",
+      rootPath: path.join(tempRoot, "projects", "project-a"),
+      createdAt: fixedNow
+    };
+    const runtimeStore = createProjectRuntimeStoreFixture();
+    await fs.mkdir(project.rootPath, { recursive: true });
+    const handlers = createHandlers({
+      projectRuntimeStoreFactory: () => runtimeStore,
+      projectStore: {
+        async createProject() {
+          return project;
+        },
+        async ensureProject() {
+          return project;
+        },
+        async getProject() {
+          return project;
+        },
+        async listProjects() {
+          return [project];
+        }
+      }
+    });
+    const book = await contract.invoke(handlers, "books:uploadTxt", {
+      projectId: project.id,
+      filePath: utf8FixturePath,
+      displayName: "凡人修仙传.txt"
+    });
+    const report: ReportAsset = {
+      id: "report-1",
+      bookId: book.bookId,
+      fileName: "人物分析.md",
+      displayName: "人物分析",
+      reportKind: "template-output",
+      relativePath: `assets/books/${book.bookId}/reports/人物分析.md`,
+      byteSize: 12,
+      createdAt: fixedNow,
+      updatedAt: fixedNow
+    };
+    const reportPath = path.join(project.rootPath, report.relativePath);
+    await fs.mkdir(path.dirname(reportPath), { recursive: true });
+    await fs.writeFile(reportPath, "# 人物分析", "utf8");
+    await runtimeStore.saveReport({ report, path: reportPath });
+    const coverage = await loadReportCoverageIndex({
+      projectRoot: project.rootPath,
+      relativePath: getDefaultConfig().coverageIndexDefaults.relativePath,
+      corruptionStrategy: "fail"
+    });
+    coverage.recordCovered({
+      bookId: book.bookId,
+      templateId: "template-1",
+      outputFileName: report.fileName,
+      templateHash: "template-hash",
+      windowHash: "window-hash",
+      rulesSemanticHash: "rules-hash",
+      submittedChapterRange: "1-2",
+      status: "written",
+      updatedAt: fixedNow
+    });
+    await coverage.save();
+    await contract.invoke(handlers, "projectRuntime:get", { projectId: project.id });
+
+    await expect(
+      contract.invoke(handlers, "books:deleteReports", { bookId: book.bookId, confirm: true })
+    ).resolves.toEqual({ deletedReportCount: 1, deletedFileCount: 1 });
+
+    await expect(contract.invoke(handlers, "books:listReports", { bookId: book.bookId })).resolves.toEqual([]);
+    await expect(fs.readdir(path.dirname(reportPath))).resolves.toEqual([]);
+    expect(runtimeStore.readState().reports).toEqual([]);
+    const reloadedCoverage = await loadReportCoverageIndex({
+      projectRoot: project.rootPath,
+      relativePath: getDefaultConfig().coverageIndexDefaults.relativePath,
+      corruptionStrategy: "fail"
+    });
+    expect(reloadedCoverage.records()).toEqual([]);
   });
 
   it("reuses the active run when the same job is started concurrently", async () => {

@@ -278,6 +278,7 @@ export interface StagedCardFlowDefaults {
   intermediateDirectoryName: string;
   cardIndexRelativeDirectory: string;
   modelInteractionMaxChars: number;
+  wholeCardMergeMaxChars: number;
   maxStructuredCorrectionRounds: number;
   maxMatchRejectionRounds: number;
   cardRetrieval: StagedCardRetrievalDefaults;
@@ -348,6 +349,7 @@ export interface JobTimingDefaults {
 
 export interface JobFailureRetryDefaults {
   failureRetryIntervalMs: number;
+  nonAutoRetryableFailureCodes: string[];
 }
 
 export interface MiniMaxTokenPlanWaitDefaults {

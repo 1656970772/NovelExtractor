@@ -119,6 +119,8 @@ describe("staged card prompt contexts", () => {
     expect(body).not.toContain(RAW_NOVEL_SENTINEL);
     expect(body).toContain("submit_match_result");
     expect(body).toContain("不得用正文或 JSON 正文代替工具调用");
+    expect(body).toContain("单纯提及、上下游、所属/包含、地点邻近、交易、因果");
+    expect(body).toContain("不构成同一实体");
     expect(context.toolNames).toEqual(["submit_match_result"]);
     expect(context.manifest).toMatchObject({
       stage: "match",
@@ -190,6 +192,8 @@ describe("staged card prompt contexts", () => {
     expect(systemPrompt).toContain("targetCardId 与 exactTitle 的唯一精确映射");
     expect(systemPrompt).toContain("不得用 candidate.cardName 覆盖");
     expect(systemPrompt).toContain("whole_card 返回的完整卡片标题必须与 exactTitle 完全一致");
+    expect(systemPrompt).toContain("同一实体/同一正式卡身份");
+    expect(systemPrompt).toContain("关系卡不是合法目标");
     expect(body).toContain("旧身份");
     expect(body).toContain("旧关系");
     expect(body).toContain(candidate.evidence[0].excerpt);

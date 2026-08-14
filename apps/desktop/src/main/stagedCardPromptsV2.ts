@@ -262,7 +262,7 @@ export function buildMatchStageContextV2(
     {
       candidate,
       indexCards,
-      protocolGuidance: "createCandidateCard 与 matchedCardIds 独立；候选自身是新卡且还影响旧卡时，两者可以同时成立。"
+      protocolGuidance: "matchedCardIds 只允许同一实体/同一正式卡身份；单纯提及、上下游、所属/包含、地点邻近、交易、因果等关系不得作为匹配。createCandidateCard 与匹配独立，但不能把关系卡变成匹配目标。"
     }
   );
   return createV2Context({

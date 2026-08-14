@@ -89,6 +89,7 @@ function createHandlers(): DesktopIpcHandlers {
       chapterCount: 1
     }),
     "books:listReports": async () => [],
+    "books:deleteReports": async () => ({ deletedReportCount: 0, deletedFileCount: 0 }),
     "projectRuntime:get": async () => ({ books: [], jobs: [] }),
     "templates:list": async () => ({ templates: [template] }),
     "templates:save": async (input) => ({
@@ -157,6 +158,7 @@ describe("desktop IPC contract", () => {
       "providers:fetchModels",
       "books:uploadTxt",
       "books:listReports",
+      "books:deleteReports",
       "projectRuntime:get",
       "templates:list",
       "templates:save",

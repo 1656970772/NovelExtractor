@@ -442,8 +442,9 @@ export function buildMatchStageContext(
     "你负责判断当前一张中间候选卡片与目标正式报告索引的对应关系。",
     "同名不必然是同一对象，异名也可能是别名；必须结合名称、摘要和卡片内容判断。",
     `必须且只能调用 ${STAGED_CARD_MATCH_TOOL_NAME} 一次提交结果，不得用正文或 JSON 正文代替工具调用。`,
-    "matched 或 uncertain 必须完整返回所有相关 cardId；new 的 matchedCardIds 必须为空。",
-    "createCandidateCard 与 matchedCardIds 是两个独立判断：候选自身是独立新卡、但其信息还需更新相关旧卡时，返回 matched/uncertain、相关 cardId，并把 createCandidateCard 设为 true。",
+    "matched 或 uncertain 只能完整返回与候选表示同一实体、同一正式卡身份的 cardId；new 的 matchedCardIds 必须为空。",
+    "单纯提及、上下游、所属/包含、地点邻近、交易、因果或其他关系只说明卡片有关联，不构成同一实体，绝不能放入 matchedCardIds。",
+    "createCandidateCard 与 matchedCardIds 是两个独立判断，但 createCandidateCard=true 不能把关系卡变成匹配目标；多个 matchedCardIds 也必须分别与候选保持同一身份。",
     "只能引用本请求 indexCards 中真实存在的 cardId，不能重复。"
   ].join("\n");
   const candidateWithoutEvidence = {
@@ -499,7 +500,7 @@ function mergeSystem(
       ? "只能修改 currentBatch.fields 中确实需要变化的完整字段；未进入当前批次的字段禁止修改。字段的操作类型、字段名、批次边界和 Hash 由宿主根据 fieldId 自动确定。"
       : "必须在一次调用中处理本候选固定的全部匹配集合，可只修改其中确实需要变化的卡片。",
     `先复核 matchedCards 是否真是合法合并目标。目标匹配错误时调用 ${rejectTool}；匹配正确但确实无需修改时调用 ${skipTool}；需要修改时调用 ${applyTool}。必须且只能调用其中一个工具一次，不得用正文返回处理结果。`,
-    "candidateWillBeCreatedSeparately 为 true 时，候选自身会由宿主另行新增；这里只把确实属于相关旧卡的事实写入旧卡，不能拿相关旧卡代替候选自身。",
+    "candidateWillBeCreatedSeparately 为 true 时，候选自身会由宿主另行新增；这里只处理与候选属于同一实体/同一正式卡身份的旧卡，关系卡不是合法目标，不能拿关系卡代替候选自身。",
     "只有实际发生变更时才提交变化摘要：整卡变更必须为每张实际更新卡片提供基于结果正文重评的一句话摘要；字段批次必须按实际变更的 cardId 提供 cardChangeSummaries。",
     `所有变化摘要均应控制在 ${summaryTargetChars} 个 Unicode 字符以内。`,
     "模板合并规则：",

@@ -135,4 +135,39 @@ describe("AssetsPage", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("预览失败");
     expect(screen.getByRole("button", { name: /丹药分析/ })).toBeInTheDocument();
   });
+
+  it("confirms deleting every report for the selected book", async () => {
+    const user = userEvent.setup();
+    const onDeleteBookReports = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <AssetsPage
+        books={[{ id: "book-1", displayName: "凡人修仙传.txt", chapterCount: 12 }]}
+        reports={[
+          {
+            id: "report-1",
+            bookId: "book-1",
+            fileName: "丹药分析.md",
+            displayName: "丹药分析",
+            byteSize: 1024,
+            createdAt: "2026-06-27T00:00:00.000Z",
+            updatedAt: "2026-06-27T00:00:00.000Z"
+          }
+        ]}
+        selectedBookId="book-1"
+        state="ready"
+        onDeleteBookReports={onDeleteBookReports}
+      />
+    );
+
+    await user.click(screen.getByRole("button", { name: "删除全部报告" }));
+    const dialog = screen.getByRole("dialog", { name: "确认删除全部报告" });
+    expect(dialog).toHaveTextContent("凡人修仙传.txt");
+    expect(dialog).toHaveTextContent("已提取索引");
+
+    await user.click(screen.getByRole("button", { name: "确认删除" }));
+
+    expect(onDeleteBookReports).toHaveBeenCalledWith("book-1");
+    expect(screen.queryByRole("dialog", { name: "确认删除全部报告" })).not.toBeInTheDocument();
+  });
 });

@@ -25,8 +25,12 @@ import { planChapterWindows } from "@novel-extractor/extraction/windowPlanner";
 import type { JobRuntime, JobRuntimeError, JobRuntimeState, TokenUsage } from "@novel-extractor/jobs";
 import type { FetchLike } from "@novel-extractor/llm";
 import { renderSafeMarkdown } from "@novel-extractor/markdown/preview";
+import { deleteBookGeneratedReportArtifacts } from "./bookReportDeletion";
 import { createMemoryCredentialStore, type MemoryCredentialStore } from "./credentials";
-import { createFailureRetryScheduler } from "./failureRetryScheduler";
+import {
+  canAutomaticallyRetryFailure,
+  createFailureRetryScheduler
+} from "./failureRetryScheduler";
 import type { DesktopIpcHandlers } from "./ipc";
 import { createJobScheduler, type JobScheduler, type QueueBlockReason } from "./jobScheduler";
 import {
@@ -44,6 +48,7 @@ import {
 import { createFileProjectStore, type MainProjectStore } from "./projectStore";
 import { createMemoryProviderStore, type MainProviderStore } from "./providerStore";
 import { appendTaskTextLogEntry, createTaskTextLogger, type TaskTextLogger } from "./taskTextLogger";
+import { TEMPLATE_BATCH_COVERAGE_RELATIVE_DIRECTORY } from "./templateBatchArtifacts";
 import { createWindowRunService, type WindowRunArtifacts } from "./windowRunService";
 import type {
   CreateJobDto,
@@ -64,6 +69,7 @@ type P0Handlers = Pick<
   | "project:list"
   | "books:uploadTxt"
   | "books:listReports"
+  | "books:deleteReports"
   | "projectRuntime:get"
   | "templates:list"
   | "templates:save"
@@ -972,6 +978,7 @@ export function toJobPatchFromRuntimeState(
     usage,
     tokenText: formatTokenText(usage),
     failureReason: state.failureReason,
+    failureCode: state.failureCode,
     progress,
     timing
   };
@@ -1007,6 +1014,10 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
   };
   const failureRetryIntervalMs =
     options.failureRetryIntervalMs ?? defaultConfig.jobFailureRetryDefaults.failureRetryIntervalMs;
+  const nonAutoRetryableFailureCodes =
+    defaultConfig.jobFailureRetryDefaults.nonAutoRetryableFailureCodes;
+  const canAutomaticallyRetryJobFailure = (failureCode: string | undefined) =>
+    canAutomaticallyRetryFailure(failureCode, nonAutoRetryableFailureCodes);
   const templateBatchFailureRetryIntervalMs =
     options.templateBatchFailureRetryIntervalMs ??
     defaultConfig.extractionRuleDefaults.templateBatching.failureRetryIntervalMs;
@@ -1074,7 +1085,7 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
     for (const job of state.jobs) {
       const isFirstHydration = !jobsById.has(job.id);
       if (isFirstHydration && job.status === "failed" && job.input.autoRetryOnFailure) {
-        job.progressText = formatFailedJobProgressText(true);
+        job.progressText = formatFailedJobProgressText(true, job.failureCode);
       }
       jobsById.set(job.id, job);
       syncFailureRetrySchedule(job);
@@ -1622,6 +1633,13 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
     return error instanceof Error ? error.message : "任务失败";
   }
 
+  function getFailureCode(error: unknown): string | undefined {
+    if (typeof error !== "object" || error === null || !("code" in error)) {
+      return undefined;
+    }
+    return typeof error.code === "string" ? error.code : undefined;
+  }
+
   function getRuntimeErrorReason(error: JobRuntimeError): string {
     return error.code === "job_failed" ? error.message : `任务运行失败：${error.code}`;
   }
@@ -1701,8 +1719,11 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
     return `${ms}ms`;
   }
 
-  function formatFailedJobProgressText(autoRetryOnFailure: boolean | undefined): string {
-    if (!autoRetryOnFailure) {
+  function formatFailedJobProgressText(
+    autoRetryOnFailure: boolean | undefined,
+    failureCode?: string
+  ): string {
+    if (!autoRetryOnFailure || !canAutomaticallyRetryJobFailure(failureCode)) {
       return "任务失败";
     }
 
@@ -1963,14 +1984,14 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
 
   function toTerminalFailurePatch(
     job: P0JobRecord,
-    failureReason: string
+    failureReason: string,
+    failureCode?: string
   ): Partial<P0JobRecord> {
     return {
       status: "failed",
-      progressText: job.input.autoRetryOnFailure
-        ? formatFailedJobProgressText(true)
-        : job.progressText,
+      progressText: formatFailedJobProgressText(job.input.autoRetryOnFailure, failureCode),
       failureReason,
+      failureCode,
       timing: {
         ...job.timing,
         completedAt: job.timing?.completedAt ?? clock.now(),
@@ -2019,6 +2040,7 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
       usage,
       tokenText: formatTokenText(usage),
       failureReason: undefined,
+      failureCode: undefined,
       logFilePath: input.logFilePath ?? job.logFilePath,
       progress: {
         completedWindowCount: 0,
@@ -2147,16 +2169,6 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
             activeWindowRuntimes.delete(jobId);
           }
         },
-        async onModelCandidateChanged({ jobId, candidate }) {
-          const currentJob = requireJob(jobId);
-          runningJob = await updateJob(currentJob, {
-            input: {
-              ...currentJob.input,
-              providerConfigId: candidate.providerConfigId,
-              modelId: candidate.modelId
-            }
-          });
-        },
         async onTokenPlanWaitStarted({ jobId }) {
           const currentJob = jobsById.get(jobId);
           if (!currentJob || currentJob.timing?.tokenPlanWaitStartedAt) {
@@ -2227,7 +2239,11 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
       if (!result.ok) {
         const failedJob = await updateJob(
           latestJob,
-          toTerminalFailurePatch(latestJob, getRuntimeErrorReason(result.error))
+          toTerminalFailurePatch(
+            latestJob,
+            getRuntimeErrorReason(result.error),
+            result.error.code === "job_failed" ? result.error.failureCode : undefined
+          )
         );
         return await buildJobDto(failedJob);
       }
@@ -2247,8 +2263,11 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
       }
       return await buildJobDto(
         await updateJob(latestJob, {
-          ...toTerminalFailurePatch(latestJob, getFailureReason(error)),
-          progressText: formatFailedJobProgressText(latestJob.input.autoRetryOnFailure)
+          ...toTerminalFailurePatch(
+            latestJob,
+            getFailureReason(error),
+            getFailureCode(error)
+          )
         })
       );
     }
@@ -2283,6 +2302,7 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
 
   const failureRetryScheduler = createFailureRetryScheduler({
     intervalMs: failureRetryIntervalMs,
+    nonAutoRetryableFailureCodes,
     async enqueue(jobId) {
       const latestJob = jobsById.get(jobId);
       if (!latestJob || latestJob.status !== "failed" || !latestJob.input.autoRetryOnFailure) {
@@ -2357,7 +2377,8 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
       }
       failureRetryScheduler.onJobFailed({
         jobId: job.id,
-        autoRetryOnFailure: Boolean(job.input.autoRetryOnFailure)
+        autoRetryOnFailure: Boolean(job.input.autoRetryOnFailure),
+        failureCode: job.failureCode
       });
       return;
     }
@@ -2380,8 +2401,11 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
       }
       const latestJob = withRunOptions(existingJob, runOptions);
       const failedJob = await updateJob(latestJob, {
-        ...toTerminalFailurePatch(latestJob, getFailureReason(error)),
-        progressText: formatFailedJobProgressText(latestJob.input.autoRetryOnFailure)
+        ...toTerminalFailurePatch(
+          latestJob,
+          getFailureReason(error),
+          getFailureCode(error)
+        )
       });
       return await buildJobDto(failedJob);
     }
@@ -2438,6 +2462,51 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
     return nextJob;
   }
 
+  async function deleteAllBookReports(bookId: string): Promise<{
+    deletedReportCount: number;
+    deletedFileCount: number;
+  }> {
+    const book = requireBook(bookId);
+    const conflictingJob = [...jobsById.values()].find(
+      (job) =>
+        job.bookId === bookId &&
+          (jobScheduler.isRunning(job.id) ||
+            jobScheduler.isQueued(job.id) ||
+            (job.status === "failed" &&
+              Boolean(job.input.autoRetryOnFailure) &&
+              canAutomaticallyRetryJobFailure(job.failureCode)))
+    );
+    if (conflictingJob) {
+      throw new Error("该书仍有运行中、排队中或等待自动续跑的任务，请先停止对应任务再删除报告。");
+    }
+
+    const project = await ensureProject(book.projectId);
+    const artifactResult = await deleteBookGeneratedReportArtifacts({
+      projectRoot: project.rootPath,
+      bookId,
+      reportsDirectoryName: defaultConfig.reportPathPolicyDefaults.reportsAlias,
+      cardIndexRelativeDirectory: defaultConfig.stagedCardFlowDefaults.cardIndexRelativeDirectory,
+      cardRetrievalRelativeDirectory:
+        defaultConfig.stagedCardFlowDefaults.cardRetrieval.cacheRelativeDirectory,
+      globalCoverageRelativePath: defaultConfig.coverageIndexDefaults.relativePath,
+      batchCoverageRelativeDirectory: TEMPLATE_BATCH_COVERAGE_RELATIVE_DIRECTORY,
+      coverageCorruptionStrategy: defaultConfig.coverageIndexDefaults.corruptionStrategy
+    });
+    const deletedReportCount = await getProjectRuntimeStore(project).deleteReportsForBook(bookId);
+
+    for (const [reportId, report] of reportsById) {
+      if (report.bookId === bookId) {
+        reportsById.delete(reportId);
+        reportPathById.delete(reportId);
+      }
+    }
+
+    return {
+      deletedReportCount,
+      deletedFileCount: artifactResult.deletedFileCount
+    };
+  }
+
   return {
     "project:create": async (input) => {
       const project = await projectStore.createProject(input);
@@ -2487,6 +2556,12 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
         .filter((report) => report.bookId === input.bookId)
         .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
         .map(toReportDto),
+    "books:deleteReports": async (input) => {
+      if (!input.confirm) {
+        throw new Error("Delete confirmation is required");
+      }
+      return deleteAllBookReports(input.bookId);
+    },
     "projectRuntime:get": async (input) => loadProjectRuntime(input.projectId),
     "templates:list": async (input) => ({
       templates: await listTemplatesForProject(input.projectId)
@@ -2629,7 +2704,7 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
       const updatedJob = await updateJob(job, {
         progressText:
           job.status === "failed"
-            ? formatFailedJobProgressText(input.autoRetryOnFailure)
+            ? formatFailedJobProgressText(input.autoRetryOnFailure, job.failureCode)
             : job.progressText,
         input: {
           ...job.input,

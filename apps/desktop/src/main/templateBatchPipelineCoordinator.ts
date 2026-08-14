@@ -1,7 +1,11 @@
 import type { TokenUsage } from "@novel-extractor/jobs";
 
 export class TemplateBatchPipelineAbortError extends Error {
-  constructor(message: string, readonly code: "cancelled" | "deleted" | "fatal_config") {
+  constructor(
+    message: string,
+    readonly code: "cancelled" | "deleted" | "fatal_config",
+    readonly failureCode?: string
+  ) {
     super(message);
   }
 }
@@ -21,6 +25,7 @@ export interface TemplateBatchPipelineProcessResult {
   executedTemplateTargetCount: number;
   executedWindowElapsedMs?: number;
   usage: TokenUsage;
+  usageAlreadyPersisted?: boolean;
 }
 
 export interface RunTemplateBatchPipelinesInput<
@@ -44,6 +49,7 @@ export interface RunTemplateBatchPipelinesInput<
     executedTemplateTargetCount: number;
     executedWindowElapsedMs?: number;
     usage: TokenUsage;
+    usageAlreadyPersisted?: boolean;
   }): Promise<void> | void;
   onBatchFailure(input: {
     batch: TBatch;
@@ -140,7 +146,8 @@ export async function runTemplateBatchPipelines<
             skippedTemplateTargetCount: result.skippedTemplateTargetCount,
             executedTemplateTargetCount: result.executedTemplateTargetCount,
             executedWindowElapsedMs: result.executedWindowElapsedMs,
-            usage: result.usage
+            usage: result.usage,
+            usageAlreadyPersisted: result.usageAlreadyPersisted
           });
           throwIfStopped();
           break;

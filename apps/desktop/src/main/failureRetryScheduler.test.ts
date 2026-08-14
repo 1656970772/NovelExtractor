@@ -11,7 +11,8 @@ describe("createFailureRetryScheduler", () => {
     const enqueue = vi.fn().mockResolvedValue("accepted");
     const scheduler = createFailureRetryScheduler({
       enqueue,
-      intervalMs: 300000
+      intervalMs: 300000,
+      nonAutoRetryableFailureCodes: ["STAGED_MATCH_REJECTION_LIMIT_EXCEEDED"]
     });
 
     scheduler.onJobFailed({ jobId: "job-1", autoRetryOnFailure: true });
@@ -34,7 +35,8 @@ describe("createFailureRetryScheduler", () => {
       .mockResolvedValueOnce("accepted");
     const scheduler = createFailureRetryScheduler({
       enqueue,
-      intervalMs: 300000
+      intervalMs: 300000,
+      nonAutoRetryableFailureCodes: ["STAGED_MATCH_REJECTION_LIMIT_EXCEEDED"]
     });
 
     scheduler.onJobFailed({ jobId: "job-1", autoRetryOnFailure: true });
@@ -63,7 +65,8 @@ describe("createFailureRetryScheduler", () => {
     );
     const scheduler = createFailureRetryScheduler({
       enqueue,
-      intervalMs: 300000
+      intervalMs: 300000,
+      nonAutoRetryableFailureCodes: ["STAGED_MATCH_REJECTION_LIMIT_EXCEEDED"]
     });
 
     scheduler.onJobFailed({ jobId: "job-1", autoRetryOnFailure: true });
@@ -73,6 +76,49 @@ describe("createFailureRetryScheduler", () => {
     await vi.runAllTimersAsync();
 
     expect(enqueue).toHaveBeenCalledTimes(1);
+    expect(scheduler.hasScheduledRetry("job-1")).toBe(false);
+  });
+
+  it("does not schedule a deterministic staged-card match rejection failure", async () => {
+    vi.useFakeTimers();
+    const enqueue = vi.fn().mockResolvedValue("accepted");
+    const scheduler = createFailureRetryScheduler({
+      enqueue,
+      intervalMs: 300000,
+      nonAutoRetryableFailureCodes: ["STAGED_MATCH_REJECTION_LIMIT_EXCEEDED"]
+    });
+
+    scheduler.onJobFailed({
+      jobId: "job-1",
+      autoRetryOnFailure: true,
+      failureCode: "STAGED_MATCH_REJECTION_LIMIT_EXCEEDED"
+    });
+    await vi.advanceTimersByTimeAsync(300000);
+
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(scheduler.hasScheduledRetry("job-1")).toBe(false);
+  });
+
+  it("cancels an existing retry timer when the latest failure is not retryable", async () => {
+    vi.useFakeTimers();
+    const enqueue = vi.fn().mockResolvedValue("accepted");
+    const scheduler = createFailureRetryScheduler({
+      enqueue,
+      intervalMs: 300000,
+      nonAutoRetryableFailureCodes: ["STAGED_MATCH_REJECTION_LIMIT_EXCEEDED"]
+    });
+
+    scheduler.onJobFailed({ jobId: "job-1", autoRetryOnFailure: true });
+    expect(scheduler.hasScheduledRetry("job-1")).toBe(true);
+
+    scheduler.onJobFailed({
+      jobId: "job-1",
+      autoRetryOnFailure: true,
+      failureCode: "STAGED_MATCH_REJECTION_LIMIT_EXCEEDED"
+    });
+    await vi.advanceTimersByTimeAsync(300000);
+
+    expect(enqueue).not.toHaveBeenCalled();
     expect(scheduler.hasScheduledRetry("job-1")).toBe(false);
   });
 });

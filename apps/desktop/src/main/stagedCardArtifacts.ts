@@ -121,6 +121,12 @@ export interface StagedCardCandidateProcessingState {
   /** Wrong targets rejected by merge review; later match rounds must not see them again. */
   rejectedCardIds?: string[];
   matchRejectionCount?: number;
+  /**
+   * Number of bounded compatibility recoveries applied to an old rejection-limit
+   * checkpoint.  Persisting this prevents an outer job retry from reopening the
+   * same deterministic semantic failure forever.
+   */
+  matchRejectionLimitRecoveryCount?: number;
   /** Match-input identity, persisted so an active candidate cannot silently switch retrieval policy. */
   retrievalPolicyHash?: string;
   matchIndexSource?: "full_index" | "retrieved_pool";
@@ -357,6 +363,17 @@ function assertState(value: unknown): asserts value is StagedCardProcessingState
       throw new StagedCardArtifactError(
         "STAGED_CARD_ARTIFACT_CORRUPTED",
         "staged card state contains an invalid match rejection count"
+      );
+    }
+    if (
+      candidate.matchRejectionLimitRecoveryCount !== undefined &&
+      (typeof candidate.matchRejectionLimitRecoveryCount !== "number" ||
+        !Number.isSafeInteger(candidate.matchRejectionLimitRecoveryCount) ||
+        candidate.matchRejectionLimitRecoveryCount < 0)
+    ) {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_ARTIFACT_CORRUPTED",
+        "staged card state contains an invalid match rejection-limit recovery count"
       );
     }
     if (candidate.createdCandidateCardId !== undefined && !isNonEmptyString(candidate.createdCandidateCardId)) {
@@ -979,6 +996,92 @@ export function resumeFailedStagedCardCandidate(
   candidate.status = candidate.resumeStatus;
   candidate.failure = undefined;
   candidate.resumeStatus = undefined;
+  next.updatedAt = updatedAt;
+  return next;
+}
+
+/**
+ * Reopens one legacy rejection-limit checkpoint after the matching contract has
+ * changed.  Only explicitly supplied identity-equivalent cards become visible
+ * again; the last uncommitted matching set is instead added to the exclusions.
+ * The optional persisted counter makes this a one-shot compatibility recovery.
+ */
+export function recoverStagedCardMatchRejectionLimit(
+  state: StagedCardProcessingState,
+  candidateId: string,
+  retryCardIds: readonly string[],
+  updatedAt = new Date().toISOString()
+): StagedCardProcessingState {
+  assertState(state);
+  const next = clone(state);
+  const candidate = next.candidates.find((item) => item.candidateId === candidateId);
+  if (
+    !candidate ||
+    candidate.status !== "failed" ||
+    candidate.failure?.code !== "STAGED_MATCH_REJECTION_LIMIT_EXCEEDED" ||
+    (candidate.resumeStatus !== "merging_whole_card" &&
+      candidate.resumeStatus !== "batching_fields" &&
+      candidate.resumeStatus !== "merging_field_batch")
+  ) {
+    throw new StagedCardArtifactError(
+      "STAGED_CARD_STATE_TRANSITION_INVALID",
+      "only a rejection-limit failure at an uncommitted merge point can be recovered"
+    );
+  }
+  if ((candidate.matchRejectionLimitRecoveryCount ?? 0) >= 1) {
+    throw new StagedCardArtifactError(
+      "STAGED_CARD_STATE_TRANSITION_INVALID",
+      "a rejection-limit checkpoint can only be recovered once"
+    );
+  }
+  assertDistinctNonEmptyStrings(retryCardIds, "retry card IDs must be unique");
+  const previousCandidates = new Set([
+    ...(candidate.rejectedCardIds ?? []),
+    ...(candidate.matchedCardIds ?? [])
+  ]);
+  if (retryCardIds.length === 0 || !retryCardIds.every((cardId) => previousCandidates.has(cardId))) {
+    throw new StagedCardArtifactError(
+      "STAGED_CARD_STATE_TRANSITION_INVALID",
+      "recovery requires at least one previously considered identity-equivalent card"
+    );
+  }
+  if (
+    candidate.createdCandidateCardId !== undefined ||
+    candidate.resultingReportHash !== undefined ||
+    candidate.fieldBatches?.some(
+      (batch) => batch.status === "completed" || (batch.changedFieldIds?.length ?? 0) > 0
+    )
+  ) {
+    throw new StagedCardArtifactError(
+      "STAGED_CARD_STATE_TRANSITION_INVALID",
+      "a rejection-limit checkpoint cannot be recovered after a report write"
+    );
+  }
+
+  const retry = new Set(retryCardIds);
+  candidate.rejectedCardIds = [
+    ...new Set([
+      ...(candidate.rejectedCardIds ?? []),
+      ...(candidate.matchedCardIds ?? [])
+    ])
+  ].filter((cardId) => !retry.has(cardId));
+  candidate.matchRejectionCount = 0;
+  candidate.matchRejectionLimitRecoveryCount =
+    (candidate.matchRejectionLimitRecoveryCount ?? 0) + 1;
+  candidate.status = "pending_match";
+  delete candidate.lastSuccessfulStage;
+  delete candidate.resumeStatus;
+  delete candidate.matchedCardIds;
+  delete candidate.createCandidateCard;
+  delete candidate.createdCandidateCardId;
+  delete candidate.retrievalPolicyHash;
+  delete candidate.matchIndexSource;
+  delete candidate.mergeMode;
+  delete candidate.fieldManifest;
+  delete candidate.fieldBatchPlan;
+  delete candidate.fieldBatches;
+  delete candidate.resultingReportHash;
+  delete candidate.failure;
   next.updatedAt = updatedAt;
   return next;
 }

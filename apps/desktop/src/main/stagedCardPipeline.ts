@@ -13,6 +13,7 @@ import {
   type StagedCardCandidate
 } from "@novel-extractor/extraction";
 import type { ChatCompletionMessage, ToolChoice } from "@novel-extractor/llm";
+import { normalizeName } from "@novel-extractor/retrieval";
 import {
   applyWholeCardChanges,
   buildReportFieldManifest,
@@ -35,6 +36,7 @@ import {
   createInitialStagedCardProcessingState,
   createStagedCardArtifactStore,
   getNextPendingFieldBatch,
+  recoverStagedCardMatchRejectionLimit,
   rejectStagedCardMatch,
   resumeFailedStagedCardCandidate,
   transitionStagedCardCandidate,
@@ -356,6 +358,20 @@ interface MergeMatchRejection {
   reason: string;
 }
 
+function normalizedPrimaryCardName(cardName: string): string {
+  return normalizeName(cardName.replace(/[（(【\[].*$/u, ""));
+}
+
+function exactNameMatchedCardIds(
+  candidate: StagedCardCandidate,
+  matchedCards: readonly Pick<ReportCard, "cardId" | "cardName">[]
+): string[] {
+  const candidateName = normalizedPrimaryCardName(candidate.cardName);
+  return matchedCards
+    .filter((card) => normalizedPrimaryCardName(card.cardName) === candidateName)
+    .map((card) => card.cardId);
+}
+
 type MergeDecisionResult = MergeToolResult | MergeMatchRejection;
 
 function assertMatchRejectionLimit(
@@ -507,6 +523,7 @@ function boundaryProfile(input: StagedCardPipelineInput): ReportCardBoundaryProf
 function rulesSemanticHash(input: StagedCardPipelineInput): string {
   const {
     modelInteractionMaxChars: _capacityOnly,
+    wholeCardMergeMaxChars: _wholeCardCapacityOnly,
     cardRetrieval: _retrievalOnly,
     ...semanticDefaults
   } = input.defaults;
@@ -1795,7 +1812,7 @@ async function matchCandidate(
           rules: [
             "new 的 matchedCardIds 必须为空数组。",
             "matched 或 uncertain 的 matchedCardIds 必须至少包含一个 indexCards 中真实存在且不重复的 cardId。",
-            "createCandidateCard 必须是布尔值；候选自身是独立新卡且同时影响旧卡时应为 true。",
+            "createCandidateCard 只表示是否另建候选自身；matchedCardIds 仍必须是同一实体/同一正式卡身份，单纯关系或影响不能进入匹配。",
             "reason 必须是非空字符串。"
           ]
         }
@@ -2026,11 +2043,13 @@ async function executeMergeDecisionWithCorrection(input: {
   initialContext: StagedStageContext;
   scope: ReportCardChangeExecutionScope;
   allowMatchRejection: boolean;
+  exactNameCardIds?: readonly string[];
   usage?: StagedCardPipelineResult["usage"];
 }): Promise<MergeDecisionResult> {
   let context = input.initialContext;
   const maxAttempts = input.pipeline.defaults.maxStructuredCorrectionRounds + 1;
   const fallbackState: StagedRetryModelFallbackState = { switchCount: 0 };
+  const confirmedExactNameRejections = new Set<string>();
 
   const trySwitchModel = async (errorCode: string, errorMessage: string): Promise<boolean> => {
     return trySwitchModelAfterRetryExhaustion({
@@ -2093,6 +2112,21 @@ async function executeMergeDecisionWithCorrection(input: {
           allowMatchRejection: input.allowMatchRejection
         });
         if (rejection) {
+          const exactNameRejections = rejection.rejectedCardIds
+            .filter((cardId) => input.exactNameCardIds?.includes(cardId))
+            .sort();
+          if (exactNameRejections.length > 0) {
+            const confirmationKey = exactNameRejections.join("\u0000");
+            if (!confirmedExactNameRejections.has(confirmationKey)) {
+              confirmedExactNameRejections.add(confirmationKey);
+              throw new ToolExecutionError(
+                "同名正式卡的拒绝需要再次确认：候选卡名与这些目标卡的主标题规范化后完全相同。请以候选标题、摘要和整卡正文确定核心对象，不要因局部地点、子对象、关联对象或某组细节改变候选的核心身份；只有确认它们确为同名异物时，才再次拒绝相同 cardId。",
+                "INVALID_ARGUMENTS",
+                undefined,
+                true
+              );
+            }
+          }
           return rejection;
         }
         return await executeMergeTool(input.pipeline, toolCall, input.scope);
@@ -2637,6 +2671,7 @@ async function mergeWholeCard(input: {
     initialContext: context,
     scope,
     allowMatchRejection: true,
+    exactNameCardIds: exactNameMatchedCardIds(input.candidate, matched),
     usage: input.usage
   });
   if ("outcome" in toolResult) {
@@ -2975,6 +3010,7 @@ async function mergeFieldBatches(input: {
       initialContext: context,
       scope,
       allowMatchRejection: !changed,
+      exactNameCardIds: exactNameMatchedCardIds(input.candidate, matched),
       usage: input.usage
     });
     if ("outcome" in toolResult) {
@@ -3076,7 +3112,10 @@ function selectMergeMode(
   const prepared = withResolvedInteractionBudget(input, decorateContext(input, context));
   const decision = decideMergeContextMode({
     wholeCardInteractionChars: prepared.manifest.interactionChars,
-    maxInteractionChars: resolvedInteractionTotalBudgetChars(input, prepared)
+    maxInteractionChars: Math.min(
+      resolvedInteractionTotalBudgetChars(input, prepared),
+      input.defaults.wholeCardMergeMaxChars
+    )
   });
   return decision.mode;
 }
@@ -3210,6 +3249,51 @@ async function loadIndexForPipelineStart(
   return (await ensureIndex(input, usage)).index;
 }
 
+async function tryRecoverLegacyMatchRejectionLimit(input: {
+  pipeline: StagedCardPipelineInput;
+  state: StagedCardProcessingState;
+  candidate: StagedCardCandidate;
+  index: ReportCardIndex;
+}): Promise<StagedCardProcessingState | undefined> {
+  const saved = input.state.candidates.find(
+    (candidate) => candidate.candidateId === input.candidate.candidateId
+  );
+  if (
+    saved?.status !== "failed" ||
+    saved.failure?.code !== "STAGED_MATCH_REJECTION_LIMIT_EXCEEDED" ||
+    (saved.matchRejectionLimitRecoveryCount ?? 0) >= 1 ||
+    saved.createdCandidateCardId !== undefined ||
+    saved.resultingReportHash !== undefined ||
+    saved.fieldBatches?.some(
+      (batch) => batch.status === "completed" || (batch.changedFieldIds?.length ?? 0) > 0
+    )
+  ) {
+    return undefined;
+  }
+  if (await artifactStore(input.pipeline).loadMergeReceipt(artifactKey(input.pipeline))) {
+    return undefined;
+  }
+  const candidateName = normalizedPrimaryCardName(input.candidate.cardName);
+  const previouslyConsidered = new Set([
+    ...(saved.rejectedCardIds ?? []),
+    ...(saved.matchedCardIds ?? [])
+  ]);
+  const retryCardIds = input.index.cards
+    .filter(
+      (card) =>
+        previouslyConsidered.has(card.cardId) &&
+        normalizedPrimaryCardName(card.cardName) === candidateName
+    )
+    .map((card) => card.cardId);
+  if (retryCardIds.length === 0) return undefined;
+  return recoverStagedCardMatchRejectionLimit(
+    input.state,
+    input.candidate.candidateId,
+    retryCardIds,
+    input.pipeline.now()
+  );
+}
+
 export async function runStagedCardPipeline(
   input: StagedCardPipelineInput
 ): Promise<StagedCardPipelineResult> {
@@ -3237,6 +3321,17 @@ export async function runStagedCardPipeline(
           current.status === "skipped_sensitive"
         ) break;
         if (current.status === "failed") {
+          const recovered = await tryRecoverLegacyMatchRejectionLimit({
+            pipeline: input,
+            state,
+            candidate,
+            index
+          });
+          if (recovered) {
+            state = recovered;
+            await store.saveState(state);
+            continue;
+          }
           state = resumeFailedStagedCardCandidate(state, candidate.candidateId, input.now());
           await store.saveState(state);
           continue;

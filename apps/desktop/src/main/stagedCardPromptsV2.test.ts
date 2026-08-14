@@ -158,6 +158,9 @@ describe("staged card v2 prompt contract", () => {
     expectFullTemplateOnlyInSystem(whole, templateFullText);
     expectFullTemplateOnlyInSystem(field, templateFullText);
     expect(system(whole)).not.toBe(system(field));
+    expect(system(whole)).toContain("同一实体、同一正式卡身份");
+    expect(system(whole)).toContain("单纯关系卡不是合法合并目标");
+    expect(system(field)).toContain("单纯关系卡不是合法合并目标");
     expect(whole.manifest.systemPromptHash).not.toBe(field.manifest.systemPromptHash);
     expect(JSON.stringify(userPayload(whole))).not.toContain("card-hash-internal");
     expect(JSON.stringify(userPayload(field))).not.toContain("internal-field-hash");
@@ -281,6 +284,10 @@ describe("staged card v2 prompt contract", () => {
         summaryTargetChars: 80
       })
     ];
+
+    const matchBody = JSON.stringify(contexts[2]?.messages);
+    expect(matchBody).toContain("matchedCardIds 只允许同一实体/同一正式卡身份");
+    expect(matchBody).toContain("交易、因果等关系不得作为匹配");
 
     expect(contexts.map((context) => context.manifest.promptKind)).toEqual([
       "index_bootstrap",

@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { getDefaultConfig } from "@novel-extractor/config";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Book, ReportAsset } from "@novel-extractor/domain";
 import type { BookUploadResultDto } from "../shared/ipcTypes";
 import { createFileProjectRuntimeStore, type ProjectRuntimeJobRecord } from "./projectRuntimeStore";
@@ -172,6 +172,93 @@ describe("project runtime store", () => {
       estimatedTotalMs: 180000
     });
     expect(secondLoad.jobs[0].usage?.totalTokens).toBe(100);
+  });
+
+  it("serializes concurrent mutations so an older snapshot cannot overwrite newer state", async () => {
+    const store = createFileProjectRuntimeStore({ projectRoot: tempRoot });
+    const { book, upload } = createBookRecord();
+    const report: ReportAsset = {
+      id: "report-1",
+      bookId: book.id,
+      fileName: "角色分析.md",
+      displayName: "角色分析",
+      reportKind: "template-output",
+      relativePath: "assets/books/book-1/reports/角色分析.md",
+      byteSize: 128,
+      createdAt: fixedNow,
+      updatedAt: fixedNow
+    };
+    const originalWriteFile = fs.writeFile.bind(fs);
+    let activeWrites = 0;
+    let maxActiveWrites = 0;
+    const writeSpy = vi.spyOn(fs, "writeFile").mockImplementation(async (...args) => {
+      activeWrites += 1;
+      maxActiveWrites = Math.max(maxActiveWrites, activeWrites);
+      await new Promise<void>((resolve) => setTimeout(resolve, 5));
+      try {
+        return await originalWriteFile(...args);
+      } finally {
+        activeWrites -= 1;
+      }
+    });
+
+    try {
+      await Promise.all([
+        store.saveUploadedBook({ book, upload }),
+        store.saveJob(createRunningJob()),
+        store.saveReport({ report, path: path.join(tempRoot, report.relativePath) })
+      ]);
+    } finally {
+      writeSpy.mockRestore();
+    }
+
+    expect(maxActiveWrites).toBe(1);
+    const reopened = createFileProjectRuntimeStore({ projectRoot: tempRoot });
+    await expect(reopened.load()).resolves.toMatchObject({
+      books: [{ book: { id: book.id } }],
+      jobs: [{ id: "job-1" }],
+      reports: [{ id: report.id }],
+      reportPathById: { [report.id]: path.join(tempRoot, report.relativePath) }
+    });
+  });
+
+  it("deletes report records and paths for only the selected book", async () => {
+    const store = createFileProjectRuntimeStore({ projectRoot: tempRoot });
+    const reports: ReportAsset[] = [
+      {
+        id: "report-1",
+        bookId: "book-1",
+        fileName: "丹药分析.md",
+        displayName: "丹药分析",
+        reportKind: "template-output",
+        relativePath: "assets/books/book-1/reports/丹药分析.md",
+        byteSize: 128,
+        createdAt: fixedNow,
+        updatedAt: fixedNow
+      },
+      {
+        id: "report-2",
+        bookId: "book-2",
+        fileName: "人物分析.md",
+        displayName: "人物分析",
+        reportKind: "template-output",
+        relativePath: "assets/books/book-2/reports/人物分析.md",
+        byteSize: 256,
+        createdAt: fixedNow,
+        updatedAt: fixedNow
+      }
+    ];
+    for (const report of reports) {
+      await store.saveReport({ report, path: path.join(tempRoot, report.relativePath) });
+    }
+
+    await expect(store.deleteReportsForBook("book-1")).resolves.toBe(1);
+    const state = await store.load();
+
+    expect(state.reports).toEqual([reports[1]]);
+    expect(state.reportPathById).toEqual({
+      "report-2": path.join(tempRoot, reports[1].relativePath)
+    });
   });
 
   it("keeps loading legacy jobs without structured progress or timing records", async () => {
@@ -461,6 +548,26 @@ describe("project runtime store", () => {
       books: [],
       jobs: [],
       reports: []
+    });
+  });
+
+  it("persists structured failure codes for retry classification", async () => {
+    const store = createFileProjectRuntimeStore({ projectRoot: tempRoot });
+    await store.saveJob({
+      ...createRunningJob(),
+      status: "failed",
+      progressText: "任务失败",
+      failureReason: "candidate candidate-0004 exceeded the rejection limit",
+      failureCode: "STAGED_MATCH_REJECTION_LIMIT_EXCEEDED"
+    });
+
+    await expect(store.load()).resolves.toMatchObject({
+      jobs: [
+        {
+          status: "failed",
+          failureCode: "STAGED_MATCH_REJECTION_LIMIT_EXCEEDED"
+        }
+      ]
     });
   });
 });

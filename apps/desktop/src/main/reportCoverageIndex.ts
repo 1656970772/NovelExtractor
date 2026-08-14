@@ -23,6 +23,7 @@ export interface ReportCoverageRecord extends ReportCoverageTarget {
 export interface ReportCoverageIndexStore {
   isCovered(target: ReportCoverageTarget): boolean;
   recordCovered(record: ReportCoverageRecord): void;
+  deleteRecordsForBook(bookId: string): number;
   records(): ReportCoverageRecord[];
   save(): Promise<void>;
 }
@@ -110,6 +111,7 @@ function createStore(
   corruptionStrategy: CoverageIndexCorruptionStrategy
 ): ReportCoverageIndexStore {
   const recordsByKey = new Map(records.map((record) => [toCoverageKey(record), record]));
+  const deletedBookIds = new Set<string>();
 
   return {
     isCovered(target) {
@@ -117,6 +119,17 @@ function createStore(
     },
     recordCovered(record) {
       recordsByKey.set(toCoverageKey(record), { ...record });
+    },
+    deleteRecordsForBook(bookId) {
+      let deletedCount = 0;
+      for (const [key, record] of recordsByKey) {
+        if (record.bookId === bookId) {
+          recordsByKey.delete(key);
+          deletedCount += 1;
+        }
+      }
+      deletedBookIds.add(bookId);
+      return deletedCount;
     },
     records() {
       return [...recordsByKey.values()].sort((left, right) =>
@@ -126,10 +139,9 @@ function createStore(
     async save() {
       await runWithSaveLock(indexPath, async () => {
         const mergedRecordsByKey = new Map(
-          (await readCoverageRecordsForSave(indexPath, corruptionStrategy)).map((record) => [
-            toCoverageKey(record),
-            record
-          ])
+          (await readCoverageRecordsForSave(indexPath, corruptionStrategy))
+            .filter((record) => !deletedBookIds.has(record.bookId))
+            .map((record) => [toCoverageKey(record), record])
         );
         for (const record of recordsByKey.values()) {
           mergedRecordsByKey.set(toCoverageKey(record), record);
@@ -150,6 +162,7 @@ function createStore(
         await fs.mkdir(path.dirname(indexPath), { recursive: true });
         await fs.writeFile(tempPath, `${JSON.stringify(nextIndex, null, 2)}\n`, "utf8");
         await fs.rename(tempPath, indexPath);
+        deletedBookIds.clear();
       });
     }
   };

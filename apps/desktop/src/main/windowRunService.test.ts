@@ -10,6 +10,7 @@ import { hashReportContent, parseReportCards } from "@novel-extractor/tools";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMemoryCredentialStore } from "./credentials";
 import { createMiniMaxTokenPlanWaitGate } from "./minimaxTokenPlanWaitGate";
+import { StagedCardPipelineError } from "./stagedCardPipeline";
 import { createTaskTextLogger } from "./taskTextLogger";
 import { createWindowRunService } from "./windowRunService";
 import { toReportCardIndexIdentity } from "./templateBatchArtifacts";
@@ -127,15 +128,9 @@ describe("window run coverage context", () => {
         到: expect.stringContaining("DeepSeek / deepseek-chat")
       })
     );
-    expect(onModelCandidateChanged).toHaveBeenCalledWith({
-      jobId: "job-1",
-      candidate: {
-        providerConfigId: "deepseek-provider",
-        providerDisplayName: "DeepSeek",
-        modelId: "deepseek-chat",
-        modelDisplayName: "deepseek-chat"
-      }
-    });
+    expect(
+      onModelCandidateChanged.mock.calls.map(([event]) => event.candidate.modelId)
+    ).toEqual(["deepseek-chat", "minimax-chat"]);
   }, 20000);
 
   it("tries every enabled configured model after sensitive-input rejections", async () => {
@@ -243,7 +238,7 @@ describe("window run coverage context", () => {
         到: expect.stringContaining("备用供应商 / model-second")
       })
     );
-    expect(onModelCandidateChanged).toHaveBeenCalledTimes(2);
+    expect(onModelCandidateChanged).toHaveBeenCalledTimes(3);
     expect(onModelCandidateChanged).toHaveBeenCalledWith({
       jobId: "job-1",
       candidate: expect.objectContaining({
@@ -403,7 +398,7 @@ describe("window run coverage context", () => {
         { url: "https://provider-b.local/v1/chat/completions", model: "model-b" }
       ]);
     }
-    expect(onModelCandidateChanged).toHaveBeenCalledTimes(2);
+    expect(onModelCandidateChanged).toHaveBeenCalledTimes(4);
     expect(append).toHaveBeenCalledWith(
       ["上下文", "模型切换"],
       expect.objectContaining({ 批次ID: "batch-0001" })
@@ -1821,10 +1816,71 @@ describe("window run parallel template batches", () => {
     ]);
   });
 
+  it("preserves a typed staged pipeline failure code in the runtime result and state", async () => {
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-staged-failure-code-"));
+    scratchDirs.push(projectRoot);
+    await writeSingleWindowText(projectRoot);
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+    const apiKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-1",
+      apiKey: "sk-test"
+    });
+    const runtimeStates: JobRuntimeState[] = [];
+    const service = createWindowRunService({
+      clock: { now: () => "2026-08-08T00:00:00.000Z" },
+      credentialStore,
+      fetch: vi.fn(async () => {
+        throw new Error("legacy chat client must not be called for staged-card-v1");
+      }),
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      onRuntimeState: async (state) => {
+        runtimeStates.push(state);
+      },
+      providerStore: createProviderStore(createProviderConfig(apiKeyRef)),
+      registerReport: () => {},
+      taskLogger: { append: vi.fn(async () => {}), setSecrets: vi.fn() } as any,
+      runStagedCardPipeline: async () => {
+        throw new StagedCardPipelineError(
+          "STAGED_MATCH_REJECTION_LIMIT_EXCEEDED",
+          "candidate candidate-0004 exceeded the rejection limit"
+        );
+      }
+    });
+
+    const result = await service.runJobWindows({
+      artifacts: createWindowArtifacts({
+        projectRoot,
+        templates: [createTemplate({ id: "template-1", name: "人物", fileName: "人物.md" })]
+      }),
+      job: {
+        ...createWindowRunJob({ templateIds: ["template-1"] }),
+        flowVersion: "staged-card-v1"
+      }
+    });
+
+    expect(result).toMatchObject({
+      ok: false,
+      error: {
+        code: "job_failed",
+        failureCode: "STAGED_MATCH_REJECTION_LIMIT_EXCEEDED"
+      }
+    });
+    expect(runtimeStates.at(-1)).toMatchObject({
+      status: "failed",
+      failureCode: "STAGED_MATCH_REJECTION_LIMIT_EXCEEDED"
+    });
+  });
+
   it("exposes the shared model fallback bridge to exhausted staged retry policies", async () => {
     const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-staged-retry-fallback-"));
     scratchDirs.push(projectRoot);
     await writeSingleWindowText(projectRoot);
+    await fs.writeFile(
+      path.join(projectRoot, "runs", "job-1", "windows", "window-0002.txt"),
+      "第二章\n\n主角继续整理旧资料。",
+      "utf8"
+    );
     const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
     const primaryKeyRef = credentialStore.saveApiKey({
       providerConfigId: "primary-provider",
@@ -1837,6 +1893,7 @@ describe("window run parallel template batches", () => {
     const requestUrls: string[] = [];
     const append = vi.fn(async () => {});
     const onModelCandidateChanged = vi.fn();
+    let stagedRunCount = 0;
     const service = createWindowRunService({
       clock: { now: () => "2026-08-08T00:00:00.000Z" },
       credentialStore,
@@ -1868,23 +1925,26 @@ describe("window run parallel template batches", () => {
       registerReport: () => {},
       taskLogger: { append, setSecrets: vi.fn() } as any,
       runStagedCardPipeline: async (input) => {
-        const fallbackSession = input.retryModelFallback?.createSession();
-        expect(fallbackSession?.maxSwitchesPerRetrySequence).toBeGreaterThan(0);
-        await expect(
-          fallbackSession?.switchModel({
-            retryPolicy: "merge_tool_correction",
-            stage: "merge",
-            attempts: 4,
-            candidateId: "candidate-1",
-            mergeMode: "whole_card",
-            errorCode: "INVALID_CARD_CONTENT",
-            errorMessage: "INVALID_CARD_TITLE"
-          })
-        ).resolves.toBe(true);
+        stagedRunCount += 1;
+        if (stagedRunCount === 1) {
+          const fallbackSession = input.retryModelFallback?.createSession();
+          expect(fallbackSession?.maxSwitchesPerRetrySequence).toBeGreaterThan(0);
+          await expect(
+            fallbackSession?.switchModel({
+              retryPolicy: "merge_tool_correction",
+              stage: "merge",
+              attempts: 3,
+              candidateId: "candidate-1",
+              mergeMode: "whole_card",
+              errorCode: "INVALID_CARD_CONTENT",
+              errorMessage: "INVALID_CARD_TITLE"
+            })
+          ).resolves.toBe(true);
+        }
         await input.model.complete({
           stage: "extract",
           context: {
-            messages: [{ role: "user", content: "fallback probe" }],
+            messages: [{ role: "user", content: `model probe ${stagedRunCount}` }],
             manifest: {
               stage: "extract",
               inputChars: 14,
@@ -1905,7 +1965,8 @@ describe("window run parallel template batches", () => {
     const result = await service.runJobWindows({
       artifacts: createWindowArtifacts({
         projectRoot,
-        templates: [createTemplate({ id: "template-1", name: "人物", fileName: "人物.md" })]
+        templates: [createTemplate({ id: "template-1", name: "人物", fileName: "人物.md" })],
+        windowCount: 2
       }),
       job: {
         ...createWindowRunJob({
@@ -1919,7 +1980,10 @@ describe("window run parallel template batches", () => {
     });
 
     expect(result.ok).toBe(true);
-    expect(requestUrls).toEqual(["https://fallback.local/v1/chat/completions"]);
+    expect(requestUrls).toEqual([
+      "https://fallback.local/v1/chat/completions",
+      "https://primary.local/v1/chat/completions"
+    ]);
     expect(append).toHaveBeenCalledWith(
       ["上下文", "模型切换"],
       expect.objectContaining({
@@ -1935,6 +1999,17 @@ describe("window run parallel template batches", () => {
         modelId: "fallback-model"
       })
     });
+    expect(
+      onModelCandidateChanged.mock.calls.map(([event]) => event.candidate.modelId)
+    ).toEqual(["fallback-model", "primary-model"]);
+    expect(append).toHaveBeenCalledWith(
+      ["上下文", "模型切换"],
+      expect.objectContaining({
+        原因: "window_scope_ended",
+        从: expect.stringContaining("Fallback"),
+        到: expect.stringContaining("Primary")
+      })
+    );
   });
 
   it("skips unavailable candidates and keeps searching when a selected fallback reports exhausted quota", async () => {
@@ -2024,7 +2099,7 @@ describe("window run parallel template batches", () => {
           session.switchModel({
             retryPolicy: "structured_response_correction",
             stage: "extract",
-            attempts: 4,
+            attempts: 3,
             errorCode: "STAGED_RESPONSE_REPAIR_EXHAUSTED",
             errorMessage: "invalid JSON"
           })
@@ -2859,6 +2934,8 @@ describe("window run parallel template batches", () => {
     const releaseFirstMatch = createDeferred();
     let extractionRequestCount = 0;
     let matchRequestCount = 0;
+    const immediateUsageStates: JobRuntimeState[] = [];
+    const completedWindowUsages: Array<JobRuntimeState["usage"]> = [];
     const fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
       const system = String(messagesOf(body).find((message) => message.role === "system")?.content ?? "");
@@ -2932,7 +3009,16 @@ describe("window run parallel template batches", () => {
       fetch,
       findExistingReport: () => undefined,
       idGenerator: { createId: (prefix: string) => `${prefix}-1` },
-      onRuntimeState: async () => {},
+      onRuntimeCreated: ({ runtime }) => {
+        runtime.events.subscribe((event) => {
+          if (event.type === "job.window.completed") {
+            completedWindowUsages.push(event.payload.usage as JobRuntimeState["usage"]);
+          }
+        });
+      },
+      onRuntimeState: async (state) => {
+        immediateUsageStates.push(structuredClone(state));
+      },
       providerStore: createProviderStore(createProviderConfig(apiKeyRef)),
       registerReport: () => {},
       taskLogger: { append: vi.fn(async () => {}), setSecrets: vi.fn() } as any
@@ -2955,12 +3041,33 @@ describe("window run parallel template batches", () => {
     releaseExtractions.resolve();
     await firstMatchEntered.promise;
     await new Promise<void>((resolve) => setTimeout(resolve, 25));
+    expect(immediateUsageStates.at(-1)?.usage).toMatchObject({
+      inputTokens: 22,
+      outputTokens: 14,
+      totalTokens: 36
+    });
     const matchRequestsBeforeFirstTransactionCompletes = matchRequestCount;
     releaseFirstMatch.resolve();
-    await expect(runPromise).resolves.toMatchObject({ ok: true });
+    await expect(runPromise).resolves.toMatchObject({
+      ok: true,
+      state: {
+        usage: {
+          inputTokens: 44,
+          outputTokens: 28,
+          totalTokens: 72
+        }
+      }
+    });
 
     expect(extractionRequestCount).toBe(2);
     expect(matchRequestsBeforeFirstTransactionCompletes).toBe(1);
+    expect(completedWindowUsages).toHaveLength(2);
+    expect(completedWindowUsages).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ totalTokens: 36 }),
+        expect.objectContaining({ totalTokens: 36 })
+      ])
+    );
     const indexRoot = path.join(projectRoot, "metadata", "card-index", "book-1");
     const reportIdentity = toReportCardIndexIdentity(
       "assets/books/book-1/reports/同一报告.md",

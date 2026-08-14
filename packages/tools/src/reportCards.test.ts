@@ -128,6 +128,112 @@ describe("reportCards", () => {
     }
   });
 
+  it("整卡写入可安全恢复一层字面量换行", () => {
+    const content = "### 甲\n\n- 状态：旧甲\n";
+    const card = requireCard(parseReportCards({ content, reportRelativePath: "reports/角色报告.md" }).cards, "甲");
+
+    const result = applyWholeCardChanges({
+      content,
+      reportRelativePath: "reports/角色报告.md",
+      expectedReportHash: hashReportContent(content),
+      matchedCardIds: [card.cardId],
+      changes: [
+        {
+          operation: "replace_card",
+          targetCardId: card.cardId,
+          expectedCardHash: card.cardHash,
+          content: "### 甲\\n\\n- 状态：新甲"
+        }
+      ]
+    });
+
+    expect(result).toMatchObject({ ok: true, changed: true });
+    if (result.ok) {
+      expect(result.content).toBe("### 甲\n\n- 状态：新甲\n");
+    }
+
+    const added = applyWholeCardChanges({
+      content,
+      reportRelativePath: "reports/角色报告.md",
+      expectedReportHash: hashReportContent(content),
+      matchedCardIds: [],
+      changes: [{ operation: "add_card", cardName: "乙", content: "### 乙\\n\\n- 状态：新增" }]
+    });
+    expect(added).toMatchObject({ ok: true, changed: true });
+    if (added.ok) {
+      expect(added.content).toContain("### 乙\n\n- 状态：新增\n");
+    }
+  });
+
+  it("整卡写入不会用字面量换行恢复错误标题", () => {
+    const content = "### 甲\n\n- 状态：旧甲\n";
+    const card = requireCard(parseReportCards({ content, reportRelativePath: "reports/角色报告.md" }).cards, "甲");
+    const result = applyWholeCardChanges({
+      content,
+      reportRelativePath: "reports/角色报告.md",
+      expectedReportHash: hashReportContent(content),
+      matchedCardIds: [card.cardId],
+      changes: [
+        {
+          operation: "replace_card",
+          targetCardId: card.cardId,
+          expectedCardHash: card.cardHash,
+          content: "### 乙\\n\\n- 状态：不应写入"
+        }
+      ]
+    });
+
+    expect(result).toMatchObject({ ok: false, changed: false, code: "INVALID_CARD_TITLE", content });
+  });
+
+  it.each([
+    ["多卡", "### 甲\\n\\n- 状态：新甲\\n\\n### 乙\\n\\n- 状态：新增"],
+    ["卡外正文", "前言\\n\\n### 甲\\n\\n- 状态：新甲"]
+  ])("整卡写入不会恢复含%s的字面量换行内容", (_label, escapedContent) => {
+    const content = "### 甲\n\n- 状态：旧甲\n";
+    const card = requireCard(parseReportCards({ content, reportRelativePath: "reports/角色报告.md" }).cards, "甲");
+    const result = applyWholeCardChanges({
+      content,
+      reportRelativePath: "reports/角色报告.md",
+      expectedReportHash: hashReportContent(content),
+      matchedCardIds: [card.cardId],
+      changes: [
+        {
+          operation: "replace_card",
+          targetCardId: card.cardId,
+          expectedCardHash: card.cardHash,
+          content: escapedContent
+        }
+      ]
+    });
+
+    expect(result).toMatchObject({ ok: false, changed: false, content });
+  });
+
+  it("整卡写入不会改写已合法内容中的字面量换行", () => {
+    const content = "### 甲\n\n- 状态：旧甲\n";
+    const card = requireCard(parseReportCards({ content, reportRelativePath: "reports/角色报告.md" }).cards, "甲");
+    const result = applyWholeCardChanges({
+      content,
+      reportRelativePath: "reports/角色报告.md",
+      expectedReportHash: hashReportContent(content),
+      matchedCardIds: [card.cardId],
+      changes: [
+        {
+          operation: "replace_card",
+          targetCardId: card.cardId,
+          expectedCardHash: card.cardHash,
+          content: "### 甲\n\n- 示例：保留字面量 \\n"
+        }
+      ]
+    });
+
+    expect(result).toMatchObject({ ok: true, changed: true });
+    if (result.ok) {
+      expect(result.content).toContain("- 示例：保留字面量 \\n");
+    }
+  });
+
   it("整卡写入在 Hash 冲突或任一标题非法时整批不写", () => {
     const content = "### 甲\n\n- 状态：旧甲\n\n### 乙\n\n- 状态：旧乙\n";
     const parsed = parseReportCards({ content, reportRelativePath: "reports/角色报告.md" });

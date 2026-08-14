@@ -43,6 +43,7 @@ function installDesktopApiMock() {
     fetchProviderModels: vi.fn().mockResolvedValue([]),
     uploadTxt: vi.fn(),
     listReports: vi.fn(),
+    deleteBookReports: vi.fn(),
     previewReport: vi.fn(),
     listTemplates: vi.fn().mockResolvedValue({ templates: defaultTemplates }),
     saveTemplate: vi.fn(),
@@ -1024,6 +1025,53 @@ describe("desktop workbench shell", () => {
 
     expect(await screen.findByRole("alert")).toHaveTextContent("预览失败");
     expect(screen.getByRole("button", { name: /丹药分析/ })).toBeInTheDocument();
+  });
+
+  it("deletes all reports for the selected book and clears the asset view", async () => {
+    const user = userEvent.setup();
+    const api = installDesktopApiMock();
+    api.uploadTxt.mockResolvedValue({
+      bookId: "book-1",
+      displayName: "凡人修仙传",
+      sourceAssetId: "asset-1",
+      sourceTextPath: "assets/books/book-1/source/original.txt",
+      fileName: "凡人修仙传.txt",
+      byteSize: 2048,
+      encoding: "utf-8",
+      chapterCount: 3
+    });
+    api.listReports.mockResolvedValue([
+      {
+        id: "report-1",
+        bookId: "book-1",
+        fileName: "丹药分析.md",
+        displayName: "丹药分析",
+        byteSize: 1024,
+        createdAt: "2026-06-27T00:00:00.000Z",
+        updatedAt: "2026-06-27T00:00:00.000Z"
+      }
+    ]);
+    api.deleteBookReports.mockResolvedValue({ deletedReportCount: 1, deletedFileCount: 1 });
+    render(<App initialState={{ project: { id: "project-a", displayName: "仙途资料" } }} />);
+
+    await user.click(screen.getByRole("button", { name: "提取" }));
+    await user.upload(
+      screen.getByLabelText("选择小说文件"),
+      new File(["第一章 初入仙途"], "凡人修仙传.txt", { type: "text/plain" })
+    );
+    await screen.findByText("凡人修仙传.txt");
+
+    await user.click(screen.getByRole("button", { name: "资源" }));
+    await user.click(screen.getByRole("button", { name: /凡人修仙传/ }));
+    await screen.findByRole("button", { name: /丹药分析/ });
+    await user.click(screen.getByRole("button", { name: "删除全部报告" }));
+    await user.click(screen.getByRole("button", { name: "确认删除" }));
+
+    await waitFor(() => {
+      expect(api.deleteBookReports).toHaveBeenCalledWith({ bookId: "book-1", confirm: true });
+    });
+    expect(await screen.findByText("该书暂无 Markdown 报告")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /丹药分析/ })).not.toBeInTheDocument();
   });
 });
 

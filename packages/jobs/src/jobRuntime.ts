@@ -87,13 +87,14 @@ export interface JobRuntimeState {
   usage: TokenUsage;
   fee: FeeAmount | null;
   failureReason?: string;
+  failureCode?: string;
 }
 
 export type JobRuntimeError =
   | { code: "job_already_running" }
   | { code: "job_not_found" }
   | { code: "invalid_job_state"; currentStatus?: JobRuntimeState["status"] }
-  | { code: "job_failed"; message: string };
+  | { code: "job_failed"; message: string; failureCode?: string };
 
 export type JobRuntimeResult<TValue = JobRuntimeState> = { ok: true; state: TValue } | { ok: false; error: JobRuntimeError };
 
@@ -191,7 +192,8 @@ function cloneState(state: MutableJobRuntimeState): JobRuntimeState {
     executedWindowElapsedMs: state.executedWindowElapsedMs,
     usage: { ...state.usage },
     fee: state.fee ? { ...state.fee } : null,
-    failureReason: state.failureReason
+    failureReason: state.failureReason,
+    failureCode: state.failureCode
   };
 }
 

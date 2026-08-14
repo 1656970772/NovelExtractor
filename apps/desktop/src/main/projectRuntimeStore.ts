@@ -55,6 +55,7 @@ export interface ProjectRuntimeJobRecord {
   usage?: TokenUsage;
   tokenText?: string;
   failureReason?: string;
+  failureCode?: string;
   logFilePath?: string;
   input: CreateJobDto;
   createdAt: string;
@@ -91,6 +92,7 @@ export interface ProjectRuntimeStore {
   saveJob(job: ProjectRuntimeJobRecord): Promise<void>;
   deleteJob(jobId: string): Promise<void>;
   saveReport(input: SaveProjectRuntimeReportInput): Promise<void>;
+  deleteReportsForBook(bookId: string): Promise<number>;
 }
 
 export interface FileProjectRuntimeStoreOptions {
@@ -267,6 +269,7 @@ function isJob(value: unknown): value is PersistedProjectRuntimeJobRecord {
     (value.progress === undefined || isJobProgress(value.progress)) &&
     (value.timing === undefined || isJobTiming(value.timing)) &&
     (value.usage === undefined || isTokenUsage(value.usage)) &&
+    (value.failureCode === undefined || typeof value.failureCode === "string") &&
     isCreateJobDto(value.input) &&
     typeof value.createdAt === "string" &&
     typeof value.updatedAt === "string"
@@ -427,6 +430,7 @@ export function createFileProjectRuntimeStore(
 ): ProjectRuntimeStore {
   const filePath = options.filePath ?? path.join(options.projectRoot, "state", "project-runtime.json");
   let statePromise: Promise<ProjectRuntimeState> | null = null;
+  let mutationTail = Promise.resolve();
 
   async function saveState(state: ProjectRuntimeState): Promise<void> {
     await fs.mkdir(path.dirname(filePath), { recursive: true });
@@ -468,9 +472,13 @@ export function createFileProjectRuntimeStore(
   }
 
   async function mutate(mutator: (state: ProjectRuntimeState) => void): Promise<void> {
-    const state = await loadState();
-    mutator(state);
-    await saveState(state);
+    const pending = mutationTail.then(async () => {
+      const state = await loadState();
+      mutator(state);
+      await saveState(state);
+    });
+    mutationTail = pending.catch(() => undefined);
+    await pending;
   }
 
   return {
@@ -515,6 +523,23 @@ export function createFileProjectRuntimeStore(
         ];
         state.reportPathById[nextReport.id] = input.path;
       });
+    },
+
+    async deleteReportsForBook(bookId) {
+      let deletedCount = 0;
+      await mutate((state) => {
+        const deletedReportIds = new Set(
+          state.reports
+            .filter((report) => report.bookId === bookId)
+            .map((report) => report.id)
+        );
+        deletedCount = deletedReportIds.size;
+        state.reports = state.reports.filter((report) => !deletedReportIds.has(report.id));
+        for (const reportId of deletedReportIds) {
+          delete state.reportPathById[reportId];
+        }
+      });
+      return deletedCount;
     }
   };
 }

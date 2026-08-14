@@ -1,17 +1,29 @@
 export interface FailureRetryScheduler {
-  onJobFailed(input: { jobId: string; autoRetryOnFailure: boolean }): void;
+  onJobFailed(input: {
+    jobId: string;
+    autoRetryOnFailure: boolean;
+    failureCode?: string;
+  }): void;
   cancel(jobId: string): void;
   hasScheduledRetry(jobId: string): boolean;
 }
 
 export interface FailureRetrySchedulerOptions {
   intervalMs: number;
+  nonAutoRetryableFailureCodes: readonly string[];
   enqueue(jobId: string): Promise<"accepted" | "failed">;
   setTimeout?: typeof globalThis.setTimeout;
   clearTimeout?: typeof globalThis.clearTimeout;
 }
 
 type TimerHandle = ReturnType<typeof globalThis.setTimeout>;
+
+export function canAutomaticallyRetryFailure(
+  failureCode: string | undefined,
+  nonAutoRetryableFailureCodes: readonly string[]
+): boolean {
+  return failureCode === undefined || !nonAutoRetryableFailureCodes.includes(failureCode);
+}
 
 export function createFailureRetryScheduler(
   options: FailureRetrySchedulerOptions
@@ -63,8 +75,11 @@ export function createFailureRetryScheduler(
   }
 
   return {
-    onJobFailed({ jobId, autoRetryOnFailure }) {
-      if (!autoRetryOnFailure) {
+    onJobFailed({ jobId, autoRetryOnFailure, failureCode }) {
+      if (
+        !autoRetryOnFailure ||
+        !canAutomaticallyRetryFailure(failureCode, options.nonAutoRetryableFailureCodes)
+      ) {
         cancel(jobId);
         return;
       }

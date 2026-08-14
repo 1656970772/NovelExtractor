@@ -6,6 +6,7 @@ import {
   createInitialStagedCardProcessingState,
   createStagedCardArtifactStore,
   getNextPendingFieldBatch,
+  recoverStagedCardMatchRejectionLimit,
   rejectStagedCardMatch,
   transitionStagedCardCandidate,
   type StagedCardArtifact
@@ -336,5 +337,68 @@ describe("staged card artifacts", () => {
 
     expect(() => rejectStagedCardMatch(field, "candidate-0001", ["card-wrong"]))
       .toThrow(/cannot be rejected after a field batch changed/i);
+  });
+
+  it("recovers a rejection-limit checkpoint once and rejects written checkpoints", () => {
+    const initial = createInitialStagedCardProcessingState(createArtifact());
+    let state = transitionStagedCardCandidate(initial, "candidate-0001", {
+      status: "matched_existing",
+      matchedCardIds: ["card-exact"],
+      createCandidateCard: false
+    });
+    state = transitionStagedCardCandidate(state, "candidate-0001", {
+      status: "merge_pending",
+      mergeMode: "whole_card"
+    });
+    state = transitionStagedCardCandidate(state, "candidate-0001", {
+      status: "merging_whole_card"
+    });
+    state = transitionStagedCardCandidate(state, "candidate-0001", {
+      status: "failed",
+      failure: {
+        code: "STAGED_MATCH_REJECTION_LIMIT_EXCEEDED",
+        message: "limit",
+        occurredAt: "2026-08-08T00:00:00.000Z"
+      }
+    });
+
+    const recovered = recoverStagedCardMatchRejectionLimit(
+      state,
+      "candidate-0001",
+      ["card-exact"]
+    );
+    expect(recovered.candidates[0]).toMatchObject({
+      status: "pending_match",
+      matchRejectionCount: 0,
+      matchRejectionLimitRecoveryCount: 1,
+      rejectedCardIds: []
+    });
+
+    const failedAgain = transitionStagedCardCandidate(
+      transitionStagedCardCandidate(
+        transitionStagedCardCandidate(recovered, "candidate-0001", {
+          status: "matched_existing",
+          matchedCardIds: ["card-exact"],
+          createCandidateCard: false
+        }),
+        "candidate-0001",
+        { status: "merge_pending", mergeMode: "whole_card" }
+      ),
+      "candidate-0001",
+      { status: "merging_whole_card" }
+    );
+    const terminal = transitionStagedCardCandidate(failedAgain, "candidate-0001", {
+      status: "failed",
+      failure: { code: "STAGED_MATCH_REJECTION_LIMIT_EXCEEDED", message: "limit again" }
+    });
+    expect(() =>
+      recoverStagedCardMatchRejectionLimit(terminal, "candidate-0001", ["card-exact"])
+    ).toThrow(/only be recovered once/i);
+
+    const written = structuredClone(state);
+    written.candidates[0]!.resultingReportHash = "written-report-hash";
+    expect(() =>
+      recoverStagedCardMatchRejectionLimit(written, "candidate-0001", ["card-exact"])
+    ).toThrow(/after a report write/i);
   });
 });

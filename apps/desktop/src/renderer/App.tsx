@@ -467,6 +467,7 @@ export function App({ initialState = DEFAULT_STATE }: AppProps) {
   async function selectAssetBook(bookId: string): Promise<void> {
     const api = window.novelExtractor;
     setSelectedAssetBookId(bookId);
+    setAssetReports([]);
     setSelectedReportId(null);
     setReportPreview(null);
     setPreviewState("ready");
@@ -615,6 +616,31 @@ export function App({ initialState = DEFAULT_STATE }: AppProps) {
     }
   }
 
+  async function deleteAssetBookReports(bookId: string): Promise<void> {
+    const api = window.novelExtractor;
+    if (!api?.deleteBookReports) {
+      throw new Error("删除全部报告失败");
+    }
+
+    setReportState("loading");
+    setReportError(undefined);
+    setSelectedReportId(null);
+    setReportPreview(null);
+    setPreviewState("ready");
+    setPreviewError(undefined);
+
+    try {
+      await api.deleteBookReports({ bookId, confirm: true });
+      setAssetReports([]);
+      setReportState("ready");
+    } catch (error) {
+      const message = getErrorMessage(error, "删除全部报告失败");
+      setReportError(message);
+      setReportState("error");
+      throw error;
+    }
+  }
+
   async function updateJobRetryPolicy(
     jobId: string,
     autoRetryOnFailure: boolean
@@ -748,6 +774,7 @@ export function App({ initialState = DEFAULT_STATE }: AppProps) {
             selectedBookId={selectedAssetBookId}
             selectedReportId={selectedReportId}
             state="ready"
+            onDeleteBookReports={deleteAssetBookReports}
             onSelectBook={selectAssetBook}
             onSelectReport={selectReport}
           />

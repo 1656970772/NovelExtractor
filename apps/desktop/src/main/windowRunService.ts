@@ -276,6 +276,7 @@ interface ParallelTemplateBatchRuntimeState {
   usage: TokenUsage;
   fee: FeeAmount | null;
   failureReason?: string;
+  failureCode?: string;
   pauseRequested: boolean;
   cancelRequested: boolean;
   deleteRequested: boolean;
@@ -293,6 +294,7 @@ interface RuntimeChatClient {
   }): Promise<ChatCompletionResult>;
   currentCandidate(): ModelFallbackCandidate;
   contextWindowTokens(): number | undefined;
+  restoreInitialCandidate(reason: string): Promise<boolean>;
   createFallbackSession(): {
     maxSwitchesPerRetrySequence: number;
     switchToNextCandidate(reason: string): Promise<boolean>;
@@ -1017,6 +1019,13 @@ function toSafeErrorMessage(error: unknown, secrets: readonly string[] = []): st
   return redactSecrets(error instanceof Error ? error.message : "窗口执行失败", secrets);
 }
 
+function toFailureCode(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null || !("code" in error)) {
+    return undefined;
+  }
+  return typeof error.code === "string" ? error.code : undefined;
+}
+
 function compactDiagnosticText(value: string, maxLength = 1_000): string {
   const compact = value.replace(/\s+/gu, " ").trim();
   return compact.length > maxLength ? `${compact.slice(0, maxLength - 3)}...` : compact;
@@ -1297,6 +1306,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
     contextBudget: StagedContextBudget;
     flowVersion: ExtractionFlowVersion;
     job: WindowRunJobInput;
+    onUsageDelta?(usage: TokenUsage): Promise<void> | void;
     onTokenPlanWaitLog?(input: {
       error: Error;
       nextRetryDelayMs: number;
@@ -1305,11 +1315,8 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
     windowLabel: string;
     waitForRequestRetry?(delayMs: number): Promise<void>;
   }): {
-    getUsage(): TokenUsage;
     model: StagedCardPipelineInput["model"];
   } {
-    let usage = { ...EMPTY_USAGE };
-
     const appendTokenPlanWaitLog = async (
       nextRetryDelayMs: number,
       request: StagedCardPipelineModelRequest
@@ -1331,9 +1338,6 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
     };
 
     return {
-      getUsage() {
-        return { ...usage };
-      },
       model: {
         async complete(request): Promise<StagedCardPipelineModelResponse> {
           const toolDefinitions = getStagedToolDefinitions(request);
@@ -1471,7 +1475,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
             }
           }
           const usageDelta = mapUsage(completion.normalizedUsage);
-          usage = addUsage(usage, usageDelta);
+          await input.onUsageDelta?.(usageDelta);
           await input.batchLogger.append(["大模型返回"], {
             阶段: request.stage,
             正文: redactSecrets(completion.content, secrets),
@@ -1769,6 +1773,11 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
           `${currentCandidate.providerConfigId}/${currentCandidate.modelId}`
         );
         return provider.models.find((model) => model.id === currentCandidate.modelId)?.contextWindow;
+      },
+      async restoreInitialCandidate(reason) {
+        activeAvailabilitySession = undefined;
+        fallbackPlan.reset();
+        return applyCandidateSwitch(initialCandidate, reason);
       },
       createFallbackSession() {
         const state: FallbackSessionState = {
@@ -2226,6 +2235,10 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
     let inWindowRetryWaitCount = 0;
     const controlWaiters = new Set<() => void>();
     const retrySleepWaiters = new Set<() => void>();
+    let latestStateSnapshot: JobRuntimeState | undefined;
+    let requestedStateRevision = 0;
+    let persistedStateRevision = 0;
+    let statePersistenceDrain: Promise<void> | undefined;
     let resolveSettled!: () => void;
     const settled = new Promise<void>((resolve) => {
       resolveSettled = resolve;
@@ -2250,7 +2263,8 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         executedWindowElapsedMs: source.executedWindowElapsedMs,
         usage: { ...source.usage },
         fee: source.fee ? { ...source.fee } : null,
-        failureReason: source.failureReason
+        failureReason: source.failureReason,
+        failureCode: source.failureCode
       };
     }
 
@@ -2266,7 +2280,24 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
       if (!state) {
         return;
       }
-      await options.onRuntimeState(toRuntimeState(state));
+      latestStateSnapshot = toRuntimeState(state);
+      const targetRevision = ++requestedStateRevision;
+      while (persistedStateRevision < targetRevision) {
+        statePersistenceDrain ??= (async () => {
+          while (persistedStateRevision < requestedStateRevision) {
+            const snapshot = latestStateSnapshot;
+            if (!snapshot) {
+              return;
+            }
+            const revision = requestedStateRevision;
+            await options.onRuntimeState(snapshot);
+            persistedStateRevision = revision;
+          }
+        })().finally(() => {
+          statePersistenceDrain = undefined;
+        });
+        await statePersistenceDrain;
+      }
     }
 
     function cloneCurrentState(): JobRuntimeState | undefined {
@@ -2308,7 +2339,11 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
     }
 
     function rememberFatalStop(error: unknown): void {
-      fatalAbortError ??= new TemplateBatchPipelineAbortError(toSafeErrorMessage(error), "fatal_config");
+      fatalAbortError ??= new TemplateBatchPipelineAbortError(
+        toSafeErrorMessage(error),
+        "fatal_config",
+        toFailureCode(error)
+      );
       if (!abortController.signal.aborted) abortController.abort(fatalAbortError);
       wakeAllWaiters();
     }
@@ -2424,12 +2459,17 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
       }
     }
 
-    async function finishTerminal(status: "completed" | "cancelled" | "deleted" | "failed", message?: string): Promise<void> {
+    async function finishTerminal(
+      status: "completed" | "cancelled" | "deleted" | "failed",
+      message?: string,
+      failureCode?: string
+    ): Promise<void> {
       if (!state) {
         return;
       }
       state.status = status;
       state.failureReason = message;
+      state.failureCode = failureCode;
       await saveState();
       if (status === "completed") {
         await emit("job.completed", {
@@ -2511,13 +2551,21 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
               return { ok: true, state: cloneCurrentState()! };
             }
             const message = effectiveError.message || "Job failed";
-            await finishTerminal("failed", message);
-            return { ok: false, error: { code: "job_failed", message } };
+            await finishTerminal("failed", message, effectiveError.failureCode);
+            return {
+              ok: false,
+              error: {
+                code: "job_failed",
+                message,
+                failureCode: effectiveError.failureCode
+              }
+            };
           }
 
           const message = effectiveError instanceof Error ? effectiveError.message : "Job failed";
-          await finishTerminal("failed", message);
-          return { ok: false, error: { code: "job_failed", message } };
+          const failureCode = toFailureCode(effectiveError);
+          await finishTerminal("failed", message, failureCode);
+          return { ok: false, error: { code: "job_failed", message, failureCode } };
         } finally {
           markSettled();
         }
@@ -2618,7 +2666,9 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         state.skippedTemplateTargetCount += progress.skippedTemplateTargetCount;
         state.executedTemplateTargetCount += progress.executedTemplateTargetCount;
         state.executedWindowElapsedMs += Math.max(0, progress.executedWindowElapsedMs ?? 0);
-        state.usage = addUsage(state.usage, progress.usage);
+        if (progress.usageAlreadyPersisted !== true) {
+          state.usage = addUsage(state.usage, progress.usage);
+        }
         await saveState();
         await emit("job.window.completed", {
           jobId: input.job.id,
@@ -2643,7 +2693,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
     chatClient: RuntimeChatClient;
     job: WindowRunJobInput;
     manifestWindow: RuntimeWindowManifestWindow;
-    recordFailedUsage(usage: TokenUsage): Promise<void>;
+    recordUsageDelta(usage: TokenUsage): Promise<void>;
     shouldAbort(): unknown;
     abortSignal: AbortSignal;
     retrievalEngine?: ReportCardRetrievalEngine;
@@ -2683,10 +2733,9 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
     const rawNovelText = await readWindowText(input.artifacts.project, input.manifestWindow);
     const contextBudget = resolveStagedContextBudget(input.chatClient.contextWindowTokens());
     const reportRelativeRoot = toReportsRoot(input.artifacts);
-    let usage = { ...EMPTY_USAGE };
     let coverageRecordCount = 0;
     let sensitiveSkippedTemplateCount = 0;
-    let activeModelAdapter: ReturnType<typeof createStagedRuntimeModelAdapter> | undefined;
+    let windowUsage = { ...EMPTY_USAGE };
 
     try {
       for (const template of coveragePlan.templatesToProcess) {
@@ -2721,6 +2770,10 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         contextBudget,
         flowVersion: STAGED_CARD_FLOW_VERSION,
         job: input.job,
+        onUsageDelta: async (usageDelta) => {
+          windowUsage = addUsage(windowUsage, usageDelta);
+          await input.recordUsageDelta(usageDelta);
+        },
         onTokenPlanWaitLog: ({ error, nextRetryDelayMs }) =>
           options.taskLogger?.append(
             ["简要流程", "限流"],
@@ -2737,7 +2790,6 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         windowLabel: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
         waitForRequestRetry: input.waitForRequestRetry
       });
-      activeModelAdapter = modelAdapter;
       let didRegisterReport = false;
       const reportLockKey = `${input.artifacts.book.id}\u001f${template.fileName}`;
        const pipelineInput: StagedCardPipelineInput = {
@@ -2886,8 +2938,6 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         });
 
         if (recovery.processedSegments.length === 0) {
-          usage = addUsage(usage, modelAdapter.getUsage());
-          activeModelAdapter = undefined;
           sensitiveSkippedTemplateCount += 1;
           const recorded = await recordBatchCoverageOutcome({
             artifacts: input.artifacts,
@@ -2926,8 +2976,6 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         };
       }
 
-      usage = addUsage(usage, modelAdapter.getUsage());
-      activeModelAdapter = undefined;
       if (
         result.status !== "completed" ||
         result.reportIndexConsistent !== true ||
@@ -2986,13 +3034,10 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
       skippedTemplateTargetCount:
         input.batch.templates.length - coveragePlan.templatesToProcess.length + sensitiveSkippedTemplateCount,
       executedTemplateTargetCount: coveragePlan.templatesToProcess.length - sensitiveSkippedTemplateCount,
-      usage
+      usage: windowUsage,
+      usageAlreadyPersisted: true
     };
     } catch (error) {
-      const failedUsage = activeModelAdapter === undefined
-        ? usage
-        : addUsage(usage, activeModelAdapter.getUsage());
-      await input.recordFailedUsage(failedUsage);
       throw error;
     }
   }
@@ -3096,9 +3141,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
           return;
         }
 
-        let bootstrapUsage = { ...EMPTY_USAGE };
-        try {
-          for (const template of reportArtifacts.templates) {
+        for (const template of reportArtifacts.templates) {
             await runtimeControls.waitForRunPermission();
             const abort = runtimeControls.shouldAbort();
             if (abort) {
@@ -3140,6 +3183,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
               contextBudget,
               flowVersion,
               job,
+              onUsageDelta: runtimeControls.recordAuxiliaryUsage,
               onTokenPlanWaitLog: ({ error, nextRetryDelayMs }) =>
                 options.taskLogger?.append(["简要流程", "限流"], {
                   批次ID: batch.batchId,
@@ -3245,11 +3289,8 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
               }
               throw error;
             } finally {
-              bootstrapUsage = addUsage(bootstrapUsage, modelAdapter.getUsage());
+              await chatClient.restoreInitialCandidate("bootstrap_scope_ended");
             }
-          }
-        } finally {
-          await runtimeControls.recordAuxiliaryUsage(bootstrapUsage);
         }
       }
 
@@ -3288,7 +3329,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
                   chatClient: batchChatClient,
                   job,
                   manifestWindow,
-                  recordFailedUsage: runtimeControls.recordAuxiliaryUsage,
+                  recordUsageDelta: runtimeControls.recordAuxiliaryUsage,
                   shouldAbort: runtimeControls.shouldAbort,
                   abortSignal: runtimeControls.abortSignal,
                   retrievalEngine,
@@ -3351,7 +3392,11 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
                 runtimeControls.rememberFatalStop(error);
                 throw new TemplateBatchPipelineAbortError(toSafeErrorMessage(error), "fatal_config");
               } finally {
-                runtimeControls.endWindow();
+                try {
+                  await batchChatClient.restoreInitialCandidate("window_scope_ended");
+                } finally {
+                  runtimeControls.endWindow();
+                }
               }
             },
             async onProgress({
@@ -3359,14 +3404,16 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
               skippedTemplateTargetCount,
               executedTemplateTargetCount,
               executedWindowElapsedMs,
-              usage
+              usage,
+              usageAlreadyPersisted
             }) {
               await runtimeControls.recordProgress({
                 completedTemplateTargetCount,
                 skippedTemplateTargetCount,
                 executedTemplateTargetCount,
                 executedWindowElapsedMs,
-                usage
+                usage,
+                usageAlreadyPersisted
               });
             },
             async onBatchFailure({ batch, window, windowIndex, error, nextRetryDelayMs }) {

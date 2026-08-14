@@ -498,11 +498,11 @@ export function applyWholeCardChanges(input: ApplyWholeCardChangesInput): Report
   for (const change of input.changes) {
     if (change.operation === "add_card") {
       try {
-        const candidate = parseSingleCardContent(change.content, change.cardName);
+        const candidate = parseWholeCardChangeContent(change.content, change.cardName);
         additions.push({
           change,
           cardName: candidate.card.name,
-          cardMarkdown: normalizeBlock(change.content, lineEnding)
+          cardMarkdown: normalizeBlock(candidate.content, lineEnding)
         });
       } catch (error) {
         return validationFailure(input.content, error);
@@ -540,8 +540,8 @@ export function applyWholeCardChanges(input: ApplyWholeCardChangesInput): Report
 
     let replacement: string;
     try {
-      parseSingleCardContent(change.content, card.cardName);
-      replacement = normalizeBlock(change.content, lineEnding, trailingLineEndings(card.cardMarkdown) || lineEnding);
+      const candidate = parseWholeCardChangeContent(change.content, card.cardName);
+      replacement = normalizeBlock(candidate.content, lineEnding, trailingLineEndings(card.cardMarkdown) || lineEnding);
     } catch (error) {
       return validationFailure(input.content, error);
     }
@@ -928,6 +928,60 @@ function parseSingleCardContent(
     );
   }
   return { card };
+}
+
+function parseWholeCardChangeContent(
+  content: string,
+  expectedCardName: string
+): { card: MarkdownCardBlock; content: string } {
+  try {
+    return { ...parseSingleCardContent(content, expectedCardName), content };
+  } catch (originalError) {
+    const recoveredContent = decodeSingleEscapedNewlineLayer(content);
+    if (recoveredContent === undefined) {
+      throw originalError;
+    }
+    try {
+      return { ...parseSingleCardContent(recoveredContent, expectedCardName), content: recoveredContent };
+    } catch {
+      throw originalError;
+    }
+  }
+}
+
+function decodeSingleEscapedNewlineLayer(content: string): string | undefined {
+  if (content.includes("\n") || content.includes("\r")) {
+    return undefined;
+  }
+
+  let recovered = "";
+  let decoded = false;
+  for (let index = 0; index < content.length; index += 1) {
+    if (content[index] !== "\\" || content[index - 1] === "\\") {
+      recovered += content[index];
+      continue;
+    }
+    if (content.startsWith("\\r\\n", index)) {
+      recovered += "\r\n";
+      index += 3;
+      decoded = true;
+      continue;
+    }
+    if (content.startsWith("\\n", index)) {
+      recovered += "\n";
+      index += 1;
+      decoded = true;
+      continue;
+    }
+    if (content.startsWith("\\r", index)) {
+      recovered += "\r";
+      index += 1;
+      decoded = true;
+      continue;
+    }
+    recovered += content[index];
+  }
+  return decoded ? recovered : undefined;
 }
 
 function validateFieldContent(

@@ -11,6 +11,7 @@ export interface ModelFallbackPlan {
   current(): ModelFallbackCandidate | undefined;
   advance(): ModelFallbackCandidate | undefined;
   candidateCount(): number;
+  reset(): void;
 }
 
 type FallbackModel = ProviderViewDto["models"][number] & {
@@ -93,6 +94,9 @@ export function createModelFallbackPlan(
 
       index = (index + 1) % orderedCandidates.length;
       return orderedCandidates[index]?.candidate;
+    },
+    reset: () => {
+      index = 0;
     }
   };
 }

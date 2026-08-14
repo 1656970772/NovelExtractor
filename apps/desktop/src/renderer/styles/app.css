@@ -919,6 +919,17 @@ p {
   white-space: nowrap;
 }
 
+.panel-heading__actions {
+  display: flex;
+  align-items: center;
+  justify-content: end;
+  gap: 8px;
+}
+
+.asset-reports__delete-button {
+  color: var(--app-color-danger);
+}
+
 .job-card__failure-meta {
   grid-column: 1 / -1;
   display: flex;

@@ -42,6 +42,23 @@ describe("createModelFallbackPlan", () => {
     expect(plan.advance()?.providerConfigId).toBe("minimax");
   });
 
+  it("resets the fallback cursor to the initially selected model", () => {
+    const plan = createModelFallbackPlan(
+      [
+        provider({ id: "minimax", displayName: "MiniMax" }),
+        provider({ id: "deepseek", displayName: "DeepSeek" })
+      ],
+      "minimax"
+    );
+
+    expect(plan.advance()?.providerConfigId).toBe("deepseek");
+
+    plan.reset();
+
+    expect(plan.current()?.providerConfigId).toBe("minimax");
+    expect(plan.advance()?.providerConfigId).toBe("deepseek");
+  });
+
   it("filters unavailable providers and keeps every enabled model with the default first", () => {
     const plan = createModelFallbackPlan(
       [

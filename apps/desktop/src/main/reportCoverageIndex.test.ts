@@ -105,6 +105,45 @@ describe("report coverage index", () => {
     expect(reloaded.records()).toHaveLength(2);
   });
 
+  it("deletes only the selected book records when saving", async () => {
+    const relativePath = "metadata/coverage/coverage-index.json";
+    const index = await loadReportCoverageIndex({
+      projectRoot: tempRoot,
+      relativePath,
+      corruptionStrategy: "fail"
+    });
+    index.recordCovered({
+      ...coverageTarget,
+      status: "written",
+      updatedAt: "2026-06-30T00:00:00.000Z"
+    });
+    index.recordCovered({
+      ...coverageTarget,
+      bookId: "book-2",
+      windowHash: "book-2-window",
+      status: "written",
+      updatedAt: "2026-06-30T00:01:00.000Z"
+    });
+    await index.save();
+
+    const deletingStore = await loadReportCoverageIndex({
+      projectRoot: tempRoot,
+      relativePath,
+      corruptionStrategy: "fail"
+    });
+    expect(deletingStore.deleteRecordsForBook("book-1")).toBe(1);
+    await deletingStore.save();
+
+    const reloaded = await loadReportCoverageIndex({
+      projectRoot: tempRoot,
+      relativePath,
+      corruptionStrategy: "fail"
+    });
+    expect(reloaded.records()).toEqual([
+      expect.objectContaining({ bookId: "book-2", windowHash: "book-2-window" })
+    ]);
+  });
+
   it("fails closed when the index is damaged and the corruption strategy is fail", async () => {
     const coveragePath = path.join(tempRoot, "metadata", "coverage", "coverage-index.json");
     await fs.mkdir(path.dirname(coveragePath), { recursive: true });

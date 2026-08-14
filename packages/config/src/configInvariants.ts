@@ -854,6 +854,15 @@ function assertStagedCardFlowDefaults(config: NovelExtractorConfig): void {
     "staged card model interaction max chars"
   );
   assertPositiveInteger(
+    defaults.wholeCardMergeMaxChars as number,
+    "staged card whole-card merge max chars"
+  );
+  if ((defaults.wholeCardMergeMaxChars as number) > (defaults.modelInteractionMaxChars as number)) {
+    throw new ConfigInvariantError(
+      "staged card whole-card merge max chars must not exceed the model interaction max chars."
+    );
+  }
+  assertPositiveInteger(
     defaults.maxStructuredCorrectionRounds as number,
     "staged card max structured correction rounds"
   );
@@ -1072,6 +1081,11 @@ function assertJobFailureRetryDefaults(config: NovelExtractorConfig): void {
     throw new ConfigInvariantError("failure retry interval must be a positive integer.");
   }
   assertPositiveInteger(defaults.failureRetryIntervalMs, "failure retry interval");
+  assertSemanticallyUniqueStringArray(
+    defaults.nonAutoRetryableFailureCodes,
+    "non-auto-retryable failure codes",
+    true
+  );
 }
 
 function assertMiniMaxTokenPlanWaitDefaults(config: NovelExtractorConfig): void {

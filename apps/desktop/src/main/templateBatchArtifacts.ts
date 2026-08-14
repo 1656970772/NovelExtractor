@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 
+export const TEMPLATE_BATCH_COVERAGE_RELATIVE_DIRECTORY = "metadata/coverage/jobs";
+
 function toProjectRelativePath(...segments: string[]): string {
   return segments.join("/");
 }
@@ -40,7 +42,12 @@ function normalizeReportIdentityPath(value: string, label: string): string {
 }
 
 export function toTemplateBatchCoverageRelativePath(jobId: string, batchId: string): string {
-  return toProjectRelativePath("metadata", "coverage", "jobs", jobId, batchId, "coverage-index.json");
+  return toProjectRelativePath(
+    ...TEMPLATE_BATCH_COVERAGE_RELATIVE_DIRECTORY.split("/"),
+    jobId,
+    batchId,
+    "coverage-index.json"
+  );
 }
 
 export function toTemplateBatchLogSegments(jobId: string, batchId: string): string[] {

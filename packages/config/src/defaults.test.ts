@@ -205,7 +205,8 @@ describe("default config", () => {
         }
       }
     });
-    expect(defaults.maxStructuredCorrectionRounds).toBeGreaterThan(0);
+    expect(defaults.wholeCardMergeMaxChars).toBe(80_000);
+    expect(defaults.maxStructuredCorrectionRounds).toBe(2);
     expect(defaults.maxMatchRejectionRounds).toBe(3);
     expect(
       defaults.cardRetrieval.channels.relationship.fieldRules.flatMap((rule) => rule.fieldNames)
@@ -316,7 +317,8 @@ describe("default config", () => {
 
   it("provides retry policy defaults for failed jobs and LLM fallback switching", () => {
     expect(getDefaultConfig().jobFailureRetryDefaults).toEqual({
-      failureRetryIntervalMs: 300000
+      failureRetryIntervalMs: 300000,
+      nonAutoRetryableFailureCodes: ["STAGED_MATCH_REJECTION_LIMIT_EXCEEDED"]
     });
     expect(getDefaultConfig().llmFailurePolicyDefaults).toEqual({
       nonRetryableContextLimitFragments: expect.arrayContaining([
