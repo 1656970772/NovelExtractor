@@ -528,6 +528,20 @@ describe("task progress log summarizer", () => {
     );
   });
 
+  it("presents exact-name confirmation as an identity review instead of a tool error", () => {
+    expect(
+      summarizeTaskLogEntry({
+        timestamp: "2026-08-09 07:19:30",
+        tags: ["候选身份复核", "reject_report_card_match"],
+        value: {
+          参数错误次数: 1,
+          最大尝试次数: 3,
+          将返回模型修正: true
+        }
+      })
+    ).toBe("07:19:30 同名候选身份复核：模型需再次确认是否为同一核心对象（1/3）");
+  });
+
   it("includes tool-loop continuation reasons in retry and recoverable tool summaries", () => {
     expect(
       summarizeTaskLogEntry({

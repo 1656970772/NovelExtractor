@@ -136,7 +136,7 @@ const toolDescriptions: Record<ReasonixToolName, (workspace: Workspace) => strin
   read_report_excerpt: () =>
     "读取本批允许报告中的卡片字段块。输入 outputFileName 和 queries，每个 query 是 cardName + fields；卡片标题为 ### 卡片名，字段行为 - 字段名：内容，字段下缩进子项会一起返回。不要整读旧报告。",
   reject_report_card_match: () =>
-    "否决当前候选与一个或多个已匹配正式卡片的错误匹配。该控制决定由阶段式流水线消费，不写报告文件；仅当目标并非合法合并对象时调用，匹配正确但没有新内容时必须调用 skip_report_card_changes。",
+    "否决当前候选与一个或多个已匹配正式卡片的错误匹配。该控制决定由阶段式流水线消费，不写报告文件；仅当目标并非合法合并对象时调用。同名目标经要求复核后，必须用 identityDecisions 逐卡明确确认为 different_core_entity 才能排除；同一核心实体但没有新内容时必须调用 skip_report_card_changes。",
   skip_report_card_changes: () =>
     "确认当前整卡或字段批次无需修改正式报告，并提交非空的简短原因。",
   upsert_report_section: () =>
@@ -295,6 +295,24 @@ const toolSchemas: Record<ReasonixToolName, unknown> = {
         uniqueItems: true,
         items: { type: "string", minLength: 1 },
         description: "本轮已匹配集合中被确认不是合法合并目标的 cardId；不得重复。"
+      },
+      identityDecisions: {
+        type: "array",
+        minItems: 1,
+        items: {
+          type: "object",
+          properties: {
+            targetCardId: { type: "string", minLength: 1 },
+            relation: {
+              type: "string",
+              enum: ["different_core_entity", "same_core_entity"],
+              description: "候选与该正式卡是否为同一核心实体。"
+            }
+          },
+          required: ["targetCardId", "relation"],
+          additionalProperties: false
+        },
+        description: "同名目标被要求二次复核时的逐卡结构化身份判定；只能包含 rejectedCardIds 中的卡片且 targetCardId 不得重复。"
       },
       reason: { type: "string", minLength: 1, description: "否决这些匹配目标的非空简短原因。" }
     },

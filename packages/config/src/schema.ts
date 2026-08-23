@@ -271,6 +271,17 @@ export interface StagedCardRetrievalDefaults {
   profileOverrides: Record<string, CardRetrievalStrategyProfile>;
 }
 
+export interface StagedBatchSizeDefaults {
+  defaultSize: number;
+  minSize: number;
+  maxSize: number;
+}
+
+export interface StagedBatchingDefaults {
+  candidateScreening: StagedBatchSizeDefaults;
+  merge: StagedBatchSizeDefaults;
+}
+
 export interface StagedCardFlowDefaults {
   flowVersion: typeof STAGED_CARD_FLOW_VERSION;
   summaryTargetChars: number;
@@ -281,12 +292,15 @@ export interface StagedCardFlowDefaults {
   wholeCardMergeMaxChars: number;
   maxStructuredCorrectionRounds: number;
   maxMatchRejectionRounds: number;
+  scopeReviewMaxUncertainRetries: number;
+  batching: StagedBatchingDefaults;
   cardRetrieval: StagedCardRetrievalDefaults;
   defaultCardBoundaryProfile: StagedCardBoundaryProfile;
   cardBoundaryProfileOverrides: Record<string, StagedCardBoundaryProfile>;
   sensitiveInputPolicy: StagedSensitiveInputPolicy;
   stageToolNames: {
     extract: [];
+    scope_review: [];
     index: [];
     match: ["submit_match_result"];
     merge: {
@@ -352,6 +366,13 @@ export interface JobFailureRetryDefaults {
   nonAutoRetryableFailureCodes: string[];
 }
 
+export interface TemplateBatchConcurrencyDefaults {
+  initialConcurrency: number;
+  maxConcurrency: number;
+  successfulWindowsPerIncrease: number;
+  increaseStep: number;
+}
+
 export interface MiniMaxTokenPlanWaitDefaults {
   enabled: boolean;
   providerPresetIds: string[];
@@ -365,6 +386,7 @@ export interface MiniMaxTokenPlanWaitDefaults {
 
 export interface LlmFailurePolicyDefaults {
   nonRetryableContextLimitFragments: string[];
+  toolChoiceUnsupportedMessageFragments: string[];
   sensitiveInputHttpStatuses: number[];
   sensitiveInputErrorCodes: string[];
   sensitiveInputMessageFragments: string[];
@@ -487,6 +509,7 @@ export interface NovelExtractorConfig {
   jobSchedulerDefaults: JobSchedulerDefaults;
   jobTimingDefaults: JobTimingDefaults;
   jobFailureRetryDefaults: JobFailureRetryDefaults;
+  templateBatchConcurrencyDefaults: TemplateBatchConcurrencyDefaults;
   minimaxTokenPlanWaitDefaults: MiniMaxTokenPlanWaitDefaults;
   llmFailurePolicyDefaults: LlmFailurePolicyDefaults;
   taskActions: TaskActionConfig;

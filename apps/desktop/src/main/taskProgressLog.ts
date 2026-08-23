@@ -491,6 +491,15 @@ function summarizeToolParameterError(toolName: string, value: unknown): string {
     : `工具参数错误：${toolName}，${error}；参数修正次数已用尽（${attempt}/${maxAttempts}）`;
 }
 
+function summarizeCandidateIdentityReview(value: unknown): string {
+  const attempt = stringField(value, "参数错误次数") ?? "?";
+  const maxAttempts = stringField(value, "最大尝试次数") ?? "?";
+  const willRetry = stringField(value, "将返回模型修正") === "true";
+  return willRetry
+    ? `同名候选身份复核：模型需再次确认是否为同一核心对象（${attempt}/${maxAttempts}）`
+    : `同名候选身份复核：确认次数已用尽（${attempt}/${maxAttempts}）`;
+}
+
 function summarizeBatchResult(value: unknown): string {
   const outcomes = arrayField(value, "处理结果") ?? [];
   const writtenCount = outcomes.filter((item) => {
@@ -768,6 +777,8 @@ export function summarizeTaskLogEntry(entry: TaskProgressLogEntry): string {
     message = summarizeModelResponse(entry.value);
   } else if (firstTag === "工具参数错误" && secondTag) {
     message = summarizeToolParameterError(secondTag, entry.value);
+  } else if (firstTag === "候选身份复核" && secondTag) {
+    message = summarizeCandidateIdentityReview(entry.value);
   } else if (firstTag === "工具调用" && secondTag) {
     message = summarizeToolCall(secondTag, entry.value);
   } else if (firstTag === "工具返回" && secondTag) {

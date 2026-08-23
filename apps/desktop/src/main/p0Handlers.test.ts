@@ -119,7 +119,13 @@ function createProviderStore(providerConfig: ProviderConfig | ProviderConfig[]) 
 }
 
 function normalizeStagedResponseContent(content: string): string {
-  return content === "NO_UPDATE" ? JSON.stringify({ cards: [] }) : content;
+  return content === "NO_UPDATE"
+    ? JSON.stringify({
+        result: "no_relevant_candidates",
+        reason: "测试窗口没有符合模板要求的候选。",
+        cards: []
+      })
+    : content;
 }
 
 function createChatCompletionResponse(input: {
@@ -379,6 +385,19 @@ describe("P0 desktop IPC handlers", () => {
 
   afterEach(async () => {
     await fs.rm(tempRoot, { force: true, recursive: true });
+  });
+
+  it("allocates report ids without reusing ids restored from a previous process", () => {
+    const generatedIds = ["report-1", "report-1", "report-2", "report-3"];
+    const generator = p0HandlersModule.createCollisionSafeIdGenerator(
+      {
+        createId: () => generatedIds.shift() ?? "report-4"
+      },
+      (id) => id === "report-1"
+    );
+
+    expect(generator.createId("report")).toBe("report-2");
+    expect(generator.createId("report")).toBe("report-3");
   });
 
   function createHandlers(p0Options: Record<string, unknown> = {}) {
@@ -2780,6 +2799,122 @@ describe("P0 desktop IPC handlers", () => {
         status: "completed",
         progressText: "进度：4/4 模板窗口"
       });
+      expect(mockServer.requests).toHaveLength(4);
+    } finally {
+      await mockServer.close();
+    }
+  });
+
+  it("keeps failed-job progress at the validated coverage baseline while a settled runtime resumes", async () => {
+    const mockServer = await startMockOpenAiServer({
+      expectedApiKey: "sk-failed-resume-progress",
+      respond: () => ({
+        body: createChatCompletionResponse({
+          content: "NO_UPDATE"
+        })
+      })
+    });
+    const contract = createIpcContract();
+    const { credentialStore, apiKeyRef } = createCredentialFixture("sk-failed-resume-progress");
+    const novelPath = await writeTempNovel(tempRoot, "失败续跑进度小说.txt", 9);
+    const providerStore = createProviderStore(
+      createProviderConfig({
+        apiKeyRef,
+        baseUrl: mockServer.baseUrl
+      })
+    );
+    const handlers = createHandlers({ credentialStore, providerStore });
+
+    try {
+      const book = await contract.invoke(handlers, "books:uploadTxt", {
+        projectId: "project-a",
+        filePath: novelPath,
+        displayName: "失败续跑进度小说.txt"
+      });
+      const job = await contract.invoke(handlers, "jobs:create", {
+        bookId: book.bookId,
+        templateIds: ["pill-analysis"],
+        providerConfigId: "provider-1",
+        modelId: "mock-model",
+        singleRunChapterCount: 3,
+        extractionChapterCount: 9,
+        overlapChapterCount: 1,
+        templateBatchSize: 1,
+        skipAlreadyExtracted: true
+      });
+
+      await startJobAndWaitForTerminal(contract, handlers, job.id);
+      expect(mockServer.requests).toHaveLength(4);
+
+      const projectRoot = path.join(tempRoot, "projects", "project-a");
+      const coveragePath = path.join(projectRoot, "metadata", "coverage", "coverage-index.json");
+      const coverage = JSON.parse(await fs.readFile(coveragePath, "utf8")) as {
+        records: unknown[];
+      };
+      expect(coverage.records).toHaveLength(4);
+      coverage.records = coverage.records.slice(0, 1);
+      await fs.writeFile(coveragePath, `${JSON.stringify(coverage, null, 2)}\n`, "utf8");
+
+      const runtimePath = path.join(projectRoot, "state", "project-runtime.json");
+      const rawRuntime = JSON.parse(await fs.readFile(runtimePath, "utf8")) as {
+        jobs: ProjectRuntimeJobRecord[];
+      };
+      rawRuntime.jobs = rawRuntime.jobs.map((storedJob) =>
+        storedJob.id === job.id
+          ? {
+              ...storedJob,
+              status: "failed",
+              progressText: "进度：1/4 模板窗口",
+              progress: {
+                completedWindowCount: 1,
+                totalWindowCount: 4,
+                skippedWindowCount: 0,
+                executedWindowCount: 1
+              },
+              failureReason: "simulated settled failure"
+            }
+          : storedJob
+      );
+      await fs.writeFile(runtimePath, `${JSON.stringify(rawRuntime, null, 2)}\n`, "utf8");
+
+      const progressUpdates: number[] = [];
+      const restartedHandlers = createHandlers({
+        credentialStore,
+        providerStore,
+        onJobUpdated: (updatedJob: JobDto) => {
+          if (updatedJob.id === job.id && updatedJob.progress) {
+            progressUpdates.push(updatedJob.progress.completedWindowCount);
+          }
+        }
+      });
+      const runtime = await contract.invoke(restartedHandlers, "projectRuntime:get", {
+        projectId: "project-a"
+      });
+      expect(runtime.jobs).toEqual([
+        expect.objectContaining({
+          id: job.id,
+          status: "failed",
+          progress: expect.objectContaining({ completedWindowCount: 1 })
+        })
+      ]);
+
+      const resumed = requireJobDto(
+        await contract.invoke(restartedHandlers, "jobs:resume", { jobId: job.id })
+      );
+      expect(resumed.progress?.completedWindowCount).toBeGreaterThanOrEqual(1);
+      const completed = await waitForJobTerminal(contract, restartedHandlers, job.id);
+
+      expect(completed).toMatchObject({
+        status: "completed",
+        progressText: "进度：4/4 模板窗口",
+        progress: {
+          completedWindowCount: 4,
+          totalWindowCount: 4
+        }
+      });
+      expect(progressUpdates.length).toBeGreaterThan(0);
+      expect(Math.min(...progressUpdates)).toBe(1);
+      expect(progressUpdates.every((completedWindowCount) => completedWindowCount >= 1)).toBe(true);
       expect(mockServer.requests).toHaveLength(4);
     } finally {
       await mockServer.close();

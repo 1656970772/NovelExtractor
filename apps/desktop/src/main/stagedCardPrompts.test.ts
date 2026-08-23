@@ -1,11 +1,17 @@
 import { describe, expect, it } from "vitest";
 import {
+  STAGED_CARD_BATCH_MATCH_TOOL_NAME,
+  STAGED_CARD_WHOLE_CARD_MERGE_BATCH_TOOL_NAME
+} from "@novel-extractor/tools";
+import {
+  buildBatchMatchStageContext,
   buildExtractStageContext,
   buildFieldBatchMergeStageContext,
   buildIndexStageContext,
   buildIndexSummaryReevaluationStageContext,
   buildMatchStageContext,
   buildToolCallCorrectionStageContext,
+  buildWholeCardMergeBatchStageContext,
   buildWholeCardMergeStageContext,
   decideMergeContextMode
 } from "./stagedCardPrompts";
@@ -129,6 +135,55 @@ describe("staged card prompt contexts", () => {
     });
   });
 
+  it("builds one batch match request containing every candidate and its own index pool", () => {
+    const secondCandidate = {
+      ...candidate,
+      candidateId: "candidate-0002",
+      cardName: "银月",
+      cardMarkdown: "### 银月\n\n- 身份：器灵\n",
+      evidence: [{ chapterTitle: "第596章", excerpt: "BATCH-MATCH-EVIDENCE-MUST-STAY-OUT" }]
+    };
+    const context = buildBatchMatchStageContext({
+      outputFileName: "[报告]角色卡.md",
+      indexHash: "batch-index-hash",
+      batchId: "match-batch-0001",
+      items: [
+        { candidate, indexCards: [indexCards[0]!] },
+        { candidate: secondCandidate, indexCards: [indexCards[1]!] }
+      ]
+    });
+
+    const body = context.messages.map((message) => message.content).join("\n");
+    const payload = JSON.parse(context.messages[1]?.content ?? "{}") as {
+      items?: Array<{
+        candidate: { candidateId: string; cardMarkdown: string };
+        indexCards: Array<{ cardId: string }>;
+      }>;
+    };
+    expect(payload.items?.map((item) => item.candidate.candidateId)).toEqual([
+      candidate.candidateId,
+      secondCandidate.candidateId
+    ]);
+    expect(payload.items?.map((item) => item.candidate.cardMarkdown)).toEqual([
+      candidate.cardMarkdown,
+      secondCandidate.cardMarkdown
+    ]);
+    expect(payload.items?.map((item) => item.indexCards.map((card) => card.cardId))).toEqual([
+      [indexCards[0]!.cardId],
+      [indexCards[1]!.cardId]
+    ]);
+    expect(body).not.toContain(candidate.evidence[0].excerpt);
+    expect(body).not.toContain("BATCH-MATCH-EVIDENCE-MUST-STAY-OUT");
+    expect(body).not.toContain("card-hash-1");
+    expect(body).not.toContain("card-hash-2");
+    expect(context.toolNames).toEqual([STAGED_CARD_BATCH_MATCH_TOOL_NAME]);
+    expect(context.manifest).toMatchObject({
+      stage: "match",
+      batchId: "match-batch-0001",
+      enabledTools: [STAGED_CARD_BATCH_MATCH_TOOL_NAME]
+    });
+  });
+
   it("keeps the v1 missing-tool correction payload on the legacy shape", () => {
     const previousContext = buildMatchStageContext({
       outputFileName: "[报告]角色卡.md",
@@ -212,6 +267,87 @@ describe("staged card prompt contexts", () => {
       mergeMode: "whole_card",
       candidateId: candidate.candidateId,
       enabledTools: ["apply_whole_card_changes", "skip_report_card_changes", "reject_report_card_match"]
+    });
+  });
+
+  it("builds one whole-card merge batch with every batch item and candidate", () => {
+    const relatedCandidate = {
+      ...candidate,
+      candidateId: "candidate-0002",
+      cardName: "韩立别名补充",
+      cardMarkdown: "### 韩立别名补充\n\n- 经历：新增经历\n"
+    };
+    const thirdCandidate = {
+      ...candidate,
+      candidateId: "candidate-0003",
+      cardName: "银月",
+      cardMarkdown: "### 银月\n\n- 身份：器灵\n"
+    };
+    const context = buildWholeCardMergeBatchStageContext({
+      outputFileName: "[报告]角色卡.md",
+      reportHash: "batch-report-hash",
+      indexHash: "batch-index-hash",
+      batchId: "merge-batch-0001",
+      items: [
+        {
+          batchItemId: "merge-item-han-li",
+          candidates: [candidate, relatedCandidate],
+          matchedCards: [
+            { ...indexCards[0]!, cardMarkdown: "### 韩立\n\n- 身份：旧身份\n" }
+          ]
+        },
+        {
+          batchItemId: "merge-item-yin-yue",
+          candidates: [thirdCandidate],
+          matchedCards: [
+            { ...indexCards[1]!, cardMarkdown: "### 银月\n\n- 身份：旧器灵\n" }
+          ]
+        }
+      ],
+      templateRules: "保留旧事实并批量合并。",
+      summaryTargetChars: 200
+    });
+
+    const payload = JSON.parse(context.messages[1]?.content ?? "{}") as {
+      items?: Array<{
+        batchItemId: string;
+        candidates: Array<{ candidateId: string; cardMarkdown: string }>;
+        matchedCards: Array<Record<string, unknown>>;
+      }>;
+    };
+    expect(payload.items?.map((item) => item.batchItemId)).toEqual([
+      "merge-item-han-li",
+      "merge-item-yin-yue"
+    ]);
+    expect(payload.items?.map((item) => item.candidates.map((item) => item.candidateId))).toEqual([
+      [candidate.candidateId, relatedCandidate.candidateId],
+      [thirdCandidate.candidateId]
+    ]);
+    expect(payload.items?.flatMap((item) => item.candidates.map((item) => item.cardMarkdown))).toEqual([
+      candidate.cardMarkdown,
+      relatedCandidate.cardMarkdown,
+      thirdCandidate.cardMarkdown
+    ]);
+    expect(payload.items?.flatMap((item) => item.matchedCards)).toEqual([
+      {
+        cardId: indexCards[0]!.cardId,
+        cardName: indexCards[0]!.cardName,
+        summary: indexCards[0]!.summary,
+        cardMarkdown: "### 韩立\n\n- 身份：旧身份\n"
+      },
+      {
+        cardId: indexCards[1]!.cardId,
+        cardName: indexCards[1]!.cardName,
+        summary: indexCards[1]!.summary,
+        cardMarkdown: "### 银月\n\n- 身份：旧器灵\n"
+      }
+    ]);
+    expect(context.toolNames).toEqual([STAGED_CARD_WHOLE_CARD_MERGE_BATCH_TOOL_NAME]);
+    expect(context.manifest).toMatchObject({
+      stage: "merge",
+      mergeMode: "whole_card",
+      batchId: "merge-batch-0001",
+      enabledTools: [STAGED_CARD_WHOLE_CARD_MERGE_BATCH_TOOL_NAME]
     });
   });
 

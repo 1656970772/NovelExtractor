@@ -46,14 +46,17 @@ import {
   executeBuiltinFileTool,
   getEnabledToolDefinitions,
   reportCardMergeToolNames,
+  STAGED_CARD_BATCH_MATCH_TOOL_NAME,
+  STAGED_CARD_WHOLE_CARD_MERGE_BATCH_TOOL_NAME,
   ToolExecutionError,
   type ReportCardChangeExecutionScope
 } from "@novel-extractor/tools";
-import type { TemplateDto } from "../shared/ipcTypes";
+import type { StagedBatchingSettingsDto, TemplateDto } from "../shared/ipcTypes";
 import { redactSecrets, type MemoryCredentialStore } from "./credentials";
 import {
   createModelFallbackPlan,
-  type ModelFallbackCandidate
+  type ModelFallbackCandidate,
+  type ModelFallbackPreference
 } from "./modelFallbackPlan";
 import type {
   MiniMaxTokenPlanWaitContext,
@@ -71,6 +74,7 @@ import {
   isNonRetryableContextLimitFailure
 } from "./llmFailureClassification";
 import { planTemplateBatches } from "./templateBatchPlanner";
+import { createAdaptiveConcurrencyRamp } from "./adaptiveConcurrencyRamp";
 import {
   runTemplateBatchPipelines,
   TemplateBatchPipelineAbortError,
@@ -100,7 +104,7 @@ import {
 import {
   calculateStagedModelInputBudgetChars,
   ensureStagedCardReportIndex,
-  extractStagedCardArtifact,
+  reviewStagedCardCandidateScopes,
   runStagedCardPipeline as runStagedCardPipelineDefault,
   StagedCardPipelineError,
   type StagedCardMergeToolExecutionInput,
@@ -108,8 +112,10 @@ import {
   type StagedCardPipelineModelRequest,
   type StagedCardPipelineModelResponse,
   type StagedCardPipelineResult,
-  type StagedCardReportIndexChangeEvent
+  type StagedCardReportIndexChangeEvent,
+  type StagedModelRequestCompatibility
 } from "./stagedCardPipeline";
+import type { StagedCardProcessingState } from "./stagedCardArtifacts";
 
 interface WindowRunJobInput {
   id: string;
@@ -188,6 +194,9 @@ export interface WindowRunServiceOptions {
   onTokenPlanWaitEnded?(input: { jobId: string }): Promise<void> | void;
   onRuntimeState(state: JobRuntimeState): Promise<void> | void;
   providerStore: MainProviderStore;
+  /** Undefined keeps the legacy automatic order; an array is the complete ordered retry list. */
+  retryModels?: readonly ModelFallbackPreference[];
+  stagedBatching?: StagedBatchingSettingsDto;
   registerReport(input: { path: string; report: ReportAsset }): Promise<void> | void;
   /** Allows a runtime integration test to replace the pure staged coordinator. */
   runStagedCardPipeline?: StagedCardPipelineRunner;
@@ -210,6 +219,11 @@ const NO_TOOL_FEE: FeeAmount = {
   currency: "CNY"
 };
 const DEFAULT_CONFIG = getDefaultConfig();
+const DEFAULT_STAGED_BATCHING: StagedBatchingSettingsDto = {
+  candidateScreeningBatchSize:
+    DEFAULT_CONFIG.stagedCardFlowDefaults.batching.candidateScreening.defaultSize,
+  mergeBatchSize: DEFAULT_CONFIG.stagedCardFlowDefaults.batching.merge.defaultSize
+};
 const TEMPLATE_PROMPT_PROFILE_DEFAULTS = DEFAULT_CONFIG.templatePromptProfileDefaults;
 const COVERAGE_INDEX_DEFAULTS = DEFAULT_CONFIG.coverageIndexDefaults;
 const EMPTY_USAGE: TokenUsage = {
@@ -287,6 +301,8 @@ interface RuntimeChatClient {
     messages: ChatCompletionMessage[];
     tools: ToolDefinition[];
     toolChoice?: ToolChoice;
+    manifest: StagedContextManifest;
+    candidateRequirement?: StagedModelRequestCompatibility;
     beforeCandidateAttempt?: () => void | Promise<void>;
     onRequestPrepared?: (snapshot: PreparedChatCompletionRequest) => void | Promise<void>;
     onTokenPlanWait?: (delayMs: number) => void | Promise<void>;
@@ -294,6 +310,8 @@ interface RuntimeChatClient {
   }): Promise<ChatCompletionResult>;
   currentCandidate(): ModelFallbackCandidate;
   contextWindowTokens(): number | undefined;
+  sensitiveRecoveryManifest(): StagedContextManifest | undefined;
+  ensureRequestCompatible(request: StagedModelRequestCompatibility): Promise<boolean>;
   restoreInitialCandidate(reason: string): Promise<boolean>;
   createFallbackSession(): {
     maxSwitchesPerRetrySequence: number;
@@ -449,13 +467,69 @@ const STAGED_CARD_TOOL_SCHEMA_OPTIONS = {
   }
 } as const;
 
+function stagedToolSchemaChars(toolNames: readonly string[]): number {
+  if (toolNames.length === 0) return 0;
+  return Array.from(
+    JSON.stringify(
+      getEnabledToolDefinitions([...toolNames], STAGED_CARD_TOOL_SCHEMA_OPTIONS).map(toLlmToolDefinition)
+    )
+  ).length;
+}
+
+export interface StagedScopeReviewStats {
+  extracted: number;
+  accepted: number;
+  rejected: number;
+  uncertain: number;
+  pending: number;
+  skipped: number;
+}
+
+/**
+ * Summarizes durable review decisions independently of the candidate's later
+ * match/merge status. This keeps resumed candidates in their original scope
+ * bucket and leaves unreviewed/sensitive candidates visible instead of
+ * silently treating them as accepted.
+ */
+export function summarizeStagedScopeReviews(
+  state: Pick<StagedCardProcessingState, "candidates">
+): StagedScopeReviewStats {
+  const stats: StagedScopeReviewStats = {
+    extracted: state.candidates.length,
+    accepted: 0,
+    rejected: 0,
+    uncertain: 0,
+    pending: 0,
+    skipped: 0
+  };
+
+  for (const candidate of state.candidates) {
+    switch (candidate.scopeReview?.result) {
+      case "accepted":
+        stats.accepted += 1;
+        break;
+      case "rejected_out_of_scope":
+        stats.rejected += 1;
+        break;
+      case "uncertain":
+        stats.uncertain += 1;
+        break;
+      default:
+        if (candidate.status === "skipped_sensitive") {
+          stats.skipped += 1;
+        } else {
+          stats.pending += 1;
+        }
+        break;
+    }
+  }
+
+  return stats;
+}
+
 const STAGED_MERGE_TOOL_SCHEMA_CHARS = Math.max(
   ...Object.values(DEFAULT_CONFIG.stagedCardFlowDefaults.stageToolNames.merge).map((names) =>
-    Array.from(
-      JSON.stringify(
-        getEnabledToolDefinitions([...names], STAGED_CARD_TOOL_SCHEMA_OPTIONS).map(toLlmToolDefinition)
-      )
-    ).length
+    stagedToolSchemaChars(names)
   )
 );
 
@@ -536,6 +610,10 @@ function createStagedRulesSemanticHash(
         promptConfigurationVersion: STAGED_PROMPT_CONFIGURATION_VERSION,
         templatePlacement: "system_full_text",
         templateContentHash,
+        scopeReviewPolicy: {
+          maxUncertainRetries:
+            DEFAULT_CONFIG.stagedCardFlowDefaults.scopeReviewMaxUncertainRetries
+        },
         stagePromptRules: STAGED_CARD_COVERAGE_HASH_COMPATIBILITY_PROMPT_CONTRACT,
         stagedCardFlowDefaults: STAGED_CARD_COVERAGE_HASH_COMPATIBILITY_DEFAULTS
       });
@@ -1108,6 +1186,8 @@ function createStagedRetryModelFallback(
   chatClient: RuntimeChatClient
 ): NonNullable<StagedCardPipelineInput["retryModelFallback"]> {
   return {
+    sensitiveRecoveryManifest: () => chatClient.sensitiveRecoveryManifest(),
+    ensureRequestCompatible: (request) => chatClient.ensureRequestCompatible(request),
     createSession() {
       const session = chatClient.createFallbackSession();
       return {
@@ -1240,10 +1320,17 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         : request.stage === "merge"
           ? [...DEFAULT_CONFIG.stagedCardFlowDefaults.stageToolNames.merge[request.context.manifest.mergeMode!]]
           : [...DEFAULT_CONFIG.stagedCardFlowDefaults.stageToolNames[request.stage]];
-    if (
-      request.toolNames.length !== configuredToolNames.length ||
-      request.toolNames.some((name, index) => name !== configuredToolNames[index])
-    ) {
+    const usesBatchProtocol =
+      request.toolNames.length === 1 &&
+      request.context.manifest.batchId !== undefined &&
+      ((request.stage === "match" && request.toolNames[0] === STAGED_CARD_BATCH_MATCH_TOOL_NAME) ||
+        (request.stage === "merge" &&
+          request.context.manifest.mergeMode === "whole_card" &&
+          request.toolNames[0] === STAGED_CARD_WHOLE_CARD_MERGE_BATCH_TOOL_NAME));
+    const usesConfiguredProtocol =
+      request.toolNames.length === configuredToolNames.length &&
+      request.toolNames.every((name, index) => name === configuredToolNames[index]);
+    if (!usesConfiguredProtocol && !usesBatchProtocol) {
       throw new Error(
         `staged ${request.stage} stage received a tool list outside the configured whitelist`
       );
@@ -1311,9 +1398,16 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
       error: Error;
       nextRetryDelayMs: number;
     }): Promise<void> | void;
+    onRetryableFailureLog?(input: {
+      error: Error;
+      nextRetryDelayMs: number;
+      rateLimited: boolean;
+    }): Promise<void> | void;
+    requestRetryDelayMs: number;
     windowId: string;
+    windowIndex?: number;
     windowLabel: string;
-    waitForRequestRetry?(delayMs: number): Promise<void>;
+    waitForRequestRetry(delayMs: number): Promise<void>;
   }): {
     model: StagedCardPipelineInput["model"];
   } {
@@ -1341,6 +1435,9 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
       model: {
         async complete(request): Promise<StagedCardPipelineModelResponse> {
           const toolDefinitions = getStagedToolDefinitions(request);
+          const toolSchemaChars = toolDefinitions.length === 0
+            ? 0
+            : Array.from(JSON.stringify(toolDefinitions)).length;
           const requestCandidate = input.chatClient.currentCandidate();
           const secrets = await getReportRedactionSecrets(requestCandidate.providerConfigId);
           input.batchLogger.setSecrets(secrets);
@@ -1351,11 +1448,14 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
                 messages: request.context.messages,
                 tools: toolDefinitions,
                 toolChoice: request.toolChoice,
+                manifest: request.context.manifest,
+                candidateRequirement: {
+                  inputChars: request.context.manifest.inputChars,
+                  estimatedOutputChars: request.context.manifest.estimatedOutputChars,
+                  toolSchemaChars
+                },
                 beforeCandidateAttempt: () => {
                   const currentBudget = resolveStagedContextBudget(input.chatClient.contextWindowTokens());
-                  const toolSchemaChars = toolDefinitions.length === 0
-                    ? 0
-                    : Array.from(JSON.stringify(toolDefinitions)).length;
                   const budgetChars = calculateStagedModelInputBudgetChars({
                     defaults: DEFAULT_CONFIG.stagedCardFlowDefaults,
                     contextBudget: {
@@ -1424,10 +1524,17 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
                   : { 合并模式: request.context.manifest.mergeMode }),
                 ...(request.context.manifest.batchId === undefined
                   ? {}
-                  : { 字段批次ID: request.context.manifest.batchId }),
+                  : { 阶段批次ID: request.context.manifest.batchId }),
                 上下文字符数: request.context.manifest.inputChars,
                 ...createLlmFailureDiagnosticLogValue(error)
               });
+
+              if (
+                error instanceof StagedCardPipelineError &&
+                error.code === "MODEL_INTERACTION_CONTEXT_BUDGET_EXCEEDED"
+              ) {
+                throw error;
+              }
 
               if (isNonRetryableContextLimitFailure(error, DEFAULT_CONFIG.llmFailurePolicyDefaults)) {
                 throw new StagedModelRequestError({
@@ -1462,16 +1569,46 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
               }
               const tokenPlanRetryDelayMs =
                 await input.chatClient.resolveTokenPlanRetryDelay(error);
-              if (tokenPlanRetryDelayMs === undefined) {
+              if (tokenPlanRetryDelayMs !== undefined) {
+                await appendTokenPlanWaitLog(tokenPlanRetryDelayMs, request);
+                await waitForTokenPlanReset(
+                  input.job.id,
+                  tokenPlanRetryDelayMs,
+                  input.waitForRequestRetry
+                );
+                continue;
+              }
+
+              const classification = classifyLlmFailure(
+                error,
+                DEFAULT_CONFIG.llmFailurePolicyDefaults
+              );
+              if (!classification.retryable) {
                 throw error;
               }
 
-              await appendTokenPlanWaitLog(tokenPlanRetryDelayMs, request);
-              await waitForTokenPlanReset(
-                input.job.id,
-                tokenPlanRetryDelayMs,
-                input.waitForRequestRetry
-              );
+              const requestRetryDelayMs = Math.max(1, input.requestRetryDelayMs);
+              const retryError = new Error(toSafeErrorMessage(error, failedSecrets));
+              await input.batchLogger.append(["错误", "批次重试"], {
+                批次ID: input.batch.batchId,
+                窗口ID: input.windowId,
+                ...(input.windowIndex === undefined ? {} : { 窗口序号: input.windowIndex }),
+                窗口: input.windowLabel,
+                阶段: request.stage,
+                供应商: failedCandidate.providerDisplayName,
+                模型: failedCandidate.modelId,
+                错误: retryError.message,
+                失败分类: classification.reason,
+                下次重试延迟毫秒: requestRetryDelayMs,
+                上下文字符数: request.context.manifest.inputChars
+              });
+              await input.onRetryableFailureLog?.({
+                error: retryError,
+                nextRetryDelayMs: requestRetryDelayMs,
+                rateLimited: isRateLimitError(error)
+              });
+              await input.waitForRequestRetry(requestRetryDelayMs);
+              await input.chatClient.restoreInitialCandidate("retryable_request_failure");
             }
           }
           const usageDelta = mapUsage(completion.normalizedUsage);
@@ -1527,7 +1664,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
             : { 合并模式: decision.context.mergeMode }),
           ...(decision.context.batchId === undefined
             ? {}
-            : { 字段批次ID: decision.context.batchId }),
+            : { 阶段批次ID: decision.context.batchId }),
           输入包含原文: decision.context.containsRawNovelText,
           敏感输入作用域: decision.context.scope,
           处置: decision.action === "block" ? "block_stage" : decision.action,
@@ -1607,6 +1744,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
   async function createRuntimeChatClient(input: {
     batchId?: string;
     job: WindowRunJobInput;
+    onRateLimit?(): Promise<void> | void;
     taskLogger?: TaskTextLogger;
   }): Promise<RuntimeChatClient> {
     const { job } = input;
@@ -1644,21 +1782,24 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         }))
       })),
       job.input.providerConfigId,
-      job.input.modelId
+      job.input.modelId,
+      options.retryModels
     );
     const explicitInitialCandidate = explicitCandidate();
     const initialCandidate =
       job.input.modelSelectionMode === "auto"
         ? fallbackPlan.current() ?? explicitInitialCandidate
         : explicitInitialCandidate;
-    let currentCandidate = initialCandidate;
-    let client = createClientForCandidate(currentCandidate);
-    const maxSwitches = maxAutoFallbackSwitches(fallbackPlan.candidateCount());
     interface FallbackSessionState {
       attemptedCandidateKeys: Set<string>;
       selectedCandidateKey?: string;
     }
     let activeAvailabilitySession: FallbackSessionState | undefined;
+    let sensitiveRecoveryCause: unknown;
+    let activeSensitiveRecoveryManifest: StagedContextManifest | undefined;
+    let currentCandidate = initialCandidate;
+    let client = createClientForCandidate(currentCandidate);
+    const maxSwitches = maxAutoFallbackSwitches(fallbackPlan.candidateCount());
     const tokenPlanFailureChecks = new WeakMap<object, Promise<number | undefined>>();
 
     function tokenPlanWaitContext(candidate: ModelFallbackCandidate): MiniMaxTokenPlanWaitContext {
@@ -1684,8 +1825,55 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
       );
 
       return new OpenAiCompatibleClient(provider, llmCredentialStore, {
-        fetch: options.fetch
+        fetch: options.fetch,
+        ...(activeSensitiveRecoveryManifest === undefined
+          ? {}
+          : { retry: { maxAttempts: 1 } }),
+        toolChoiceUnsupportedMessageFragments:
+          DEFAULT_CONFIG.llmFailurePolicyDefaults.toolChoiceUnsupportedMessageFragments
       });
+    }
+
+    function contextWindowTokensForCandidate(
+      candidate: ModelFallbackCandidate
+    ): number | undefined {
+      const { provider } = registry.resolveModelRef(
+        `${candidate.providerConfigId}/${candidate.modelId}`
+      );
+      return provider.models.find((model) => model.id === candidate.modelId)?.contextWindow;
+    }
+
+    function candidateInputBudgetChars(
+      candidate: ModelFallbackCandidate,
+      request: StagedModelRequestCompatibility
+    ): number {
+      const budget = resolveStagedContextBudget(contextWindowTokensForCandidate(candidate));
+      return calculateStagedModelInputBudgetChars({
+        defaults: DEFAULT_CONFIG.stagedCardFlowDefaults,
+        contextBudget: {
+          contextWindowTokens: budget.contextWindowTokens,
+          estimatedCharsPerToken: budget.estimatedCharsPerToken,
+          toolSchemaChars: request.toolSchemaChars
+        },
+        estimatedOutputChars: request.estimatedOutputChars,
+        toolSchemaChars: request.toolSchemaChars
+      });
+    }
+
+    function candidateAcceptsRequest(
+      candidate: ModelFallbackCandidate,
+      request: StagedModelRequestCompatibility
+    ): boolean {
+      return request.inputChars <= candidateInputBudgetChars(candidate, request);
+    }
+
+    function noCompatibleRetryModelError(
+      request: StagedModelRequestCompatibility
+    ): StagedCardPipelineError {
+      return new StagedCardPipelineError(
+        "MODEL_INTERACTION_CONTEXT_BUDGET_EXCEEDED",
+        `staged request requires ${request.inputChars} input characters, but no configured retry model has enough context capacity`
+      );
     }
 
     async function applyCandidateSwitch(
@@ -1720,14 +1908,26 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
 
     async function appendSkippedCandidateLog(
       candidate: ModelFallbackCandidate,
-      reason: "credential_unavailable" | "known_quota_blocked",
-      retryDelayMs?: number
+      reason: "credential_unavailable" | "known_quota_blocked" | "context_budget_exceeded",
+      details?: {
+        retryDelayMs?: number;
+        requiredInputChars?: number;
+        budgetChars?: number;
+      }
     ): Promise<void> {
       const value = {
         ...(input.batchId ? { 批次ID: input.batchId } : {}),
         候选模型: formatModelCandidate(candidate),
         跳过原因: reason,
-        ...(retryDelayMs === undefined ? {} : { 预计恢复等待毫秒: retryDelayMs })
+        ...(details?.retryDelayMs === undefined
+          ? {}
+          : { 预计恢复等待毫秒: details.retryDelayMs }),
+        ...(details?.requiredInputChars === undefined
+          ? {}
+          : { 请求输入字符数: details.requiredInputChars }),
+        ...(details?.budgetChars === undefined
+          ? {}
+          : { 模型输入预算字符数: details.budgetChars })
       };
       await input.taskLogger?.append(["上下文", "候选模型跳过"], value);
       if (options.taskLogger && options.taskLogger !== input.taskLogger) {
@@ -1736,7 +1936,8 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
     }
 
     async function selectNextAvailableCandidate(
-      state: FallbackSessionState
+      state: FallbackSessionState,
+      request?: StagedModelRequestCompatibility
     ): Promise<ModelFallbackCandidate | undefined> {
       for (let index = 0; index < fallbackPlan.candidateCount(); index += 1) {
         const candidate = fallbackPlan.advance();
@@ -1755,7 +1956,14 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         }
         const retryDelayMs = options.tokenPlanWaitGate?.getRemainingDelayMs(context);
         if (retryDelayMs !== undefined) {
-          await appendSkippedCandidateLog(candidate, "known_quota_blocked", retryDelayMs);
+          await appendSkippedCandidateLog(candidate, "known_quota_blocked", { retryDelayMs });
+          continue;
+        }
+        if (request && !candidateAcceptsRequest(candidate, request)) {
+          await appendSkippedCandidateLog(candidate, "context_budget_exceeded", {
+            requiredInputChars: request.inputChars,
+            budgetChars: candidateInputBudgetChars(candidate, request)
+          });
           continue;
         }
         state.selectedCandidateKey = key;
@@ -1769,18 +1977,37 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         return currentCandidate;
       },
       contextWindowTokens() {
-        const { provider } = registry.resolveModelRef(
-          `${currentCandidate.providerConfigId}/${currentCandidate.modelId}`
+        return contextWindowTokensForCandidate(currentCandidate);
+      },
+      sensitiveRecoveryManifest() {
+        return activeSensitiveRecoveryManifest;
+      },
+      async ensureRequestCompatible(request) {
+        if (candidateAcceptsRequest(currentCandidate, request)) return true;
+        const state = activeAvailabilitySession ?? {
+          attemptedCandidateKeys: new Set([modelCandidateKey(currentCandidate)])
+        };
+        state.attemptedCandidateKeys.add(modelCandidateKey(currentCandidate));
+        await appendSkippedCandidateLog(currentCandidate, "context_budget_exceeded", {
+          requiredInputChars: request.inputChars,
+          budgetChars: candidateInputBudgetChars(currentCandidate, request)
+        });
+        const switched = await applyCandidateSwitch(
+          await selectNextAvailableCandidate(state, request),
+          "context_budget_exceeded"
         );
-        return provider.models.find((model) => model.id === currentCandidate.modelId)?.contextWindow;
+        if (switched) activeAvailabilitySession = state;
+        return switched;
       },
       async restoreInitialCandidate(reason) {
         activeAvailabilitySession = undefined;
+        activeSensitiveRecoveryManifest = undefined;
+        sensitiveRecoveryCause = undefined;
         fallbackPlan.reset();
         return applyCandidateSwitch(initialCandidate, reason);
       },
       createFallbackSession() {
-        const state: FallbackSessionState = {
+        const state: FallbackSessionState = activeAvailabilitySession ?? {
           attemptedCandidateKeys: new Set([modelCandidateKey(currentCandidate)])
         };
         return {
@@ -1815,12 +2042,54 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
           activeAvailabilitySession ?? {
             attemptedCandidateKeys: new Set([modelCandidateKey(currentCandidate)])
           };
-        let mandatoryFallbackActive = activeAvailabilitySession !== undefined;
+        let mandatoryFallbackActive =
+          activeAvailabilitySession !== undefined || activeSensitiveRecoveryManifest !== undefined;
         for (;;) {
+          if (
+            chatInput.candidateRequirement &&
+            !candidateAcceptsRequest(currentCandidate, chatInput.candidateRequirement)
+          ) {
+            callFallbackState.attemptedCandidateKeys.add(modelCandidateKey(currentCandidate));
+            await appendSkippedCandidateLog(currentCandidate, "context_budget_exceeded", {
+              requiredInputChars: chatInput.candidateRequirement.inputChars,
+              budgetChars: candidateInputBudgetChars(
+                currentCandidate,
+                chatInput.candidateRequirement
+              )
+            });
+            const switched = await applyCandidateSwitch(
+              await selectNextAvailableCandidate(
+                callFallbackState,
+                chatInput.candidateRequirement
+              ),
+              "context_budget_exceeded"
+            );
+            if (!switched) {
+              if (activeSensitiveRecoveryManifest !== undefined) throw sensitiveRecoveryCause;
+              throw noCompatibleRetryModelError(chatInput.candidateRequirement);
+            }
+            activeAvailabilitySession = callFallbackState;
+            switchCount += 1;
+            continue;
+          }
           const tokenPlanWaitDelayMs = options.tokenPlanWaitGate?.getRemainingDelayMs(
             currentTokenPlanWaitContext()
           );
           if (tokenPlanWaitDelayMs !== undefined) {
+            if (activeSensitiveRecoveryManifest !== undefined) {
+              callFallbackState.attemptedCandidateKeys.add(modelCandidateKey(currentCandidate));
+              const switched = await applyCandidateSwitch(
+                await selectNextAvailableCandidate(
+                  callFallbackState,
+                  chatInput.candidateRequirement
+                ),
+                "known_quota_blocked"
+              );
+              if (!switched) throw sensitiveRecoveryCause;
+              activeAvailabilitySession = callFallbackState;
+              switchCount += 1;
+              continue;
+            }
             await chatInput.onTokenPlanWait?.(tokenPlanWaitDelayMs);
             if (chatInput.waitForTokenPlan) {
               await chatInput.waitForTokenPlan(tokenPlanWaitDelayMs);
@@ -1841,17 +2110,30 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
             });
             if (
               activeAvailabilitySession === callFallbackState &&
-              callFallbackState.selectedCandidateKey === modelCandidateKey(currentCandidate)
+              callFallbackState.selectedCandidateKey === modelCandidateKey(currentCandidate) &&
+              activeSensitiveRecoveryManifest === undefined
             ) {
               activeAvailabilitySession = undefined;
             }
             return result;
           } catch (error) {
+            if (isRateLimitError(error)) {
+              try {
+                await input.onRateLimit?.();
+              } catch {
+                // Concurrency learning is best-effort and must not replace the provider error.
+              }
+            }
             const classification = classifyLlmFailure(error, DEFAULT_CONFIG.llmFailurePolicyDefaults);
             const sensitiveFailure = isSensitiveInputFailure(
               error,
               DEFAULT_CONFIG.llmFailurePolicyDefaults
             );
+            if (sensitiveFailure && activeSensitiveRecoveryManifest === undefined) {
+              activeSensitiveRecoveryManifest = chatInput.manifest;
+              sensitiveRecoveryCause = error;
+              activeAvailabilitySession = callFallbackState;
+            }
             if (classification.switchable) {
               const tokenPlanFailureCheck = options.tokenPlanWaitGate?.recordFailure(
                 currentTokenPlanWaitContext(),
@@ -1865,25 +2147,35 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
               }
             }
             if (sensitiveFailure) mandatoryFallbackActive = true;
+            const sensitiveRecoveryActive = activeSensitiveRecoveryManifest !== undefined;
             const autoFallbackEnabled =
               !sensitiveFailure &&
-              (job.input.modelSelectionMode === "auto" || mandatoryFallbackActive) &&
-              classification.switchable;
+              (sensitiveRecoveryActive ||
+                ((job.input.modelSelectionMode === "auto" || mandatoryFallbackActive) &&
+                  classification.switchable));
             if (
               fallbackPlan.candidateCount() === 0 ||
               (!autoFallbackEnabled && !sensitiveFailure) ||
               switchCount >= maxSwitches
             ) {
+              if (sensitiveRecoveryActive) throw sensitiveRecoveryCause;
               throw error;
             }
 
             callFallbackState.attemptedCandidateKeys.add(modelCandidateKey(currentCandidate));
-            const nextCandidate = await selectNextAvailableCandidate(callFallbackState);
+            const nextCandidate = await selectNextAvailableCandidate(
+              callFallbackState,
+              chatInput.candidateRequirement
+            );
             const switched = await applyCandidateSwitch(
               nextCandidate,
               sensitiveFailure ? "sensitive_input" : classification.reason
             );
-            if (!switched) throw error;
+            if (!switched) {
+              if (sensitiveRecoveryActive) throw sensitiveRecoveryCause;
+              throw error;
+            }
+            if (sensitiveRecoveryActive) activeAvailabilitySession = callFallbackState;
             switchCount += 1;
           }
         }
@@ -2209,6 +2501,8 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
   }
 
   function createParallelTemplateBatchRuntimeFacade(input: {
+    initialCompletedTemplateTargetCount: number;
+    initialSkippedTemplateTargetCount: number;
     job: WindowRunJobInput;
     runPipelines(): Promise<void>;
     totalTemplateTargetCount: number;
@@ -2502,8 +2796,8 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
           jobId: input.job.id,
           status: "running",
           totalTemplateTargetCount: input.totalTemplateTargetCount,
-          completedTemplateTargetCount: 0,
-          skippedTemplateTargetCount: 0,
+          completedTemplateTargetCount: input.initialCompletedTemplateTargetCount,
+          skippedTemplateTargetCount: input.initialSkippedTemplateTargetCount,
           executedTemplateTargetCount: 0,
           executedWindowElapsedMs: 0,
           usage: { ...EMPTY_USAGE },
@@ -2662,8 +2956,20 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         if (!state) {
           return;
         }
-        state.completedTemplateTargetCount += progress.completedTemplateTargetCount;
-        state.skippedTemplateTargetCount += progress.skippedTemplateTargetCount;
+        const previouslyCoveredTemplateTargetCount = Math.max(
+          0,
+          Math.min(
+            progress.previouslyCoveredTemplateTargetCount ?? 0,
+            progress.completedTemplateTargetCount,
+            progress.skippedTemplateTargetCount
+          )
+        );
+        const newlyCompletedTemplateTargetCount =
+          progress.completedTemplateTargetCount - previouslyCoveredTemplateTargetCount;
+        const newlySkippedTemplateTargetCount =
+          progress.skippedTemplateTargetCount - previouslyCoveredTemplateTargetCount;
+        state.completedTemplateTargetCount += newlyCompletedTemplateTargetCount;
+        state.skippedTemplateTargetCount += newlySkippedTemplateTargetCount;
         state.executedTemplateTargetCount += progress.executedTemplateTargetCount;
         state.executedWindowElapsedMs += Math.max(0, progress.executedWindowElapsedMs ?? 0);
         if (progress.usageAlreadyPersisted !== true) {
@@ -2672,8 +2978,8 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         await saveState();
         await emit("job.window.completed", {
           jobId: input.job.id,
-          completedTemplateTargetCount: progress.completedTemplateTargetCount,
-          skippedTemplateTargetCount: progress.skippedTemplateTargetCount,
+          completedTemplateTargetCount: newlyCompletedTemplateTargetCount,
+          skippedTemplateTargetCount: newlySkippedTemplateTargetCount,
           executedTemplateTargetCount: progress.executedTemplateTargetCount,
           usage: progress.usage,
           fee: NO_TOOL_FEE,
@@ -2697,6 +3003,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
     shouldAbort(): unknown;
     abortSignal: AbortSignal;
     retrievalEngine?: ReportCardRetrievalEngine;
+    requestRetryDelayMs: number;
     totalWindowCount: number;
     waitForRequestRetry(delayMs: number): Promise<void>;
   }): Promise<TemplateBatchPipelineProcessResult> {
@@ -2716,6 +3023,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         completedTemplateTargetCount: input.batch.templates.length,
         skippedTemplateTargetCount: input.batch.templates.length,
         executedTemplateTargetCount: 0,
+        previouslyCoveredTemplateTargetCount: input.batch.templates.length,
         usage: { ...EMPTY_USAGE }
       };
     }
@@ -2786,7 +3094,21 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
               totalWindowCount: input.totalWindowCount
             })
           ),
+        onRetryableFailureLog: ({ error, nextRetryDelayMs, rateLimited }) =>
+          options.taskLogger?.append(
+            ["简要流程", rateLimited ? "限流" : "执行失败"],
+            createBatchBriefLogValue({
+              batch: input.batch,
+              error,
+              manifestWindow: input.manifestWindow,
+              nextRetryDelayMs,
+              templates: input.batch.templates,
+              totalWindowCount: input.totalWindowCount
+            })
+          ),
+        requestRetryDelayMs: input.requestRetryDelayMs,
         windowId: input.manifestWindow.windowId,
+        windowIndex: input.manifestWindow.index + 1,
         windowLabel: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
         waitForRequestRetry: input.waitForRequestRetry
       });
@@ -2815,6 +3137,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         },
         reportRelativePath,
         defaults: DEFAULT_CONFIG.stagedCardFlowDefaults,
+        batching: { ...(options.stagedBatching ?? DEFAULT_STAGED_BATCHING) },
         rulesSemanticHash,
         model: modelAdapter.model,
         sensitiveInput: createStagedSensitiveInputRuntimeHandling({
@@ -2824,6 +3147,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         contextWindowTokens: contextBudget.contextWindowTokens,
         estimatedCharsPerToken: contextBudget.estimatedCharsPerToken,
         toolSchemaChars: STAGED_MERGE_TOOL_SCHEMA_CHARS,
+        resolveToolSchemaChars: stagedToolSchemaChars,
         resolveContextBudget: () => {
           const current = resolveStagedContextBudget(input.chatClient.contextWindowTokens());
           return {
@@ -2851,13 +3175,15 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
           appendReportCardIndexChangeLog({
             batchLogger: input.batchLogger,
             event
-          }),
+        }),
         onMergeToolParameterError: async (event) => {
-          const tags = ["工具参数错误", event.toolName] as const;
+          const tags = event.correctionKind === "exact_name_identity_confirmation"
+            ? (["候选身份复核", event.toolName] as const)
+            : (["工具参数错误", event.toolName] as const);
           const value = {
             候选卡片ID: event.candidateId,
             合并模式: event.mergeMode,
-            ...(event.batchId === undefined ? {} : { 字段批次ID: event.batchId }),
+            ...(event.batchId === undefined ? {} : { 阶段批次ID: event.batchId }),
             参数错误次数: event.correctionRound,
             最大尝试次数: event.maxCorrectionRounds,
             将返回模型修正: event.willRetry,
@@ -2891,10 +3217,36 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
       ): Promise<StagedCardPipelineRuntimeResult> => options.runStagedCardPipeline
         ? options.runStagedCardPipeline(effectiveInput)
         : (async () => {
-            // Candidate extraction is report-independent and can proceed in parallel
-            // for different templates. Once its reusable artifact is persisted, the
-            // report/index transaction runs under one shared formal-report lock.
-            await extractStagedCardArtifact(effectiveInput);
+            // Candidate extraction and template-scope review are report-independent
+            // and can proceed before the shared formal-report lock. Both artifacts
+            // are durable and are reused by the transaction below.
+            const scopeReviewState = await reviewStagedCardCandidateScopes(effectiveInput);
+            if (effectiveInput.promptContractVersion === "staged-prompt-v2") {
+              const scopeReviewStats = summarizeStagedScopeReviews(scopeReviewState);
+              const tags = ["上下文", "候选模板准入统计"] as const;
+              const value = {
+                批次ID: input.batch.batchId,
+                窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
+                窗口ID: effectiveInput.window.windowId,
+                章节范围: effectiveInput.window.chapterRange,
+                模板ID: template.id,
+                模板: template.name,
+                报告文件: template.fileName,
+                提取候选数: scopeReviewStats.extracted,
+                准入通过数: scopeReviewStats.accepted,
+                越界拒绝数: scopeReviewStats.rejected,
+                不确定数: scopeReviewStats.uncertain,
+                待审核数: scopeReviewStats.pending,
+                敏感跳过数: scopeReviewStats.skipped
+              };
+              await input.batchLogger.append(tags, value);
+              if (
+                options.taskLogger &&
+                options.taskLogger.absolutePath !== input.batchLogger.absolutePath
+              ) {
+                await options.taskLogger.append(tags, value);
+              }
+            }
             return withStagedReportWriteLock(reportLockKey, () =>
               runStagedCardPipelineDefault({
                 ...effectiveInput,
@@ -2920,8 +3272,9 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
           isSensitiveFailure: (childError) =>
             childError instanceof StagedSensitiveWindowRecoveryRequiredError,
           manifestWindow: input.manifestWindow,
-          processSegment: (segment) =>
-            executePipeline({
+          processSegment: async (segment) => {
+            await input.chatClient.restoreInitialCandidate("sensitive_bisection_segment_started");
+            return executePipeline({
               ...pipelineInput,
               window: {
                 windowId: segment.manifestWindow.windowId,
@@ -2930,7 +3283,8 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
                 chapterTitles: [...segment.manifestWindow.submittedChapterTitles],
                 rawNovelText: segment.windowText
               }
-            }),
+            });
+          },
           projectRoot: input.artifacts.project.rootPath,
           taskLogger: options.taskLogger,
           totalWindowCount: input.totalWindowCount,
@@ -3034,6 +3388,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
       skippedTemplateTargetCount:
         input.batch.templates.length - coveragePlan.templatesToProcess.length + sensitiveSkippedTemplateCount,
       executedTemplateTargetCount: coveragePlan.templatesToProcess.length - sensitiveSkippedTemplateCount,
+      previouslyCoveredTemplateTargetCount: coveragePlan.skippedCoverageTargets.length,
       usage: windowUsage,
       usageAlreadyPersisted: true
     };
@@ -3069,6 +3424,31 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         待处理窗口: context.coverageSummary.pendingWindowLabels
       });
 
+      const batchConcurrencyRamp = createAdaptiveConcurrencyRamp(
+        DEFAULT_CONFIG.templateBatchConcurrencyDefaults
+      );
+      const initialConcurrencySnapshot = batchConcurrencyRamp.snapshot();
+      await options.taskLogger?.append(["上下文", "自适应并发"], {
+        状态: "启动",
+        初始并发: initialConcurrencySnapshot.currentConcurrency,
+        最大并发: initialConcurrencySnapshot.maxConcurrency,
+        每完成窗口数增加一次:
+          DEFAULT_CONFIG.templateBatchConcurrencyDefaults.successfulWindowsPerIncrease,
+        每次增加并发:
+          DEFAULT_CONFIG.templateBatchConcurrencyDefaults.increaseStep
+      });
+      const freezeBatchConcurrencyGrowth = async (): Promise<void> => {
+        if (!batchConcurrencyRamp.freezeGrowth()) {
+          return;
+        }
+        const snapshot = batchConcurrencyRamp.snapshot();
+        await options.taskLogger?.append(["上下文", "自适应并发"], {
+          状态: "限流后冻结",
+          当前并发: snapshot.currentConcurrency,
+          最大并发: snapshot.maxConcurrency
+        });
+      };
+
       const batchArtifactsById = new Map<string, WindowRunArtifacts>();
       const batchLoggerById = new Map<string, TaskTextLogger>();
       const batchContextById = new Map<string, BatchWindowRunJobContext>();
@@ -3102,6 +3482,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         const batchChatClient = await createRuntimeChatClient({
           batchId: batch.batchId,
           job,
+          onRateLimit: freezeBatchConcurrencyGrowth,
           taskLogger: batchLogger
         });
 
@@ -3117,7 +3498,11 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
       const firstBatch = templateBatches[0];
       const firstChatClient = firstBatch
         ? requireBatchValue(batchChatClientById, firstBatch.batchId, "chat client")
-        : await createRuntimeChatClient({ job, taskLogger: options.taskLogger });
+        : await createRuntimeChatClient({
+            job,
+            onRateLimit: freezeBatchConcurrencyGrowth,
+            taskLogger: options.taskLogger
+          });
       const runtimeInput = createRuntimeInput({
         artifacts: reportArtifacts,
         job,
@@ -3195,6 +3580,18 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
                   错误: error.message,
                   下次重试延迟毫秒: nextRetryDelayMs
                 }),
+              onRetryableFailureLog: ({ error, nextRetryDelayMs, rateLimited }) =>
+                options.taskLogger?.append(["简要流程", rateLimited ? "限流" : "执行失败"], {
+                  批次ID: batch.batchId,
+                  模板: createTemplateBriefLabel([template]),
+                  模板数量: 1,
+                  窗口: "旧报告索引补建",
+                  窗口文件: "无",
+                  章节范围: "旧报告索引补建",
+                  错误: error.message,
+                  下次重试延迟毫秒: nextRetryDelayMs
+                }),
+              requestRetryDelayMs: retryIntervalMs,
               windowId: bootstrapWindowId,
               windowLabel: "旧报告索引补建",
               waitForRequestRetry: runtimeControls.waitForInWindowRetry
@@ -3227,6 +3624,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
                 },
                 reportRelativePath,
                 defaults: DEFAULT_CONFIG.stagedCardFlowDefaults,
+                batching: { ...(options.stagedBatching ?? DEFAULT_STAGED_BATCHING) },
                 rulesSemanticHash,
                 model: modelAdapter.model,
                 retryModelFallback: createStagedRetryModelFallback(chatClient),
@@ -3237,6 +3635,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
                 contextWindowTokens: contextBudget.contextWindowTokens,
                 estimatedCharsPerToken: contextBudget.estimatedCharsPerToken,
                 toolSchemaChars: STAGED_MERGE_TOOL_SCHEMA_CHARS,
+                resolveToolSchemaChars: stagedToolSchemaChars,
                 resolveContextBudget: () => {
                   const current = resolveStagedContextBudget(chatClient.contextWindowTokens());
                   return {
@@ -3295,6 +3694,8 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
       }
 
       runtimeControls = createParallelTemplateBatchRuntimeFacade({
+        initialCompletedTemplateTargetCount: context.coverageSummary.skippedTemplateTargetCount,
+        initialSkippedTemplateTargetCount: context.coverageSummary.skippedTemplateTargetCount,
         job,
         totalTemplateTargetCount: runtimeInput.windows.length * reportArtifacts.templates.length,
         async runPipelines() {
@@ -3303,6 +3704,14 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
             batches: templateBatches,
             windows: pipelineWindows,
             retryIntervalMs,
+            concurrencyRamp: batchConcurrencyRamp,
+            async onConcurrencyChanged(snapshot) {
+              await options.taskLogger?.append(["上下文", "自适应并发"], {
+                状态: "逐步增加",
+                当前并发: snapshot.currentConcurrency,
+                最大并发: snapshot.maxConcurrency
+              });
+            },
             sleep: runtimeControls.sleep,
             onFatalStop: runtimeControls.rememberFatalStop,
             waitForRunPermission: runtimeControls.waitForRunPermission,
@@ -3333,6 +3742,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
                   shouldAbort: runtimeControls.shouldAbort,
                   abortSignal: runtimeControls.abortSignal,
                   retrievalEngine,
+                  requestRetryDelayMs: retryIntervalMs,
                   totalWindowCount: runtimeInput.windows.length,
                   waitForRequestRetry: runtimeControls.waitForInWindowRetry
                 });
@@ -3403,6 +3813,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
               completedTemplateTargetCount,
               skippedTemplateTargetCount,
               executedTemplateTargetCount,
+              previouslyCoveredTemplateTargetCount,
               executedWindowElapsedMs,
               usage,
               usageAlreadyPersisted
@@ -3411,6 +3822,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
                 completedTemplateTargetCount,
                 skippedTemplateTargetCount,
                 executedTemplateTargetCount,
+                previouslyCoveredTemplateTargetCount,
                 executedWindowElapsedMs,
                 usage,
                 usageAlreadyPersisted

@@ -129,6 +129,19 @@ const DEFAULT_CONFIG_SOURCE = defineNovelExtractorConfig({
     wholeCardMergeMaxChars: 80_000,
     maxStructuredCorrectionRounds: 2,
     maxMatchRejectionRounds: 3,
+    scopeReviewMaxUncertainRetries: 1,
+    batching: {
+      candidateScreening: {
+        defaultSize: 4,
+        minSize: 1,
+        maxSize: 20
+      },
+      merge: {
+        defaultSize: 3,
+        minSize: 1,
+        maxSize: 10
+      }
+    },
     cardRetrieval: {
       contractVersion: "card-retrieval-v1",
       // Hybrid sends the guarded retrieval pool to the match model. Explicit
@@ -278,6 +291,7 @@ const DEFAULT_CONFIG_SOURCE = defineNovelExtractorConfig({
     },
     stageToolNames: {
       extract: [],
+      scope_review: [],
       index: [],
       match: ["submit_match_result"],
       merge: {
@@ -348,6 +362,12 @@ const DEFAULT_CONFIG_SOURCE = defineNovelExtractorConfig({
     failureRetryIntervalMs: 300000,
     nonAutoRetryableFailureCodes: ["STAGED_MATCH_REJECTION_LIMIT_EXCEEDED"]
   },
+  templateBatchConcurrencyDefaults: {
+    initialConcurrency: 10,
+    maxConcurrency: 20,
+    successfulWindowsPerIncrease: 20,
+    increaseStep: 1
+  },
   minimaxTokenPlanWaitDefaults: {
     enabled: true,
     providerPresetIds: ["minimax", "minimax-en"],
@@ -378,10 +398,17 @@ const DEFAULT_CONFIG_SOURCE = defineNovelExtractorConfig({
       "上下文窗口超限",
       "超过模型最大上下文"
     ],
+    toolChoiceUnsupportedMessageFragments: [
+      "does not support this tool_choice",
+      "tool_choice is not supported",
+      "unsupported tool_choice",
+      "不支持 tool_choice",
+      "不支持tool_choice"
+    ],
     sensitiveInputHttpStatuses: [400, 403],
     sensitiveInputErrorCodes: ["image_content_policy_violation"],
     sensitiveInputMessageFragments: ["input new_sensitive"],
-    switchableHttpStatuses: [408, 409, 425, 429, 500, 502, 503, 504],
+    switchableHttpStatuses: [408, 409, 425, 429, 500, 502, 503, 504, 529],
     switchableMessageFragments: [
       "rate limit",
       "too many requests",

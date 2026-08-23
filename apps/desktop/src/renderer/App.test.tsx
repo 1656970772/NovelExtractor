@@ -30,12 +30,24 @@ function installDesktopApiMock() {
     getSettings: vi.fn().mockResolvedValue({
       defaultProjectStorageDirectory: "C:\\Users\\Administrator\\AppData\\Roaming\\@novel-extractor\\desktop\\projects",
       effectiveProjectStorageDirectory: "C:\\Users\\Administrator\\AppData\\Roaming\\@novel-extractor\\desktop\\projects",
-      projectStorageDirectory: undefined
+      projectStorageDirectory: undefined,
+      retryModels: [],
+      retryModelsConfigured: false,
+      stagedBatching: {
+        candidateScreeningBatchSize: 4,
+        mergeBatchSize: 3
+      }
     }),
     saveSettings: vi.fn().mockResolvedValue({
       defaultProjectStorageDirectory: "C:\\Users\\Administrator\\AppData\\Roaming\\@novel-extractor\\desktop\\projects",
       effectiveProjectStorageDirectory: "D:\\NovelExtractorProjects",
-      projectStorageDirectory: "D:\\NovelExtractorProjects"
+      projectStorageDirectory: "D:\\NovelExtractorProjects",
+      retryModels: [],
+      retryModelsConfigured: false,
+      stagedBatching: {
+        candidateScreeningBatchSize: 4,
+        mergeBatchSize: 3
+      }
     }),
     chooseProjectDirectory: vi.fn().mockResolvedValue("D:\\NovelExtractorProjects"),
     saveProvider: vi.fn().mockResolvedValue(undefined),
@@ -176,7 +188,7 @@ describe("desktop workbench shell", () => {
     expect(await screen.findByText("已保存")).toBeInTheDocument();
   });
 
-  it("shows sensitive-content model switching as a mandatory extraction policy", async () => {
+  it("shows ordered retry model settings for extraction", async () => {
     const user = userEvent.setup();
     installDesktopApiMock();
     render(<App initialState={{ project: { id: "project-a", displayName: "仙途资料" } }} />);
@@ -185,7 +197,8 @@ describe("desktop workbench shell", () => {
     const settingsDialog = await screen.findByRole("dialog", { name: "设置" });
     await user.click(within(settingsDialog).getByRole("button", { name: "提取" }));
 
-    expect(within(settingsDialog).getByText("敏感内容自动切换模型（固定启用）")).toBeInTheDocument();
+    expect(within(settingsDialog).getByText("自动切换模型")).toBeInTheDocument();
+    expect(within(settingsDialog).getByText("重试模型")).toBeInTheDocument();
     expect(within(settingsDialog).queryByRole("checkbox")).not.toBeInTheDocument();
   });
 

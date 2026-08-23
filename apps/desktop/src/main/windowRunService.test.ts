@@ -10,9 +10,10 @@ import { hashReportContent, parseReportCards } from "@novel-extractor/tools";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMemoryCredentialStore } from "./credentials";
 import { createMiniMaxTokenPlanWaitGate } from "./minimaxTokenPlanWaitGate";
+import type { StagedCardProcessingState } from "./stagedCardArtifacts";
 import { StagedCardPipelineError } from "./stagedCardPipeline";
 import { createTaskTextLogger } from "./taskTextLogger";
-import { createWindowRunService } from "./windowRunService";
+import { createWindowRunService, summarizeStagedScopeReviews } from "./windowRunService";
 import { toReportCardIndexIdentity } from "./templateBatchArtifacts";
 
 const scratchDirs: string[] = [];
@@ -41,7 +42,139 @@ afterEach(async () => {
 });
 
 describe("window run coverage context", () => {
-  it("switches to the next provider default model after a switchable auto mode LLM failure", async () => {
+  it("summarizes durable scope decisions without confusing later candidate status", () => {
+    const candidates: StagedCardProcessingState["candidates"] = [
+      {
+        candidateId: "accepted-and-written",
+        ordinal: 0,
+        status: "written_new",
+        scopeReview: {
+          result: "accepted",
+          reason: "符合模板。",
+          reviewedAt: "2026-08-19T00:00:00.000Z",
+          templateHash: "template-hash",
+          candidateHash: "candidate-hash-1",
+          evidenceHash: "evidence-hash-1"
+        }
+      },
+      {
+        candidateId: "rejected",
+        ordinal: 1,
+        status: "rejected_out_of_scope",
+        scopeReview: {
+          result: "rejected_out_of_scope",
+          reason: "不属于模板。",
+          reviewedAt: "2026-08-19T00:00:00.000Z",
+          templateHash: "template-hash",
+          candidateHash: "candidate-hash-2",
+          evidenceHash: "evidence-hash-2"
+        }
+      },
+      {
+        candidateId: "uncertain",
+        ordinal: 2,
+        status: "scope_uncertain",
+        scopeReview: {
+          result: "uncertain",
+          reason: "证据不足。",
+          reviewedAt: "2026-08-19T00:00:00.000Z",
+          templateHash: "template-hash",
+          candidateHash: "candidate-hash-3",
+          evidenceHash: "evidence-hash-3"
+        }
+      },
+      { candidateId: "sensitive", ordinal: 3, status: "skipped_sensitive" },
+      { candidateId: "pending", ordinal: 4, status: "pending_scope_review" }
+    ];
+
+    expect(summarizeStagedScopeReviews({ candidates })).toEqual({
+      extracted: 5,
+      accepted: 1,
+      rejected: 1,
+      uncertain: 1,
+      pending: 1,
+      skipped: 1
+    });
+  });
+
+  it("logs V2 scope-review counts for each production template window", async () => {
+    const projectRoot = await fs.mkdtemp(
+      path.join(os.tmpdir(), "novel-extractor-scope-review-log-")
+    );
+    scratchDirs.push(projectRoot);
+    await writeSingleWindowText(projectRoot);
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+    const apiKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-1",
+      apiKey: "sk-test"
+    });
+    const append = vi.fn(async () => {});
+    const fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      const system = String(
+        messagesOf(body).find((message) => message.role === "system")?.content ?? ""
+      );
+      if (!system.includes("独立中间卡片")) {
+        throw new Error(`unexpected staged request: ${system}`);
+      }
+      return new Response(
+        JSON.stringify(
+          createChatCompletionResponse({
+            content: JSON.stringify({
+              result: "no_relevant_candidates",
+              reason: "当前窗口没有符合模板的候选。",
+              cards: []
+            })
+          })
+        ),
+        { headers: { "Content-Type": "application/json" }, status: 200 }
+      );
+    });
+    const template = createTemplate({
+      id: "template-1",
+      name: "人物",
+      fileName: "人物.md"
+    });
+    const service = createWindowRunService({
+      clock: { now: () => "2026-08-19T00:00:00.000Z" },
+      credentialStore,
+      fetch,
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      onRuntimeState: async () => {},
+      providerStore: createProviderStore(createProviderConfig(apiKeyRef)),
+      registerReport: () => {},
+      taskLogger: { append, setSecrets: vi.fn() } as any
+    });
+
+    await expect(
+      service.runJobWindows({
+        artifacts: createWindowArtifacts({ projectRoot, templates: [template] }),
+        job: {
+          ...createWindowRunJob({ templateIds: [template.id] }),
+          promptContractVersion: "staged-prompt-v2"
+        }
+      })
+    ).resolves.toMatchObject({ ok: true });
+
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(append).toHaveBeenCalledWith(
+      ["上下文", "候选模板准入统计"],
+      expect.objectContaining({
+        窗口: "1/1",
+        模板ID: template.id,
+        报告文件: template.fileName,
+        提取候选数: 0,
+        准入通过数: 0,
+        越界拒绝数: 0,
+        不确定数: 0,
+        待审核数: 0,
+        敏感跳过数: 0
+      })
+    );
+  });
+
+  it("switches to the next provider default model after a MiniMax HTTP 529 overload", async () => {
     const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-auto-model-switch-"));
     scratchDirs.push(projectRoot);
     await writeSingleWindowText(projectRoot);
@@ -77,10 +210,18 @@ describe("window run coverage context", () => {
       requestBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
 
       if (requestUrls.length === 1) {
-        return new Response(JSON.stringify({ error: { message: "rate limit exceeded" } }), {
-          headers: { "Content-Type": "application/json" },
-          status: 429
-        });
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: "server_error",
+              message: "当前服务集群负载较高，请稍后重试，感谢您的耐心等待。 (2064)"
+            }
+          }),
+          {
+            headers: { "Content-Type": "application/json" },
+            status: 529
+          }
+        );
       }
 
       return new Response(JSON.stringify(createChatCompletionResponse({ content: "NO_UPDATE" })), {
@@ -133,7 +274,7 @@ describe("window run coverage context", () => {
     ).toEqual(["deepseek-chat", "minimax-chat"]);
   }, 20000);
 
-  it("tries every enabled configured model after sensitive-input rejections", async () => {
+  it("keeps switching through ordinary fallback failures after the primary model is sensitive", async () => {
     const projectRoot = await fs.mkdtemp(
       path.join(os.tmpdir(), "novel-extractor-sensitive-model-switch-")
     );
@@ -176,8 +317,14 @@ describe("window run coverage context", () => {
     const fetch = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
       requestUrls.push(String(url));
       requestBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
-      if (requestUrls.length <= 2) {
+      if (requestUrls.length === 1) {
         return createSensitiveInputResponse();
+      }
+      if (requestUrls.length === 2) {
+        return new Response(
+          JSON.stringify({ error: { code: "invalid_request", message: "ordinary fallback failure" } }),
+          { headers: { "Content-Type": "application/json" }, status: 400, statusText: "Bad Request" }
+        );
       }
       return new Response(JSON.stringify(createChatCompletionResponse({ content: "NO_UPDATE" })), {
         headers: { "Content-Type": "application/json" },
@@ -233,7 +380,7 @@ describe("window run coverage context", () => {
     expect(append).toHaveBeenCalledWith(
       ["上下文", "模型切换"],
       expect.objectContaining({
-        原因: "sensitive_input",
+        原因: "message_fragment",
         从: expect.stringContaining("同供应商备用模型"),
         到: expect.stringContaining("备用供应商 / model-second")
       })
@@ -546,7 +693,7 @@ describe("window run coverage context", () => {
     }
   }, 20000);
 
-  it("exhausts configured models, recursively bisects a sensitive window, and skips only the sensitive chapter", async () => {
+  it("bisects after a sensitive primary request even when the fallback ends with an ordinary error", async () => {
     const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-sensitive-window-"));
     scratchDirs.push(projectRoot);
     const windowText = [
@@ -592,6 +739,12 @@ describe("window run coverage context", () => {
       const userContent = String(messages.find((message) => message.role === "user")?.content ?? "");
 
       if (userContent.includes("SENSITIVE_TRIGGER")) {
+        if (String(url).startsWith("https://fallback.local/")) {
+          return new Response(
+            JSON.stringify({ error: { code: "invalid_request", message: "fallback rejected request" } }),
+            { headers: { "Content-Type": "application/json" }, status: 400, statusText: "Bad Request" }
+          );
+        }
         return createSensitiveInputResponse();
       }
 
@@ -1597,6 +1750,77 @@ describe("window run parallel template batches", () => {
     );
   }, 20000);
 
+  it("uses validated persisted coverage as the resume baseline and adds only this run's new targets", async () => {
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-window-resume-baseline-"));
+    scratchDirs.push(projectRoot);
+    await writeSingleWindowText(projectRoot);
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+    const apiKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-1",
+      apiKey: "sk-window-resume-baseline"
+    });
+    const firstTemplate = createTemplate({ id: "template-1", name: "报告一", fileName: "报告一.md" });
+    const secondTemplate = createTemplate({ id: "template-2", name: "报告二", fileName: "报告二.md" });
+    const resumedRuntimeStates: JobRuntimeState[] = [];
+    const fetch = vi.fn(async () =>
+      new Response(JSON.stringify(createChatCompletionResponse({ content: "NO_UPDATE" })), {
+        headers: { "Content-Type": "application/json" },
+        status: 200
+      })
+    );
+    const service = createWindowRunService({
+      clock: { now: () => "2026-07-01T00:00:00.000Z" },
+      credentialStore,
+      fetch,
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      onRuntimeState: async (state) => {
+        if (state.jobId === "job-2") {
+          resumedRuntimeStates.push(state);
+        }
+      },
+      providerStore: createProviderStore(createProviderConfig(apiKeyRef)),
+      registerReport: () => {}
+    });
+
+    await expect(
+      service.runJobWindows({
+        artifacts: createWindowArtifacts({ projectRoot, templates: [firstTemplate] }),
+        job: createWindowRunJob({ templateBatchSize: 1, templateIds: [firstTemplate.id] })
+      })
+    ).resolves.toMatchObject({ ok: true });
+
+    const resumedResult = await service.runJobWindows({
+      artifacts: createWindowArtifacts({ projectRoot, templates: [firstTemplate, secondTemplate] }),
+      job: {
+        ...createWindowRunJob({
+          skipAlreadyExtracted: true,
+          templateBatchSize: 1,
+          templateIds: [firstTemplate.id, secondTemplate.id]
+        }),
+        id: "job-2"
+      }
+    });
+
+    expect(resumedResult).toMatchObject({
+      ok: true,
+      state: {
+        completedWindowCount: 2,
+        totalWindowCount: 2,
+        skippedWindowCount: 1,
+        executedWindowCount: 1
+      }
+    });
+    expect(resumedRuntimeStates[0]).toMatchObject({
+      status: "running",
+      completedWindowCount: 1,
+      skippedWindowCount: 1,
+      executedWindowCount: 0
+    });
+    expect(resumedRuntimeStates.every((state) => state.completedWindowCount >= 1)).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  }, 20000);
+
   it("mirrors concise parallel batch events into the job simple log with concrete chapter ranges", async () => {
     const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-window-batch-brief-log-"));
     scratchDirs.push(projectRoot);
@@ -1665,6 +1889,13 @@ describe("window run parallel template batches", () => {
     expect(jobSimpleLog).not.toContain("请求模型：窗口");
     expect(jobSimpleLog).not.toContain("模型返回");
 
+    const jobDetailedLog = await fs.readFile(taskLogger.absolutePath, "utf8");
+    expect(jobDetailedLog).toContain("[上下文][自适应并发]");
+    expect(jobDetailedLog).toContain("状态: 启动");
+    expect(jobDetailedLog).toContain("初始并发: 10");
+    expect(jobDetailedLog).toContain("状态: 限流后冻结");
+    expect(jobDetailedLog).toContain("当前并发: 10");
+
     const batchLogDir = path.join(projectRoot, "runs", "job-1", "logs", "batches", "batch-0001");
     const batchSimpleLogFile = (await fs.readdir(batchLogDir)).find((fileName) => fileName.endsWith(".simple.txt"));
     expect(batchSimpleLogFile).toBeDefined();
@@ -1721,6 +1952,35 @@ describe("window run parallel template batches", () => {
           toolNames: ["submit_match_result"],
           toolChoice: "required"
         });
+        await input.model.complete({
+          stage: "match",
+          context: {
+            messages: [{ role: "user", content: "required batch match" }],
+            manifest: {
+              stage: "match",
+              batchId: "candidate-screening-0001",
+              inputChars: 20,
+              estimatedOutputChars: 20
+            }
+          } as any,
+          toolNames: ["submit_batch_match_results"],
+          toolChoice: "required"
+        });
+        await input.model.complete({
+          stage: "merge",
+          context: {
+            messages: [{ role: "user", content: "required batch merge" }],
+            manifest: {
+              stage: "merge",
+              mergeMode: "whole_card",
+              batchId: "whole-merge-0001",
+              inputChars: 20,
+              estimatedOutputChars: 20
+            }
+          } as any,
+          toolNames: ["submit_whole_card_merge_batch"],
+          toolChoice: "required"
+        });
         return {
           status: "completed",
           coverageOutcome: "no_update",
@@ -1739,7 +1999,7 @@ describe("window run parallel template batches", () => {
       })
     ).resolves.toMatchObject({ ok: true });
 
-    expect(requestBodies).toHaveLength(2);
+    expect(requestBodies).toHaveLength(4);
     // OpenAI-compatible 协议在没有 tools 时省略 tool_choice；runtime 已接受并校验 none。
     expect(requestBodies[0]).not.toHaveProperty("tools");
     expect(requestBodies[0]).not.toHaveProperty("tool_choice");
@@ -1747,7 +2007,272 @@ describe("window run parallel template batches", () => {
       tool_choice: "required",
       tools: [expect.objectContaining({ function: expect.objectContaining({ name: "submit_match_result" }) })]
     });
+    expect(requestBodies[2]).toMatchObject({
+      tool_choice: "required",
+      tools: [expect.objectContaining({
+        function: expect.objectContaining({ name: "submit_batch_match_results" })
+      })]
+    });
+    expect(requestBodies[3]).toMatchObject({
+      tool_choice: "required",
+      tools: [expect.objectContaining({
+        function: expect.objectContaining({ name: "submit_whole_card_merge_batch" })
+      })]
+    });
   });
+
+  it("runs the real staged batch match and whole-card merge protocols through OpenAI tool calls", async () => {
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-staged-batch-e2e-"));
+    scratchDirs.push(projectRoot);
+    await writeSingleWindowText(projectRoot);
+    const reportsRoot = path.join(projectRoot, "assets", "books", "book-1", "reports");
+    await fs.mkdir(reportsRoot, { recursive: true });
+    const reportPath = path.join(reportsRoot, "人物.md");
+    await fs.writeFile(
+      reportPath,
+      "# 人物\n\n### 韩立\n\n- 身份：旧身份\n\n### 南宫婉\n\n- 身份：旧身份\n",
+      "utf8"
+    );
+
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+    const apiKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-1",
+      apiKey: "sk-batch-e2e"
+    });
+    const requestBodies: Record<string, unknown>[] = [];
+    let batchMatchRequestCount = 0;
+    let batchMergeRequestCount = 0;
+    const fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      requestBodies.push(body);
+      const messages = messagesOf(body);
+      const system = String(messages.find((message) => message.role === "system")?.content ?? "");
+      const user = String(messages.find((message) => message.role === "user")?.content ?? "{}");
+      const tools = Array.isArray(body.tools) ? body.tools as Array<Record<string, unknown>> : [];
+      const toolFunction = tools
+        .map((tool) => tool.function)
+        .find((value): value is Record<string, unknown> => value !== null && typeof value === "object");
+      const toolName = typeof toolFunction?.name === "string" ? toolFunction.name : undefined;
+      if (system.includes("独立中间卡片")) {
+        return new Response(
+          JSON.stringify(
+            createChatCompletionResponse({
+              content: JSON.stringify({
+                cards: [
+                  {
+                    cardName: "青元子",
+                    summary: "韩立的身份发生变化。",
+                    cardMarkdown: "### 青元子\n\n- 身份：韩立的化名\n",
+                    evidence: [{ chapterTitle: "第一章", excerpt: "主角整理旧资料。" }]
+                  },
+                  {
+                    cardName: "掩月宗女修",
+                    summary: "南宫婉的身份发生变化。",
+                    cardMarkdown: "### 掩月宗女修\n\n- 身份：南宫婉\n",
+                    evidence: [{ chapterTitle: "第一章", excerpt: "主角整理旧资料。" }]
+                  }
+                ]
+              })
+            })
+          ),
+          { headers: { "Content-Type": "application/json" }, status: 200 }
+        );
+      }
+
+      if (system.includes("同一份正式报告中的旧卡片生成当前内容摘要")) {
+        const payload = JSON.parse(user) as { cards?: Array<{ cardId: string; cardName?: string }> };
+        return new Response(
+          JSON.stringify(
+            createChatCompletionResponse({
+              content: JSON.stringify({
+                summaries: (payload.cards ?? []).map((card) => ({
+                  cardId: card.cardId,
+                  summary: `${card.cardName ?? "人物"}的旧身份摘要。`
+                }))
+              })
+            })
+          ),
+          { headers: { "Content-Type": "application/json" }, status: 200 }
+        );
+      }
+
+      if (toolName === "submit_batch_match_results") {
+        batchMatchRequestCount += 1;
+        expect(body.tool_choice).toBe("required");
+        expect(toolFunction).toMatchObject({
+          name: "submit_batch_match_results",
+          parameters: {
+            type: "object",
+            required: ["results"],
+            properties: {
+              results: {
+                type: "array",
+                items: {
+                  type: "object",
+                  required: expect.arrayContaining([
+                    "candidateId",
+                    "result",
+                    "matchedCardIds",
+                    "createCandidateCard",
+                    "reason"
+                  ])
+                }
+              }
+            }
+          }
+        });
+        const payload = JSON.parse(user) as {
+          items: Array<{
+            candidate: { candidateId: string; cardName: string };
+            indexCards: Array<{ cardId: string; cardName: string }>;
+          }>;
+        };
+        expect(payload.items).toHaveLength(2);
+        const results = payload.items.map((item) => {
+          const expectedCardName = item.candidate.cardName === "青元子" ? "韩立" : "南宫婉";
+          const matchedCard = item.indexCards.find((card) => card.cardName === expectedCardName);
+          expect(matchedCard).toBeDefined();
+          return {
+            candidateId: item.candidate.candidateId,
+            result: "matched",
+            matchedCardIds: [matchedCard!.cardId],
+            createCandidateCard: false,
+            reason: "名称和核心身份一致"
+          };
+        });
+        return new Response(
+          JSON.stringify(
+            createChatCompletionResponse({
+              toolCalls: [
+                createRawToolCall(
+                  "batch-match-1",
+                  "submit_batch_match_results",
+                  JSON.stringify({ results })
+                )
+              ]
+            })
+          ),
+          { headers: { "Content-Type": "application/json" }, status: 200 }
+        );
+      }
+
+      if (toolName === "submit_whole_card_merge_batch") {
+        batchMergeRequestCount += 1;
+        expect(body.tool_choice).toBe("required");
+        expect(toolFunction).toMatchObject({
+          name: "submit_whole_card_merge_batch",
+          parameters: {
+            type: "object",
+            required: ["decisions"],
+            properties: {
+              decisions: {
+                type: "array",
+                items: {
+                  type: "object",
+                  required: expect.arrayContaining([
+                    "batchItemId",
+                    "outcome",
+                    "changes",
+                    "rejectedCardIds",
+                    "reason"
+                  ])
+                }
+              }
+            }
+          }
+        });
+        const payload = JSON.parse(user) as {
+          items: Array<{
+            batchItemId: string;
+            matchedCards: Array<{ cardId: string; cardName: string }>;
+          }>;
+        };
+        expect(payload.items).toHaveLength(2);
+        const decisions = payload.items.map((item) => {
+          const matchedCard = item.matchedCards[0]!;
+          return {
+            batchItemId: item.batchItemId,
+            outcome: "apply",
+            changes: [{
+              targetCardId: matchedCard.cardId,
+              content: `### ${matchedCard.cardName}\n\n- 身份：新身份\n`,
+              summary: `${matchedCard.cardName}的身份已更新。`
+            }],
+            rejectedCardIds: [],
+            reason: "候选提供了新的身份事实"
+          };
+        });
+        return new Response(
+          JSON.stringify(
+            createChatCompletionResponse({
+              toolCalls: [
+                createRawToolCall(
+                  "batch-merge-1",
+                  "submit_whole_card_merge_batch",
+                  JSON.stringify({ decisions })
+                )
+              ]
+            })
+          ),
+          { headers: { "Content-Type": "application/json" }, status: 200 }
+        );
+      }
+
+      if (toolName === "apply_whole_card_changes") {
+        return new Response(
+          JSON.stringify(
+            createChatCompletionResponse({
+              toolCalls: [
+                createRawToolCall(
+                  `unexpected-single-merge-${requestBodies.length}`,
+                  "skip_report_card_changes",
+                  JSON.stringify({ reason: "测试夹具只允许批量整卡合并" })
+                )
+              ]
+            })
+          ),
+          { headers: { "Content-Type": "application/json" }, status: 200 }
+        );
+      }
+
+      throw new Error(`unexpected staged batch request: ${system}`);
+    });
+    const service = createWindowRunService({
+      clock: { now: () => "2026-08-11T00:00:00.000Z" },
+      credentialStore,
+      fetch,
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      onRuntimeState: async () => {},
+      providerStore: createProviderStore(createProviderConfig(apiKeyRef)),
+      registerReport: () => {},
+      stagedBatching: {
+        candidateScreeningBatchSize: 4,
+        mergeBatchSize: 3
+      },
+      taskLogger: { append: vi.fn(async () => {}), setSecrets: vi.fn() } as any,
+      templateBatchFailureRetryIntervalMs: 1
+    });
+
+    const result = await service.runJobWindows({
+      artifacts: createWindowArtifacts({
+        projectRoot,
+        templates: [createTemplate({ id: "template-1", name: "人物", fileName: "人物.md" })]
+      }),
+      job: {
+        ...createWindowRunJob({ templateIds: ["template-1"] }),
+        flowVersion: "staged-card-v1"
+      }
+    });
+
+    expect(result.ok).toBe(true);
+    expect(batchMatchRequestCount).toBe(1);
+    expect(batchMergeRequestCount).toBe(1);
+    expect(requestBodies).toHaveLength(4);
+    expect(await fs.readFile(reportPath, "utf8")).toBe(
+      "# 人物\n\n### 韩立\n\n- 身份：新身份\n\n### 南宫婉\n\n- 身份：新身份\n"
+    );
+  }, 20000);
 
   it("routes staged-card-v1 to the staged pipeline and records coverage only after its final consistency gate", async () => {
     const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-staged-runtime-route-"));
@@ -1870,6 +2395,60 @@ describe("window run parallel template batches", () => {
       status: "failed",
       failureCode: "STAGED_MATCH_REJECTION_LIMIT_EXCEEDED"
     });
+  });
+
+  it("injects configured staged batching sizes into the pipeline boundary", async () => {
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-staged-batching-settings-"));
+    scratchDirs.push(projectRoot);
+    await writeSingleWindowText(projectRoot);
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+    const apiKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-1",
+      apiKey: "sk-test"
+    });
+    const observedBatching: unknown[] = [];
+    const service = createWindowRunService({
+      clock: { now: () => "2026-08-08T00:00:00.000Z" },
+      credentialStore,
+      fetch: vi.fn(async () => {
+        throw new Error("the batching injection test does not call the provider");
+      }),
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      onRuntimeState: async () => {},
+      providerStore: createProviderStore(createProviderConfig(apiKeyRef)),
+      registerReport: () => {},
+      stagedBatching: {
+        candidateScreeningBatchSize: 8,
+        mergeBatchSize: 6
+      },
+      taskLogger: { append: vi.fn(async () => {}), setSecrets: vi.fn() } as any,
+      runStagedCardPipeline: async (input) => {
+        observedBatching.push(input.batching);
+        return {
+          status: "completed",
+          coverageOutcome: "no_update",
+          reportIndexConsistent: true
+        };
+      }
+    });
+
+    const result = await service.runJobWindows({
+      artifacts: createWindowArtifacts({
+        projectRoot,
+        templates: [createTemplate({ id: "template-1", name: "人物", fileName: "人物.md" })]
+      }),
+      job: {
+        ...createWindowRunJob({ templateIds: ["template-1"] }),
+        flowVersion: "staged-card-v1"
+      }
+    });
+
+    expect(result.ok).toBe(true);
+    expect(observedBatching).toEqual([{
+      candidateScreeningBatchSize: 8,
+      mergeBatchSize: 6
+    }]);
   });
 
   it("exposes the shared model fallback bridge to exhausted staged retry policies", async () => {
@@ -3239,7 +3818,7 @@ describe("window run parallel template batches", () => {
     expect(stagedManifests.some((value) => value.contextManifest?.stage === "match" && value.contextManifest.containsRawNovelText)).toBe(false);
   });
 
-  it("rechecks a staged merge budget before retrying the same request on a smaller fallback model", async () => {
+  it("skips MiniMax-M2.7 when its context is too small and continues to DeepSeek Flash", async () => {
     const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-staged-fallback-budget-"));
     scratchDirs.push(projectRoot);
     await writeSingleWindowText(projectRoot);
@@ -3248,22 +3827,30 @@ describe("window run parallel template batches", () => {
     await fs.writeFile(path.join(reportsRoot, "人物.md"), "# 人物\n\n### 韩立\n\n- 身份：旧身份\n", "utf8");
 
     const credentialStore = createMemoryCredentialStore({ idFactory: () => `api-key-${Math.random()}` });
-    const largeKeyRef = credentialStore.saveApiKey({ providerConfigId: "large-provider", apiKey: "sk-large" });
-    const smallKeyRef = credentialStore.saveApiKey({ providerConfigId: "small-provider", apiKey: "sk-small" });
+    const largeKeyRef = credentialStore.saveApiKey({ providerConfigId: "minimax-m3", apiKey: "sk-large" });
+    const smallKeyRef = credentialStore.saveApiKey({ providerConfigId: "minimax-m27", apiKey: "sk-small" });
+    const deepseekKeyRef = credentialStore.saveApiKey({ providerConfigId: "deepseek", apiKey: "sk-deepseek" });
     const providers = [
       createProviderConfig(largeKeyRef, {
-        id: "large-provider",
-        baseUrl: "https://large.local/v1",
-        modelId: "large-model",
-        displayName: "Large",
+        id: "minimax-m3",
+        baseUrl: "https://m3.local/v1",
+        modelId: "MiniMax-M3",
+        displayName: "MiniMax M3",
         contextWindow: 1_000_000
       }),
       createProviderConfig(smallKeyRef, {
-        id: "small-provider",
-        baseUrl: "https://small.local/v1",
-        modelId: "small-model",
-        displayName: "Small",
+        id: "minimax-m27",
+        baseUrl: "https://m27.local/v1",
+        modelId: "MiniMax-M2.7",
+        displayName: "MiniMax M2.7",
         contextWindow: 1
+      }),
+      createProviderConfig(deepseekKeyRef, {
+        id: "deepseek",
+        baseUrl: "https://deepseek.local/v1",
+        modelId: "deepseek-v4-flash",
+        displayName: "DeepSeek Flash",
+        contextWindow: 1_000_000
       })
     ];
     const requestUrls: string[] = [];
@@ -3322,6 +3909,21 @@ describe("window run parallel template batches", () => {
         );
       }
       if (system.includes("当前模式：")) {
+        if (String(url).startsWith("https://deepseek.local/")) {
+          const payload = JSON.parse(user) as { matchedCards: Array<{ cardId: string }> };
+          return new Response(
+            JSON.stringify(createChatCompletionResponse({
+              toolCalls: [createToolCall("deepseek-merge", "apply_whole_card_changes", {
+                changes: [{
+                  targetCardId: payload.matchedCards[0]!.cardId,
+                  content: "### 韩立\n\n- 身份：新身份\n",
+                  summary: "韩立身份已更新。"
+                }]
+              })]
+            })),
+            { headers: { "Content-Type": "application/json" }, status: 200 }
+          );
+        }
         return new Response(JSON.stringify({ error: { message: "rate limit exceeded" } }), {
           headers: { "Content-Type": "application/json" },
           status: 429
@@ -3337,6 +3939,10 @@ describe("window run parallel template batches", () => {
       idGenerator: { createId: (prefix: string) => `${prefix}-1` },
       onRuntimeState: async () => {},
       providerStore: createProviderStore(providers),
+      retryModels: [
+        { providerConfigId: "minimax-m27", modelId: "MiniMax-M2.7" },
+        { providerConfigId: "deepseek", modelId: "deepseek-v4-flash" }
+      ],
       registerReport: () => {},
       taskLogger: { append, setSecrets: vi.fn() } as any,
       templateBatchFailureRetryIntervalMs: 1
@@ -3349,23 +3955,123 @@ describe("window run parallel template batches", () => {
       }),
       job: {
         ...createWindowRunJob({
-          modelId: "large-model",
+          modelId: "MiniMax-M3",
           modelSelectionMode: "auto",
-          providerConfigId: "large-provider",
+          providerConfigId: "minimax-m3",
           templateIds: ["template-1"]
         }),
         flowVersion: "staged-card-v1"
       }
     });
 
-    expect(result.ok).toBe(false);
-    expect(requestUrls.filter((url) => url.includes("large.local"))).toHaveLength(4);
-    expect(requestUrls.some((url) => url.includes("small.local"))).toBe(false);
+    expect(result.ok).toBe(true);
+    expect(requestUrls.filter((url) => url.includes("m3.local"))).toHaveLength(4);
+    expect(requestUrls.some((url) => url.includes("m27.local"))).toBe(false);
+    expect(requestUrls.some((url) => url.includes("deepseek.local"))).toBe(true);
     expect(append).toHaveBeenCalledWith(
-      ["上下文", "模型切换"],
-      expect.objectContaining({ 从: expect.stringContaining("Large"), 到: expect.stringContaining("Small") })
+      ["上下文", "候选模型跳过"],
+      expect.objectContaining({
+        候选模型: expect.stringContaining("MiniMax-M2.7"),
+        跳过原因: "context_budget_exceeded"
+      })
     );
   }, 20000);
+
+  it("fails with an explicit context-capacity error when all ordered retry models are too small", async () => {
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-staged-no-compatible-fallback-"));
+    scratchDirs.push(projectRoot);
+    await writeSingleWindowText(projectRoot);
+    let keyIndex = 0;
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => `api-key-${++keyIndex}` });
+    const m3KeyRef = credentialStore.saveApiKey({ providerConfigId: "minimax-m3", apiKey: "sk-m3" });
+    const m27KeyRef = credentialStore.saveApiKey({ providerConfigId: "minimax-m27", apiKey: "sk-m27" });
+    const deepseekKeyRef = credentialStore.saveApiKey({ providerConfigId: "deepseek", apiKey: "sk-deepseek" });
+    const fetch = vi.fn(async () => {
+      throw new Error("no undersized retry model may issue a provider request");
+    });
+    const service = createWindowRunService({
+      clock: { now: () => "2026-08-09T00:00:00.000Z" },
+      credentialStore,
+      fetch,
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      onRuntimeState: async () => {},
+      providerStore: createProviderStore([
+        createProviderConfig(m3KeyRef, {
+          id: "minimax-m3",
+          modelId: "MiniMax-M3",
+          contextWindow: 1_000_000
+        }),
+        createProviderConfig(m27KeyRef, {
+          id: "minimax-m27",
+          modelId: "MiniMax-M2.7",
+          contextWindow: 1
+        }),
+        createProviderConfig(deepseekKeyRef, {
+          id: "deepseek",
+          modelId: "deepseek-v4-flash",
+          contextWindow: 1
+        })
+      ]),
+      retryModels: [
+        { providerConfigId: "minimax-m27", modelId: "MiniMax-M2.7" },
+        { providerConfigId: "deepseek", modelId: "deepseek-v4-flash" }
+      ],
+      registerReport: () => {},
+      taskLogger: { append: vi.fn(async () => {}), setSecrets: vi.fn() } as any,
+      runStagedCardPipeline: async (input) => {
+        const session = input.retryModelFallback!.createSession();
+        await session.switchModel({
+          retryPolicy: "merge_tool_correction",
+          stage: "merge",
+          attempts: 3,
+          errorCode: "TOOL_ARGUMENTS_INVALID",
+          errorMessage: "invalid merge arguments"
+        });
+        await input.model.complete({
+          stage: "merge",
+          context: {
+            messages: [{ role: "user", content: "oversized merge" }],
+            manifest: {
+              stage: "merge",
+              inputChars: 10_000,
+              estimatedOutputChars: 1_000,
+              candidateId: "candidate-1",
+              mergeMode: "whole_card"
+            }
+          } as any,
+          toolNames: getDefaultConfig().stagedCardFlowDefaults.stageToolNames.merge.whole_card,
+          toolChoice: "required"
+        });
+        throw new Error("unreachable compatible retry model state");
+      }
+    });
+
+    const result = await service.runJobWindows({
+      artifacts: createWindowArtifacts({
+        projectRoot,
+        templates: [createTemplate({ id: "template-1", name: "人物", fileName: "人物.md" })]
+      }),
+      job: {
+        ...createWindowRunJob({
+          modelId: "MiniMax-M3",
+          modelSelectionMode: "auto",
+          providerConfigId: "minimax-m3",
+          templateIds: ["template-1"]
+        }),
+        flowVersion: "staged-card-v1"
+      }
+    });
+
+    expect(result).toMatchObject({
+      ok: false,
+      error: {
+        failureCode: "MODEL_INTERACTION_CONTEXT_BUDGET_EXCEEDED",
+        message: expect.stringContaining("no configured retry model has enough context capacity")
+      }
+    });
+    expect(fetch).not.toHaveBeenCalled();
+  });
 
   it("routes jobs without a flowVersion through the staged coverage hash", async () => {
     const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-legacy-runtime-hash-"));
@@ -3410,7 +4116,7 @@ describe("window run parallel template batches", () => {
     expect(coverage.records[0]?.rulesSemanticHash).not.toBe("legacy-base-hash");
   });
 
-  it("keeps the historical v1 semantic hash and makes v2 template content hashing explicit", async () => {
+  it("keeps the historical v1 semantic hash and makes v2 template and scope-review policy hashing explicit", async () => {
     const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-staged-prompt-hash-"));
     scratchDirs.push(projectRoot);
     await writeSingleWindowText(projectRoot);
@@ -3639,6 +4345,99 @@ describe("window run parallel template batches", () => {
     } finally {
       promptProfileSpy.mockRestore();
     }
+  });
+
+  it("retries a MiniMax HTTP 529 while bootstrapping a covered report index", async () => {
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-529-index-bootstrap-"));
+    scratchDirs.push(projectRoot);
+    await writeSingleWindowText(projectRoot);
+    const template = createTemplate({ id: "template-1", name: "人物", fileName: "人物.md" });
+    const artifacts = createWindowArtifacts({ projectRoot, templates: [template] });
+    const reportPath = path.join(projectRoot, "assets", "books", "book-1", "reports", template.fileName);
+    await fs.mkdir(path.dirname(reportPath), { recursive: true });
+    await fs.writeFile(reportPath, "### 韩立\n\n- 身份：修士\n", "utf8");
+    await writeCoverageIndexForArtifacts({
+      artifacts,
+      projectRoot,
+      semanticHashForTemplate: () => "legacy-base-hash"
+    });
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+    const apiKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "provider-1",
+      apiKey: "sk-test"
+    });
+    let indexAttemptCount = 0;
+    const fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      indexAttemptCount += 1;
+      if (indexAttemptCount === 1) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: "server_error",
+              message: "当前服务集群负载较高，请稍后重试，感谢您的耐心等待。 (2064)"
+            }
+          }),
+          { headers: { "Content-Type": "application/json" }, status: 529 }
+        );
+      }
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      const requestInput = body.input as Array<Record<string, unknown>>;
+      const user = String(requestInput.find((item) => item.role === "user")?.content ?? "{}");
+      const payload = JSON.parse(user) as { cards?: Array<{ cardId: string }> };
+      return new Response(
+        JSON.stringify({
+          output_text: JSON.stringify({
+            summaries: (payload.cards ?? []).map((card) => ({
+              cardId: card.cardId,
+              summary: "韩立是谨慎行事的修士。"
+            }))
+          })
+        }),
+        { headers: { "Content-Type": "application/json" }, status: 200 }
+      );
+    });
+    const append = vi.fn(async () => {});
+    const minimaxProvider: ProviderConfig = {
+      ...createProviderConfig(apiKeyRef, {
+        baseUrl: "https://minimax.local/v1",
+        modelId: "MiniMax-M3"
+      }),
+      presetId: "minimax"
+    };
+    const service = createWindowRunService({
+      clock: { now: () => "2026-08-15T16:14:38.000Z" },
+      credentialStore,
+      createRulesSemanticHash: () => "legacy-base-hash",
+      fetch,
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      onRuntimeState: async () => {},
+      providerStore: createProviderStore(minimaxProvider),
+      registerReport: () => {},
+      taskLogger: { append, setSecrets: vi.fn() } as any,
+      templateBatchFailureRetryIntervalMs: 1
+    });
+
+    await expect(
+      service.runJobWindows({
+        artifacts,
+        job: createWindowRunJob({
+          modelId: "MiniMax-M3",
+          skipAlreadyExtracted: true,
+          templateIds: [template.id]
+        })
+      })
+    ).resolves.toMatchObject({ ok: true });
+
+    expect(indexAttemptCount).toBe(2);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(append).toHaveBeenCalledWith(
+      ["简要流程", "执行失败"],
+      expect.objectContaining({
+        下次重试延迟毫秒: 1,
+        窗口: "旧报告索引补建"
+      })
+    );
   });
 
   it("bootstraps a legacy report card index without sending window raw text or changing covered work", async () => {

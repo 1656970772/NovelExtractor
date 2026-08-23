@@ -13,6 +13,7 @@ interface LlmFailurePolicyDefaultsTestShape {
   sensitiveInputHttpStatuses: number[];
   sensitiveInputErrorCodes: string[];
   sensitiveInputMessageFragments: string[];
+  toolChoiceUnsupportedMessageFragments: string[];
   switchableHttpStatuses: number[];
   switchableMessageFragments: string[];
   switchableNetworkErrorFragments: string[];
@@ -327,6 +328,29 @@ describe("config invariants", () => {
     const invalidMatchRejectionLimit = getDefaultConfig();
     invalidMatchRejectionLimit.stagedCardFlowDefaults.maxMatchRejectionRounds = 0;
     expectInvariantViolation(invalidMatchRejectionLimit, /max match rejection rounds/i);
+
+    for (const invalidValue of [-1, 1.5, 4]) {
+      const invalidScopeReviewRetries = getDefaultConfig();
+      invalidScopeReviewRetries.stagedCardFlowDefaults.scopeReviewMaxUncertainRetries = invalidValue;
+      expectInvariantViolation(
+        invalidScopeReviewRetries,
+        /scope review max uncertain retries/i
+      );
+    }
+    for (const validBoundary of [0, 3]) {
+      const validScopeReviewRetries = getDefaultConfig();
+      validScopeReviewRetries.stagedCardFlowDefaults.scopeReviewMaxUncertainRetries = validBoundary;
+      expect(() => assertValidConfigInvariants(validScopeReviewRetries)).not.toThrow();
+    }
+
+    const invalidCandidateBatching = getDefaultConfig();
+    invalidCandidateBatching.stagedCardFlowDefaults.batching.candidateScreening.defaultSize =
+      invalidCandidateBatching.stagedCardFlowDefaults.batching.candidateScreening.maxSize + 1;
+    expectInvariantViolation(invalidCandidateBatching, /candidate screening batch sizes/i);
+
+    const invalidMergeBatching = getDefaultConfig();
+    invalidMergeBatching.stagedCardFlowDefaults.batching.merge.minSize = 0;
+    expectInvariantViolation(invalidMergeBatching, /merge minimum batch size/i);
 
     const invalidTools = getDefaultConfig();
     (invalidTools.stagedCardFlowDefaults.stageToolNames as {
@@ -763,6 +787,22 @@ describe("config invariants", () => {
     );
   });
 
+  it("requires valid adaptive template batch concurrency defaults", () => {
+    const missingDefaults = getDefaultConfig();
+    delete (missingDefaults as unknown as Record<string, unknown>)
+      .templateBatchConcurrencyDefaults;
+    expectInvariantViolation(missingDefaults, /template batch concurrency defaults/i);
+
+    const zeroInitial = getDefaultConfig();
+    zeroInitial.templateBatchConcurrencyDefaults.initialConcurrency = 0;
+    expectInvariantViolation(zeroInitial, /initial concurrency/i);
+
+    const reversedBounds = getDefaultConfig();
+    reversedBounds.templateBatchConcurrencyDefaults.initialConcurrency =
+      reversedBounds.templateBatchConcurrencyDefaults.maxConcurrency + 1;
+    expectInvariantViolation(reversedBounds, /must not exceed/i);
+  });
+
   it("requires LLM failure policy defaults to contain switchable error rules", () => {
     const missingDefaults = getDefaultConfig();
     delete (missingDefaults as unknown as Record<string, unknown>).llmFailurePolicyDefaults;
@@ -783,6 +823,10 @@ describe("config invariants", () => {
     expectInvariantViolation(
       withLlmFailurePolicyDefaults({ sensitiveInputMessageFragments: [] }),
       /sensitive input message fragments/i
+    );
+    expectInvariantViolation(
+      withLlmFailurePolicyDefaults({ toolChoiceUnsupportedMessageFragments: [] }),
+      /tool choice unsupported message fragments/i
     );
     expectInvariantViolation(
       withLlmFailurePolicyDefaults({ switchableHttpStatuses: [] }),
@@ -850,6 +894,7 @@ function withLlmFailurePolicyDefaults(
       sensitiveInputHttpStatuses: [400, 403],
       sensitiveInputErrorCodes: ["image_content_policy_violation"],
       sensitiveInputMessageFragments: ["input new_sensitive"],
+      toolChoiceUnsupportedMessageFragments: ["does not support this tool_choice"],
       switchableHttpStatuses: [408, 429, 500],
       switchableMessageFragments: ["rate limit", "quota"],
       switchableNetworkErrorFragments: ["fetch failed", "ECONNRESET"],

@@ -261,6 +261,37 @@ describe("project runtime store", () => {
     });
   });
 
+  it("recovers unregistered physical reports with stable collision-safe ids", async () => {
+    const { book, upload } = createBookRecord();
+    const initialStore = createFileProjectRuntimeStore({ projectRoot: tempRoot });
+    await initialStore.saveUploadedBook({ book, upload });
+
+    const reportsDirectory = path.join(tempRoot, "assets", "books", book.id, "reports");
+    const reportPath = path.join(reportsDirectory, "法宝分析.md");
+    await fs.mkdir(reportsDirectory, { recursive: true });
+    await fs.writeFile(reportPath, "# 法宝分析\n", "utf8");
+    await fs.writeFile(path.join(reportsDirectory, "旧报告.md.bak"), "backup", "utf8");
+
+    const firstReopen = createFileProjectRuntimeStore({ projectRoot: tempRoot });
+    const firstState = await firstReopen.load();
+
+    expect(firstState.reports).toHaveLength(1);
+    expect(firstState.reports[0]).toMatchObject({
+      id: expect.stringMatching(/^report-recovered-[a-f0-9]{24}$/u),
+      bookId: book.id,
+      fileName: "法宝分析.md",
+      displayName: "法宝分析",
+      reportKind: "template-output",
+      relativePath: "assets/books/book-1/reports/法宝分析.md"
+    });
+    expect(firstState.reportPathById[firstState.reports[0].id]).toBe(reportPath);
+
+    const secondReopen = createFileProjectRuntimeStore({ projectRoot: tempRoot });
+    const secondState = await secondReopen.load();
+    expect(secondState.reports).toEqual(firstState.reports);
+    expect(secondState.reportPathById).toEqual(firstState.reportPathById);
+  });
+
   it("keeps loading legacy jobs without structured progress or timing records", async () => {
     const filePath = path.join(tempRoot, "state", "project-runtime.json");
     const legacyJob = createRunningJob();

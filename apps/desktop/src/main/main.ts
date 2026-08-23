@@ -110,6 +110,10 @@ void app.whenReady().then(async () => {
   });
   const initialSettings = await settingsStore.getSettings();
   let projectStorageDirectory = initialSettings.effectiveProjectStorageDirectory;
+  let retryModels = initialSettings.retryModelsConfigured
+    ? initialSettings.retryModels
+    : undefined;
+  let stagedBatching = initialSettings.stagedBatching;
   const credentialStore = createFileCredentialStore({
     filePath: join(appPaths.credentialsRoot, "api-keys.json"),
     ...createSafeStorageCredentialCodec()
@@ -130,6 +134,8 @@ void app.whenReady().then(async () => {
       workspaceRoot: appPaths.userDataDir,
       projectsRoot: () => projectStorageDirectory,
       getAppVersion: () => app.getVersion(),
+      getRetryModels: () => retryModels,
+      getStagedBatching: () => stagedBatching,
       shell,
       onJobUpdated: notifyRendererJobUpdated
     }),
@@ -144,6 +150,8 @@ void app.whenReady().then(async () => {
       chooseProjectDirectory,
       onSettingsSaved: (settings) => {
         projectStorageDirectory = settings.effectiveProjectStorageDirectory;
+        retryModels = settings.retryModelsConfigured ? settings.retryModels : undefined;
+        stagedBatching = settings.stagedBatching;
       }
     })
   });

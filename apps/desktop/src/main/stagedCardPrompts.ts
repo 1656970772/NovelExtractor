@@ -4,9 +4,20 @@ import type {
   StagedPromptKind
 } from "@novel-extractor/config";
 import type { ChatCompletionMessage, ToolCallArguments } from "@novel-extractor/llm";
-import { reportCardMergeToolNames, STAGED_CARD_MATCH_TOOL_NAME } from "@novel-extractor/tools";
+import {
+  reportCardMergeToolNames,
+  STAGED_CARD_BATCH_MATCH_TOOL_NAME,
+  STAGED_CARD_MATCH_TOOL_NAME,
+  STAGED_CARD_WHOLE_CARD_MERGE_BATCH_TOOL_NAME
+} from "@novel-extractor/tools";
 
-export type StagedCardStage = "extract" | "index" | "match" | "merge" | "repair";
+export type StagedCardStage =
+  | "extract"
+  | "scope_review"
+  | "index"
+  | "match"
+  | "merge"
+  | "repair";
 export type StagedMergeMode = "whole_card" | "field_batch";
 
 export interface StagedCandidatePromptCard {
@@ -21,6 +32,17 @@ export interface StagedMatchIndexPromptCard {
   cardId: string;
   cardName: string;
   summary: string;
+}
+
+export interface StagedBatchMatchPromptItem {
+  candidate: StagedCandidatePromptCard;
+  indexCards: StagedMatchIndexPromptCard[];
+}
+
+export interface StagedWholeCardMergeBatchPromptItem {
+  batchItemId: string;
+  candidates: StagedCandidatePromptCard[];
+  matchedCards: Array<StagedIndexPromptCard & { cardMarkdown: string }>;
 }
 
 export interface StagedIndexPromptCard extends StagedMatchIndexPromptCard {
@@ -60,6 +82,7 @@ export interface StagedContextManifest {
   windowId?: string;
   templateId?: string;
   candidateId?: string;
+  scopeReviewAttempt?: number;
   mergeMode?: StagedMergeMode;
   batchId?: string;
   batchOrdinal?: number;
@@ -444,7 +467,7 @@ export function buildMatchStageContext(
     `必须且只能调用 ${STAGED_CARD_MATCH_TOOL_NAME} 一次提交结果，不得用正文或 JSON 正文代替工具调用。`,
     "matched 或 uncertain 只能完整返回与候选表示同一实体、同一正式卡身份的 cardId；new 的 matchedCardIds 必须为空。",
     "单纯提及、上下游、所属/包含、地点邻近、交易、因果或其他关系只说明卡片有关联，不构成同一实体，绝不能放入 matchedCardIds。",
-    "createCandidateCard 与 matchedCardIds 是两个独立判断，但 createCandidateCard=true 不能把关系卡变成匹配目标；多个 matchedCardIds 也必须分别与候选保持同一身份。",
+    "result=new 时 createCandidateCard 必须为 true；matched 或 uncertain 时必须为 false。关系影响不能通过 createCandidateCard 授权更新其他卡；多个 matchedCardIds 也必须分别与候选保持同一身份。",
     "只能引用本请求 indexCards 中真实存在的 cardId，不能重复。"
   ].join("\n");
   const candidateWithoutEvidence = {
@@ -485,6 +508,70 @@ export function buildMatchStageContext(
   });
 }
 
+export function buildBatchMatchStageContext(
+  input: {
+    outputFileName: string;
+    indexHash: string;
+    batchId: string;
+    items: StagedBatchMatchPromptItem[];
+  } & StageContextOptions
+): StagedStageContext {
+  const system = [
+    "你负责批量判断多张中间候选卡片与各自可见正式报告索引的对应关系。",
+    "每个候选必须独立判断；不得因为同批另一个候选命中了某张卡，就复制或排除当前候选的结论。",
+    "同名不必然是同一对象，异名也可能是别名；必须结合名称、摘要和卡片内容判断。",
+    `必须且只能调用 ${STAGED_CARD_BATCH_MATCH_TOOL_NAME} 一次，并为输入中的每个 candidateId 恰好返回一项结果。`,
+    "matched 或 uncertain 只能返回与该候选表示同一实体、同一正式卡身份的 cardId；new 的 matchedCardIds 必须为空。",
+    "单纯提及、所属、地点邻近、交易、因果或其他关系不构成同一实体。",
+    "result=new 时 createCandidateCard 必须为 true；matched 或 uncertain 时必须为 false。",
+    "每项只能引用该项 indexCards 中真实存在且不重复的 cardId。"
+  ].join("\n");
+  const items = input.items.map((item) => ({
+    candidate: {
+      candidateId: item.candidate.candidateId,
+      cardName: item.candidate.cardName,
+      summary: item.candidate.summary,
+      cardMarkdown: item.candidate.cardMarkdown
+    },
+    indexCards: item.indexCards.map((card) => ({
+      cardId: card.cardId,
+      cardName: card.cardName,
+      summary: card.summary
+    }))
+  }));
+  const payload = {
+    outputFileName: input.outputFileName,
+    indexHash: input.indexHash,
+    items
+  };
+  return createContext({
+    stage: "match",
+    promptContractVersion: "staged-prompt-v1",
+    promptKind: "match",
+    messages: [
+      { role: "system", content: system },
+      { role: "user", content: serialize(payload) }
+    ],
+    toolNames: [STAGED_CARD_BATCH_MATCH_TOOL_NAME],
+    includedArtifacts: [artifact("candidateMatchBatch", items)],
+    containsRawNovelText: false,
+    batchId: input.batchId,
+    options: {
+      ...input,
+      estimatedOutputChars:
+        input.estimatedOutputChars ??
+        items.reduce(
+          (total, item) =>
+            total +
+            unicodeLength(item.candidate.candidateId) +
+            item.indexCards.reduce((sum, card) => sum + unicodeLength(card.cardId) + 4, 0) +
+            768,
+          128
+        )
+    }
+  });
+}
+
 function mergeSystem(
   templateRules: string,
   mergeMode: StagedMergeMode,
@@ -506,6 +593,74 @@ function mergeSystem(
     "模板合并规则：",
     templateRules
   ].join("\n");
+}
+
+export function buildWholeCardMergeBatchStageContext(
+  input: {
+    outputFileName: string;
+    reportHash: string;
+    indexHash: string;
+    batchId: string;
+    items: StagedWholeCardMergeBatchPromptItem[];
+    templateRules: string;
+    summaryTargetChars: number;
+  } & StageContextOptions
+): StagedStageContext {
+  const system = [
+    "你负责在一个请求中处理多个互不冲突的整卡合并项。",
+    "每个 batchItemId 必须独立给出 apply、skip 或 reject 决策；不得遗漏、重复或跨项使用 targetCardId。",
+    "每个合并项只对应一张候选卡；不同合并项的目标互不冲突，必须分别判断并生成各自的完整整卡结果。",
+    "apply 的 changes 只包含确实变化的完整正式卡片；标题必须逐字保留 protectedCardTitles 中对应的 exactTitle。",
+    "skip 表示该项所有候选均无须更新；reject 只用于该项匹配目标不是同一核心实体。",
+    `必须且只能调用 ${STAGED_CARD_WHOLE_CARD_MERGE_BATCH_TOOL_NAME} 一次，并为每个 batchItemId 恰好返回一项 decision。`,
+    `每条 apply 变化摘要应控制在 ${input.summaryTargetChars} 个 Unicode 字符以内。`,
+    "模板合并规则：",
+    input.templateRules
+  ].join("\n");
+  const items = input.items.map((item) => ({
+    batchItemId: item.batchItemId,
+    candidates: item.candidates.map(({ candidateId, ...candidate }) => ({ candidateId, ...candidate })),
+    protectedCardTitles: item.matchedCards.map((card) => ({
+      targetCardId: card.cardId,
+      exactTitle: card.cardName
+    })),
+    matchedCards: item.matchedCards.map(({ cardHash: _cardHash, ...card }) => card)
+  }));
+  return createContext({
+    stage: "merge",
+    promptContractVersion: "staged-prompt-v1",
+    promptKind: "merge_whole_card",
+    messages: [
+      { role: "system", content: system },
+      {
+        role: "user",
+        content: serialize({
+          outputFileName: input.outputFileName,
+          reportHash: input.reportHash,
+          indexHash: input.indexHash,
+          items
+        })
+      }
+    ],
+    toolNames: [STAGED_CARD_WHOLE_CARD_MERGE_BATCH_TOOL_NAME],
+    includedArtifacts: [artifact("wholeCardMergeBatch", input.items)],
+    containsRawNovelText: false,
+    mergeMode: "whole_card",
+    batchId: input.batchId,
+    options: {
+      ...input,
+      estimatedOutputChars:
+        input.estimatedOutputChars ??
+        input.items.reduce(
+          (total, item) =>
+            total +
+            item.matchedCards.reduce((sum, card) => sum + unicodeLength(card.cardMarkdown), 0) +
+            item.candidates.reduce((sum, candidate) => sum + unicodeLength(candidate.cardMarkdown), 0) +
+            item.matchedCards.length * 512,
+          256
+        )
+    }
+  });
 }
 
 export function buildWholeCardMergeStageContext(

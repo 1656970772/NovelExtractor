@@ -521,7 +521,8 @@ export function applyWholeCardChanges(input: ApplyWholeCardChangesInput): Report
       return failure(
         input.content,
         "DUPLICATE_CARD_CHANGE",
-        "DUPLICATE_CARD_CHANGE: 同一张卡片不能在一个原子批次内替换两次。"
+        "DUPLICATE_CARD_CHANGE: 同一张卡片不能在一个原子批次内替换两次。",
+        true
       );
     }
     replacementIds.add(change.targetCardId);
@@ -654,7 +655,8 @@ export function applyFieldBatchChanges(input: ApplyFieldBatchChangesInput): Repo
       return failure(
         input.content,
         "DUPLICATE_FIELD_CHANGE",
-        "DUPLICATE_FIELD_CHANGE: 同一 fieldId 不能在一个原子批次内写入两次。"
+        "DUPLICATE_FIELD_CHANGE: 同一 fieldId 不能在一个原子批次内写入两次。",
+        true
       );
     }
     changedFieldIds.add(change.fieldId);

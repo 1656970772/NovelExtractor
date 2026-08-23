@@ -290,14 +290,14 @@ async function executeReportCardMergeTool(
   });
 }
 
-interface NormalizedReportCardMergeDecision {
+export interface NormalizedReportCardMergeDecision {
   wholeCardChanges: WholeCardChange[];
   fieldBatchChanges: FieldBatchChange[];
   cardChangeSummaries: Array<{ targetCardId: string; summary: string }>;
   noChangeReason?: string;
 }
 
-function normalizeReportCardMergeDecision(
+export function normalizeReportCardMergeDecision(
   name: ReportCardMergeToolName,
   rawArguments: unknown,
   scope: ReportCardChangeExecutionScope,
@@ -448,7 +448,9 @@ function validateFieldBatchChangeSummaries(input: {
   if (!sameStringArray(summaryIds, changedIds)) {
     throw new ToolExecutionError(
       "cardChangeSummaries must cover exactly the cards actually changed by the current batch",
-      "INVALID_ARGUMENTS"
+      "INVALID_ARGUMENTS",
+      undefined,
+      true
     );
   }
   return input.summaries;

@@ -58,7 +58,9 @@ import type {
   JobTimingDto,
   ProjectRuntimeDto,
   ReportDto,
+  RetryModelRefDto,
   SaveTemplateDto,
+  StagedBatchingSettingsDto,
   TemplateDto,
   TemplateSelectionDto
 } from "../shared/ipcTypes";
@@ -115,6 +117,9 @@ export interface P0IpcHandlersOptions {
   credentialStore?: MemoryCredentialStore;
   fetch?: FetchLike;
   getAppVersion?: () => string;
+  /** Undefined keeps the legacy automatic fallback order; arrays are complete retry lists. */
+  getRetryModels?: () => readonly RetryModelRefDto[] | undefined;
+  getStagedBatching?: () => StagedBatchingSettingsDto;
   estimateRandom?: () => number;
   onJobUpdated?: (job: JobDto) => void;
   jobSchedulerDefaults?: Partial<NovelExtractorConfig["jobSchedulerDefaults"]>;
@@ -140,6 +145,7 @@ const REQUIRED_RULES_SNAPSHOT_SECTIONS = [
   "## 跳过已提取策略"
 ] as const;
 const JOB_ID_COLLISION_RETRY_LIMIT = 50;
+const REPORT_ID_COLLISION_RETRY_LIMIT = 50;
 const JOB_TIMING_DEFAULTS = getDefaultConfig().jobTimingDefaults;
 
 const systemClock: Clock = {
@@ -154,6 +160,27 @@ function createSequentialIdGenerator(): IdGenerator {
       const nextValue = (nextValues.get(prefix) ?? 0) + 1;
       nextValues.set(prefix, nextValue);
       return `${prefix}-${nextValue}`;
+    }
+  };
+}
+
+export function createCollisionSafeIdGenerator(
+  delegate: IdGenerator,
+  isIdTaken: (id: string) => boolean,
+  retryLimit = REPORT_ID_COLLISION_RETRY_LIMIT
+): IdGenerator {
+  const reservedIds = new Set<string>();
+
+  return {
+    createId(prefix) {
+      for (let attempt = 0; attempt < retryLimit; attempt += 1) {
+        const id = delegate.createId(prefix);
+        if (!reservedIds.has(id) && !isIdTaken(id)) {
+          reservedIds.add(id);
+          return id;
+        }
+      }
+      throw new Error(`Unable to allocate a unique ${prefix ?? "id"} after ${retryLimit} attempts.`);
     }
   };
 }
@@ -1027,6 +1054,10 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
   const pendingAutoRetryRunLogsByJobId = new Map<string, { intervalText: string }>();
   const reportsById = new Map<string, ReportAsset>();
   const reportPathById = new Map<string, string>();
+  const reportIdGenerator = createCollisionSafeIdGenerator(
+    idGenerator,
+    (id) => reportsById.has(id)
+  );
   const projectRuntimeStoresByRoot = new Map<string, ProjectRuntimeStore>();
   const providerStore = options.providerStore ?? createMemoryProviderStore();
   const shellApi = options.shell ?? {
@@ -2012,7 +2043,8 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
   ): Partial<P0JobRecord> {
     const shouldRestartFromScratch = input.runOptions?.skipAlreadyExtracted === false;
     const shouldContinuePreviousRun =
-      !shouldRestartFromScratch && (job.status === "paused" || job.status === "failed");
+      !shouldRestartFromScratch &&
+      (job.status === "paused" || job.status === "failed" || job.status === "running");
     const shouldStartNewVisibleTimer =
       shouldRestartFromScratch || job.status === "paused" || job.status === "failed";
     const now = clock.now();
@@ -2032,21 +2064,35 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
           input.initialTotalWindowCount
         )
       : 0;
+    const previouslySkippedWindowCount = shouldContinuePreviousRun
+      ? clampWindowCount(
+          job.progress?.skippedWindowCount ?? 0,
+          0,
+          previouslyCompletedWindowCount
+        )
+      : 0;
+    const previouslyExecutedWindowCount = shouldContinuePreviousRun
+      ? clampWindowCount(
+          job.progress?.executedWindowCount ?? 0,
+          0,
+          previouslyCompletedWindowCount - previouslySkippedWindowCount
+        )
+      : 0;
     const estimateWindowCount = input.initialTotalWindowCount - previouslyCompletedWindowCount;
 
     return {
       status: "running",
-      progressText: `进度：0/${input.initialTotalWindowCount} 模板窗口`,
+      progressText: `进度：${previouslyCompletedWindowCount}/${input.initialTotalWindowCount} 模板窗口`,
       usage,
       tokenText: formatTokenText(usage),
       failureReason: undefined,
       failureCode: undefined,
       logFilePath: input.logFilePath ?? job.logFilePath,
       progress: {
-        completedWindowCount: 0,
+        completedWindowCount: previouslyCompletedWindowCount,
         totalWindowCount: input.initialTotalWindowCount,
-        skippedWindowCount: 0,
-        executedWindowCount: 0
+        skippedWindowCount: previouslySkippedWindowCount,
+        executedWindowCount: previouslyExecutedWindowCount
       },
       timing: {
         ...job.timing,
@@ -2131,21 +2177,37 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
       });
       const totalTemplateWindowCount =
         artifacts.runtimeWindowManifest.windows.length * Math.max(1, artifacts.templates.length);
+      const completedTemplateWindowCount = clampWindowCount(
+        runningJob.progress?.completedWindowCount ?? 0,
+        0,
+        totalTemplateWindowCount
+      );
+      const skippedTemplateWindowCount = clampWindowCount(
+        runningJob.progress?.skippedWindowCount ?? 0,
+        0,
+        completedTemplateWindowCount
+      );
+      const executedTemplateWindowCount = clampWindowCount(
+        runningJob.progress?.executedWindowCount ?? 0,
+        0,
+        completedTemplateWindowCount - skippedTemplateWindowCount
+      );
       const initialWindowEstimateMs = runningJob.timing?.initialWindowEstimateMs ?? createInitialWindowEstimateMs();
       runningJob = await updateJob(runningJob, {
-        progressText: `进度：0/${totalTemplateWindowCount} 模板窗口`,
+        progressText: `进度：${completedTemplateWindowCount}/${totalTemplateWindowCount} 模板窗口`,
         progress: {
-          completedWindowCount: 0,
+          completedWindowCount: completedTemplateWindowCount,
           totalWindowCount: totalTemplateWindowCount,
-          skippedWindowCount: 0,
-          executedWindowCount: 0
+          skippedWindowCount: skippedTemplateWindowCount,
+          executedWindowCount: executedTemplateWindowCount
         },
         timing: {
           ...runningJob.timing,
           initialWindowEstimateMs,
-          effectiveTotalWindowCount: totalTemplateWindowCount,
+          effectiveTotalWindowCount: totalTemplateWindowCount - completedTemplateWindowCount,
           executedWindowElapsedMs: 0,
-          estimatedTotalMs: initialWindowEstimateMs * totalTemplateWindowCount,
+          estimatedTotalMs:
+            initialWindowEstimateMs * (totalTemplateWindowCount - completedTemplateWindowCount),
           estimatedRemainingMs: undefined,
           estimateFrozenAt: undefined
         }
@@ -2160,7 +2222,7 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
             (report) => report.bookId === bookId && report.fileName === fileName
           );
         },
-        idGenerator,
+        idGenerator: reportIdGenerator,
         onRuntimeCreated({ jobId, runtime }) {
           activeWindowRuntimes.set(jobId, runtime);
         },
@@ -2208,15 +2270,25 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
           if (!currentJob) {
             return;
           }
-          await updateJob(
-            currentJob,
-            toJobPatchFromRuntimeState(state, currentJob, clock, {
-              createInitialWindowEstimateMs,
-              usageBaseline
-            })
-          );
+          const runtimePatch = toJobPatchFromRuntimeState(state, currentJob, clock, {
+            createInitialWindowEstimateMs,
+            usageBaseline
+          });
+          const nextPatch = state.status === "failed"
+            ? {
+                ...runtimePatch,
+                ...toTerminalFailurePatch(
+                  { ...currentJob, ...runtimePatch },
+                  state.failureReason ?? "Job failed",
+                  state.failureCode
+                )
+              }
+            : runtimePatch;
+          await updateJob(currentJob, nextPatch);
         },
         providerStore,
+        retryModels: options.getRetryModels?.(),
+        stagedBatching: options.getStagedBatching?.(),
         templateBatchFailureRetryIntervalMs,
         tokenPlanWaitGate,
         taskLogger,

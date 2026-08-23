@@ -23,6 +23,7 @@ import {
   STAGED_TEMPLATE_FREE_SYSTEMS_V2,
   buildExtractSystemV2,
   buildFieldBatchMergeSystemV2,
+  buildScopeReviewSystemV2,
   buildWholeCardMergeSystemV2,
   isStagedPromptContractVersion
 } from "./stagedPromptContract";
@@ -107,6 +108,7 @@ const ALLOWED_STAGED_CARD_FIELD_STRATEGIES = new Set(["markdown-fields", "level-
 const WINDOWS_DRIVE_PATH_PREFIX = /^[A-Za-z]:/;
 const EXPECTED_STAGED_PROMPT_KINDS = [
   "extract",
+  "scope_review",
   "index_bootstrap",
   "index_summary_reevaluation",
   "match",
@@ -275,6 +277,7 @@ export function assertStagedPromptContractInvariants(): void {
 
   const expectedTemplateModes = {
     extract: "full",
+    scope_review: "full",
     index_bootstrap: "none",
     index_summary_reevaluation: "none",
     match: "none",
@@ -290,6 +293,7 @@ export function assertStagedPromptContractInvariants(): void {
 
   const templateSystems = [
     buildExtractSystemV2(STAGED_PROMPT_TEMPLATE_SAMPLE),
+    buildScopeReviewSystemV2(STAGED_PROMPT_TEMPLATE_SAMPLE),
     buildWholeCardMergeSystemV2(STAGED_PROMPT_TEMPLATE_SAMPLE),
     buildFieldBatchMergeSystemV2(STAGED_PROMPT_TEMPLATE_SAMPLE)
   ];
@@ -870,6 +874,35 @@ function assertStagedCardFlowDefaults(config: NovelExtractorConfig): void {
     defaults.maxMatchRejectionRounds as number,
     "staged card max match rejection rounds"
   );
+  if (
+    !Number.isInteger(defaults.scopeReviewMaxUncertainRetries) ||
+    (defaults.scopeReviewMaxUncertainRetries as number) < 0 ||
+    (defaults.scopeReviewMaxUncertainRetries as number) > 3
+  ) {
+    throw new ConfigInvariantError(
+      "staged card scope review max uncertain retries must be an integer between 0 and 3."
+    );
+  }
+  assertConfigObject(defaults.batching, "staged card batching defaults");
+  const batching = defaults.batching as Record<string, unknown>;
+  for (const [key, label] of [
+    ["candidateScreening", "candidate screening"],
+    ["merge", "merge"]
+  ] as const) {
+    assertConfigObject(batching[key], `staged card ${label} batch size defaults`);
+    const policy = batching[key] as Record<string, unknown>;
+    assertPositiveInteger(policy.minSize as number, `staged card ${label} minimum batch size`);
+    assertPositiveInteger(policy.defaultSize as number, `staged card ${label} default batch size`);
+    assertPositiveInteger(policy.maxSize as number, `staged card ${label} maximum batch size`);
+    if (
+      (policy.minSize as number) > (policy.defaultSize as number) ||
+      (policy.defaultSize as number) > (policy.maxSize as number)
+    ) {
+      throw new ConfigInvariantError(
+        `staged card ${label} batch sizes must satisfy minSize <= defaultSize <= maxSize.`
+      );
+    }
+  }
   assertStagedCardRetrievalDefaults(defaults.cardRetrieval);
 
   assertStagedCardBoundaryProfile(defaults.defaultCardBoundaryProfile, "staged card default");
@@ -904,7 +937,7 @@ function assertStagedCardFlowDefaults(config: NovelExtractorConfig): void {
 
   assertConfigObject(defaults.stageToolNames, "staged card stage tool names");
   const stageToolNames = defaults.stageToolNames as Record<string, unknown>;
-  for (const stage of ["extract", "index"] as const) {
+  for (const stage of ["extract", "scope_review", "index"] as const) {
     if (!Array.isArray(stageToolNames[stage]) || stageToolNames[stage].length !== 0) {
       throw new ConfigInvariantError(`staged card ${stage} tool names must be empty.`);
     }
@@ -1088,6 +1121,24 @@ function assertJobFailureRetryDefaults(config: NovelExtractorConfig): void {
   );
 }
 
+function assertTemplateBatchConcurrencyDefaults(config: NovelExtractorConfig): void {
+  const defaults = config.templateBatchConcurrencyDefaults;
+  assertConfigObject(defaults, "template batch concurrency defaults");
+  assertPositiveInteger(defaults.initialConcurrency, "template batch initial concurrency");
+  assertPositiveInteger(defaults.maxConcurrency, "template batch maximum concurrency");
+  assertPositiveInteger(
+    defaults.successfulWindowsPerIncrease,
+    "template batch successful windows per concurrency increase"
+  );
+  assertPositiveInteger(defaults.increaseStep, "template batch concurrency increase step");
+
+  if (defaults.initialConcurrency > defaults.maxConcurrency) {
+    throw new ConfigInvariantError(
+      "template batch initial concurrency must not exceed maximum concurrency."
+    );
+  }
+}
+
 function assertMiniMaxTokenPlanWaitDefaults(config: NovelExtractorConfig): void {
   const defaults = config.minimaxTokenPlanWaitDefaults;
   assertConfigObject(defaults, "MiniMax Token Plan wait defaults");
@@ -1150,6 +1201,14 @@ function assertLlmFailurePolicyDefaults(config: NovelExtractorConfig): void {
   assertUnique(
     defaults.nonRetryableContextLimitFragments,
     "non-retryable context limit fragments"
+  );
+  assertNonEmptyStringArray(
+    defaults.toolChoiceUnsupportedMessageFragments,
+    "tool choice unsupported message fragments"
+  );
+  assertUnique(
+    defaults.toolChoiceUnsupportedMessageFragments,
+    "tool choice unsupported message fragments"
   );
   assertHttpStatusArray(
     defaults.sensitiveInputHttpStatuses,
@@ -1307,6 +1366,7 @@ export function assertValidConfigInvariants(config: NovelExtractorConfig): void 
   assertJobSchedulerDefaults(config);
   assertJobTimingDefaults(config);
   assertJobFailureRetryDefaults(config);
+  assertTemplateBatchConcurrencyDefaults(config);
   assertMiniMaxTokenPlanWaitDefaults(config);
   assertLlmFailurePolicyDefaults(config);
 

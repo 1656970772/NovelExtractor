@@ -1,4 +1,5 @@
 import type { CredentialStore as DomainCredentialStore } from "@novel-extractor/domain";
+import { getDefaultConfig } from "@novel-extractor/config";
 import type { OpenAiCompatibleProviderDefinition } from "./providerRegistry";
 import { getProtocolAdapter } from "./protocols";
 import { redactSecrets, type RedactSecretsOptions } from "./redaction";
@@ -111,7 +112,35 @@ export interface OpenAiCompatibleRetryOptions {
 export interface OpenAiCompatibleClientOptions {
   fetch?: FetchLike;
   retry?: Partial<OpenAiCompatibleRetryOptions>;
+  toolChoiceCompatibilityMemory?: ToolChoiceCompatibilityMemory;
+  toolChoiceUnsupportedMessageFragments?: readonly string[];
 }
+
+export interface ToolChoiceCompatibilityMemory {
+  shouldOmit(providerId: string, modelId: string): boolean;
+  rememberUnsupported(providerId: string, modelId: string): void;
+}
+
+const DEFAULT_TOOL_CHOICE_UNSUPPORTED_MESSAGE_FRAGMENTS =
+  getDefaultConfig().llmFailurePolicyDefaults.toolChoiceUnsupportedMessageFragments;
+
+function toolChoiceCompatibilityKey(providerId: string, modelId: string): string {
+  return `${providerId}\u0000${modelId}`;
+}
+
+export function createToolChoiceCompatibilityMemory(): ToolChoiceCompatibilityMemory {
+  const unsupportedKeys = new Set<string>();
+  return {
+    shouldOmit(providerId, modelId) {
+      return unsupportedKeys.has(toolChoiceCompatibilityKey(providerId, modelId));
+    },
+    rememberUnsupported(providerId, modelId) {
+      unsupportedKeys.add(toolChoiceCompatibilityKey(providerId, modelId));
+    }
+  };
+}
+
+const PROCESS_TOOL_CHOICE_COMPATIBILITY_MEMORY = createToolChoiceCompatibilityMemory();
 
 export type OpenAiCompatibleRequestErrorKind = "http" | "network" | "response_body";
 
@@ -194,6 +223,26 @@ function getFetch(options: OpenAiCompatibleClientOptions): FetchLike {
 
 function redactionOptionsFor(apiKey: string): RedactSecretsOptions {
   return { knownSecrets: [apiKey] };
+}
+
+function safeJsonText(value: unknown): string {
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function isUnsupportedToolChoiceError(
+  error: unknown,
+  messageFragments: readonly string[]
+): boolean {
+  if (!(error instanceof OpenAiCompatibleRequestError) || error.kind !== "http") {
+    return false;
+  }
+
+  const message = `${error.message}\n${safeJsonText(error.details.body)}`.toLowerCase();
+  return messageFragments.some((fragment) => message.includes(fragment.toLowerCase()));
 }
 
 function assertSendableAuthScheme(provider: OpenAiCompatibleProviderDefinition): void {
@@ -339,7 +388,7 @@ export class OpenAiCompatibleClient {
     assertSendableAuthScheme(this.provider);
     const apiKey = await this.resolveApiKey();
 
-    return this.sendChatCompletion(request, apiKey);
+    return this.sendChatCompletionWithCompatibilityLearning(request, apiKey);
   }
 
   async testConnection(request: ChatCompletionRequest): Promise<ConnectionTestResult> {
@@ -349,7 +398,7 @@ export class OpenAiCompatibleClient {
       this.assertProviderMatches(request);
       assertSendableAuthScheme(this.provider);
       apiKey = await this.resolveApiKey();
-      const result = await this.sendChatCompletion(request, apiKey);
+      const result = await this.sendChatCompletionWithCompatibilityLearning(request, apiKey);
       return { ok: true, raw: redactSecrets(result.raw, redactionOptionsFor(apiKey)) };
     } catch (error) {
       const options = apiKey ? redactionOptionsFor(apiKey) : undefined;
@@ -367,7 +416,8 @@ export class OpenAiCompatibleClient {
 
   private async sendChatCompletion(
     request: ChatCompletionRequest,
-    apiKey: string
+    apiKey: string,
+    omitToolChoice = false
   ): Promise<ChatCompletionResult> {
     const redactionOptions = redactionOptionsFor(apiKey);
     const apiFormat = this.provider.apiFormat;
@@ -376,7 +426,8 @@ export class OpenAiCompatibleClient {
       modelId: request.modelId,
       messages: request.messages,
       tools: request.tools ?? [],
-      toolChoice: this.provider.toolChoicePolicy === "omit" ? undefined : request.toolChoice,
+      toolChoice:
+        omitToolChoice || this.provider.toolChoicePolicy === "omit" ? undefined : request.toolChoice,
       providerOptions: request.providerOptions ?? {}
     });
     const url = `${this.provider.baseUrl.replace(/\/+$/, "")}${adapter.path({
@@ -405,6 +456,33 @@ export class OpenAiCompatibleClient {
     }
 
     throw new Error("OpenAI-compatible request retry loop exited unexpectedly");
+  }
+
+  private async sendChatCompletionWithCompatibilityLearning(
+    request: ChatCompletionRequest,
+    apiKey: string
+  ): Promise<ChatCompletionResult> {
+    const memory =
+      this.options.toolChoiceCompatibilityMemory ?? PROCESS_TOOL_CHOICE_COMPATIBILITY_MEMORY;
+    const alreadyKnownUnsupported = memory.shouldOmit(this.provider.id, request.modelId);
+
+    try {
+      return await this.sendChatCompletion(request, apiKey, alreadyKnownUnsupported);
+    } catch (error) {
+      const canLearn =
+        !alreadyKnownUnsupported &&
+        this.provider.toolChoicePolicy !== "omit" &&
+        request.toolChoice !== undefined;
+      const fragments =
+        this.options.toolChoiceUnsupportedMessageFragments ??
+        DEFAULT_TOOL_CHOICE_UNSUPPORTED_MESSAGE_FRAGMENTS;
+      if (!canLearn || !isUnsupportedToolChoiceError(error, fragments)) {
+        throw error;
+      }
+
+      memory.rememberUnsupported(this.provider.id, request.modelId);
+      return this.sendChatCompletion(request, apiKey, true);
+    }
   }
 
   private async sendChatCompletionOnce(

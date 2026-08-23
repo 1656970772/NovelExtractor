@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { CredentialStore as DomainCredentialStore } from "@novel-extractor/domain";
 import {
+  createToolChoiceCompatibilityMemory,
   OpenAiCompatibleClient,
   OpenAiCompatibleRequestError,
   type CredentialStore,
@@ -176,6 +177,67 @@ describe("OpenAiCompatibleClient", () => {
       ],
       toolChoice: { name: "record_pill" },
     });
+  });
+
+  it("learns an unsupported tool_choice per provider model and omits it on later requests", async () => {
+    const requestBodies: Record<string, unknown>[] = [];
+    const compatibilityMemory = createToolChoiceCompatibilityMemory();
+    const fetchMock: FetchLike = async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      requestBodies.push(body);
+      if (requestBodies.length === 1) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              message: "Thinking mode does not support this tool_choice",
+              code: "invalid_request_error"
+            }
+          }),
+          { status: 400, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    };
+    const options = {
+      fetch: fetchMock,
+      toolChoiceCompatibilityMemory: compatibilityMemory
+    };
+    const request = {
+      providerId: "deepseek-user",
+      modelId: "novel-analysis",
+      messages: [{ role: "user" as const, content: "hello" }],
+      tools: [
+        {
+          name: "record_pill",
+          description: "record a pill",
+          inputSchema: { type: "object", properties: {} }
+        }
+      ],
+      toolChoice: "required" as const
+    };
+
+    const firstClient = new OpenAiCompatibleClient(
+      createProvider(),
+      { resolveApiKey: async () => "test-api-key" },
+      options
+    );
+    await expect(firstClient.chatCompletion(request)).resolves.toMatchObject({ content: "ok" });
+
+    const secondClient = new OpenAiCompatibleClient(
+      createProvider(),
+      { resolveApiKey: async () => "test-api-key" },
+      options
+    );
+    await expect(secondClient.chatCompletion(request)).resolves.toMatchObject({ content: "ok" });
+
+    expect(requestBodies).toHaveLength(3);
+    expect(requestBodies[0]).toHaveProperty("tool_choice");
+    expect(requestBodies[1]).not.toHaveProperty("tool_choice");
+    expect(requestBodies[2]).not.toHaveProperty("tool_choice");
+    expect(requestBodies[1]).toHaveProperty("tools");
   });
 
   it("exposes the prepared provider-native request body before sending", async () => {

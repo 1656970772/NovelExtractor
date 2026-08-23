@@ -1,5 +1,9 @@
-import type { BuiltinToolName } from "./toolPolicy";
-import { classifyToolEffects } from "./toolPolicy";
+import {
+  classifyToolEffects,
+  STAGED_CARD_BATCH_MATCH_TOOL_NAME,
+  STAGED_CARD_WHOLE_CARD_MERGE_BATCH_TOOL_NAME,
+  type BuiltinToolName
+} from "./toolPolicy";
 import { Workspace } from "./reasonix/workspace";
 
 export interface JsonSchema {
@@ -55,20 +59,20 @@ const MARK_NO_UPDATE_TOOL: ToolSchema = {
 const SUBMIT_MATCH_RESULT_TOOL: ToolSchema = {
   name: "submit_match_result",
   description:
-    "提交当前候选卡片与正式报告索引的匹配结论。除匹配目标外，必须用 createCandidateCard 独立说明是否还要为候选自身创建正式卡片；因此更新关联旧卡和新增自身可以同时发生。",
+    "提交当前候选卡片与正式报告索引的同一身份匹配结论。matchedCardIds 不能承载关系更新；new 必须创建候选自身，matched 或 uncertain 不得另建候选卡。",
   parameters: {
     type: "object",
     properties: {
       result: {
         type: "string",
         enum: ["new", "matched", "uncertain"],
-        description: "匹配结论：new 表示新卡片，matched 表示已确认匹配，uncertain 表示存在相关候选但不能完全确认。"
+        description: "匹配结论：new 表示索引中没有同一身份卡片，matched 表示已确认同一身份，uncertain 表示存在疑似同一身份卡片但不能完全确认。"
       },
       matchedCardIds: {
         type: "array",
         items: { type: "string", minLength: 1 },
         uniqueItems: true,
-        description: "当前正式报告索引中与候选卡片相关的全部 cardId；不得重复。result 为 matched 或 uncertain 时至少填写一个，result 为 new 时必须为空数组。"
+        description: "当前正式报告索引中与候选卡片属于同一实体、同一正式卡身份的全部 cardId；单纯提及、所属、包含、交易、因果或其他关系不得填写。不得重复；result 为 matched 或 uncertain 时至少填写一个，result 为 new 时必须为空数组。"
       },
       reason: {
         type: "string",
@@ -77,10 +81,126 @@ const SUBMIT_MATCH_RESULT_TOOL: ToolSchema = {
       },
       createCandidateCard: {
         type: "boolean",
-        description: "是否还要把候选自身创建为一张正式卡片。该字段与 matchedCardIds 独立：候选是独立新对象且同时影响旧卡时应为 true。"
+        description: "是否创建候选自身：result 为 new 时必须为 true；matched 或 uncertain 时必须为 false。关系影响不能通过该字段授权更新其他卡。"
       }
     },
     required: ["result", "matchedCardIds", "reason", "createCandidateCard"],
+    additionalProperties: false
+  }
+};
+
+const SUBMIT_BATCH_MATCH_RESULTS_TOOL: ToolSchema = {
+  name: STAGED_CARD_BATCH_MATCH_TOOL_NAME,
+  description:
+    "批量提交当前 staged 候选组的同一身份匹配结论。每个 candidateId 必须恰好提交一项；new 必须创建候选自身，matched 或 uncertain 不得另建候选卡。",
+  parameters: {
+    type: "object",
+    properties: {
+      results: {
+        type: "array",
+        minItems: 1,
+        items: {
+          type: "object",
+          properties: {
+            candidateId: {
+              type: "string",
+              minLength: 1,
+              description: "当前批次中的候选卡 ID。"
+            },
+            result: {
+              type: "string",
+              enum: ["new", "matched", "uncertain"],
+              description: "匹配结论。"
+            },
+            matchedCardIds: {
+              type: "array",
+              items: { type: "string", minLength: 1 },
+              uniqueItems: true,
+              description: "与该候选属于同一实体、同一正式卡身份的正式卡 cardId；单纯提及、所属、包含、交易、因果或其他关系不得填写；new 时必须为空数组。"
+            },
+            reason: {
+              type: "string",
+              minLength: 1,
+              description: "支持该匹配结论的非空简短理由。"
+            },
+            createCandidateCard: {
+              type: "boolean",
+              description: "是否创建候选自身：new 时必须为 true；matched 或 uncertain 时必须为 false。"
+            }
+          },
+          required: ["candidateId", "result", "matchedCardIds", "reason", "createCandidateCard"],
+          additionalProperties: false
+        }
+      }
+    },
+    required: ["results"],
+    additionalProperties: false
+  }
+};
+
+const SUBMIT_WHOLE_CARD_MERGE_BATCH_TOOL: ToolSchema = {
+  name: STAGED_CARD_WHOLE_CARD_MERGE_BATCH_TOOL_NAME,
+  description:
+    "批量提交当前 staged 整卡合并组的状态决策。每个 batchItemId 必须恰好提交一项 apply、skip 或 reject 决策；该工具只提交决策，不直接写入报告。",
+  parameters: {
+    type: "object",
+    properties: {
+      decisions: {
+        type: "array",
+        minItems: 1,
+        items: {
+          type: "object",
+          properties: {
+            batchItemId: {
+              type: "string",
+              minLength: 1,
+              description: "当前整卡合并批次中的项目 ID。"
+            },
+            outcome: {
+              type: "string",
+              enum: ["apply", "skip", "reject"],
+              description: "apply 提交整卡变更，skip 表示无需更新，reject 表示匹配目标错误。"
+            },
+            changes: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  targetCardId: { type: "string", minLength: 1 },
+                  content: {
+                    type: "string",
+                    minLength: 1,
+                    description: "该目标卡更新后的完整单卡 Markdown。"
+                  },
+                  summary: {
+                    type: "string",
+                    minLength: 1,
+                    description: "基于更新结果正文重评的一句话摘要。"
+                  }
+                },
+                required: ["targetCardId", "content", "summary"],
+                additionalProperties: false
+              },
+              description: "apply 时的完整整卡变更；skip 或 reject 时应为空数组。"
+            },
+            rejectedCardIds: {
+              type: "array",
+              items: { type: "string", minLength: 1 },
+              uniqueItems: true,
+              description: "reject 时被否决的匹配目标；apply 或 skip 时应为空数组。"
+            },
+            reason: {
+              type: "string",
+              minLength: 1,
+              description: "支持该批项决策的非空简短理由。"
+            }
+          },
+          required: ["batchItemId", "outcome", "changes", "rejectedCardIds", "reason"],
+          additionalProperties: false
+        }
+      }
+    },
+    required: ["decisions"],
     additionalProperties: false
   }
 };
@@ -95,6 +215,8 @@ const BUILTIN_TOOLS = new Map<string, ToolSchema>([
     } satisfies ToolSchema
   ] as const),
   ["submit_match_result", SUBMIT_MATCH_RESULT_TOOL],
+  [STAGED_CARD_BATCH_MATCH_TOOL_NAME, SUBMIT_BATCH_MATCH_RESULTS_TOOL],
+  [STAGED_CARD_WHOLE_CARD_MERGE_BATCH_TOOL_NAME, SUBMIT_WHOLE_CARD_MERGE_BATCH_TOOL],
   ["mark_no_update", MARK_NO_UPDATE_TOOL]
 ]);
 
@@ -131,7 +253,9 @@ function configureToolSchema(tool: ToolSchema, options?: ToolSchemaOptions): Too
   const contract = options?.stagedCardSummary;
   if (
     contract === undefined ||
-    (tool.name !== "apply_whole_card_changes" && tool.name !== "apply_field_batch_changes")
+    (tool.name !== "apply_whole_card_changes" &&
+      tool.name !== "apply_field_batch_changes" &&
+      tool.name !== STAGED_CARD_WHOLE_CARD_MERGE_BATCH_TOOL_NAME)
   ) {
     return tool;
   }

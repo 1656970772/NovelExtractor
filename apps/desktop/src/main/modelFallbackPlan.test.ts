@@ -267,6 +267,58 @@ describe("createModelFallbackPlan", () => {
     expect(plan.advance()?.modelId).toBe("MiniMax-M2.1");
   });
 
+  it("uses the configured retry-model order as the complete fallback list", () => {
+    const plan = createModelFallbackPlan(
+      [
+        provider({
+          id: "minimax",
+          displayName: "MiniMax",
+          models: [
+            { id: "MiniMax-M3", displayName: "MiniMax-M3", enabled: true, isDefault: true },
+            { id: "MiniMax-M2.7", displayName: "MiniMax-M2.7", enabled: true, isDefault: false },
+            { id: "MiniMax-M2.5", displayName: "MiniMax-M2.5", enabled: true, isDefault: false }
+          ]
+        }),
+        provider({
+          id: "deepseek",
+          displayName: "DeepSeek",
+          models: [
+            { id: "deepseek-v4-flash", displayName: "DeepSeek V4 Flash", enabled: true, isDefault: true }
+          ]
+        })
+      ],
+      "minimax",
+      "MiniMax-M3",
+      [
+        { providerConfigId: "deepseek", modelId: "deepseek-v4-flash" },
+        { providerConfigId: "minimax", modelId: "MiniMax-M2.7" },
+        { providerConfigId: "deepseek", modelId: "missing-model" },
+        { providerConfigId: "deepseek", modelId: "deepseek-v4-flash" }
+      ]
+    );
+
+    expect(plan.current()?.modelId).toBe("MiniMax-M3");
+    expect(plan.advance()?.modelId).toBe("deepseek-v4-flash");
+    expect(plan.advance()?.modelId).toBe("MiniMax-M2.7");
+    expect(plan.advance()?.modelId).toBe("MiniMax-M3");
+  });
+
+  it("treats an explicitly empty retry-model list as no fallback candidates", () => {
+    const plan = createModelFallbackPlan(
+      [
+        provider({ id: "primary", displayName: "Primary" }),
+        provider({ id: "legacy-backup", displayName: "Legacy backup" })
+      ],
+      "primary",
+      undefined,
+      []
+    );
+
+    expect(plan.candidateCount()).toBe(1);
+    expect(plan.current()?.providerConfigId).toBe("primary");
+    expect(plan.advance()?.providerConfigId).toBe("primary");
+  });
+
   it("falls back to the first enabled model when no enabled default exists", () => {
     const plan = createModelFallbackPlan(
       [

@@ -1640,7 +1640,13 @@ p {
 }
 
 .settings-modal__workspace {
-  grid-template-columns: minmax(180px, 0.55fr) minmax(420px, 1.45fr);
+  grid-template-columns: 168px minmax(0, 1fr);
+}
+
+.settings-modal {
+  width: min(1040px, 100%);
+  height: min(780px, calc(100dvh - 40px));
+  max-height: calc(100dvh - 40px);
 }
 
 .template-modal__library,
@@ -1658,6 +1664,8 @@ p {
 }
 
 .settings-modal__categories {
+  grid-template-rows: none;
+  grid-auto-rows: 40px;
   align-content: start;
   gap: 8px;
   padding: 12px;
@@ -1665,7 +1673,9 @@ p {
 
 .settings-modal__category-button {
   width: 100%;
+  min-height: 40px;
   border-radius: var(--app-radius-control);
+  white-space: nowrap;
 }
 
 .settings-modal__category-button[aria-pressed="true"] {
@@ -1788,11 +1798,62 @@ p {
 }
 
 .settings-modal__panel {
+  grid-template-rows: auto minmax(0, 1fr);
   align-content: start;
+  overflow: hidden;
 }
 
 .settings-modal__form {
+  grid-template-rows: minmax(0, 1fr) auto;
   gap: 12px;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.settings-modal__form-body {
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  padding-right: 4px;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+}
+
+.settings-modal__footer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: center;
+  min-height: 40px;
+  padding-top: 12px;
+  border-top: 1px solid var(--app-color-border);
+}
+
+.settings-modal__feedback {
+  min-width: 0;
+}
+
+.settings-modal__feedback p {
+  margin: 0;
+}
+
+.settings-modal .button {
+  white-space: nowrap;
+}
+
+.settings-modal .template-modal__close-button,
+.settings-modal__retry-add > .button {
+  min-width: 52px;
+}
+
+.settings-modal .template-upload__submit-button {
+  width: 96px;
+  min-width: 96px;
+}
+
+.settings-modal__path-picker > .button {
+  width: 64px;
+  min-width: 64px;
 }
 
 .settings-modal__path-picker {
@@ -1827,6 +1888,113 @@ p {
 .settings-modal__toggle small {
   color: var(--app-color-ink-muted);
   line-height: 1.5;
+}
+
+.settings-modal__extraction-settings,
+.settings-modal__batching,
+.settings-modal__retry-models,
+.settings-modal__section-heading,
+.settings-modal__retry-heading span,
+.settings-modal__retry-label {
+  display: grid;
+  gap: 8px;
+}
+
+.settings-modal__batching,
+.settings-modal__retry-models {
+  padding: 12px;
+  border: 1px solid var(--app-color-border);
+  border-radius: var(--app-radius-control);
+  background: var(--app-color-surface);
+}
+
+.settings-modal__section-heading small,
+.settings-modal__batching small,
+.settings-modal__retry-heading small,
+.settings-modal__retry-label small,
+.settings-modal__retry-empty {
+  color: var(--app-color-ink-muted);
+  line-height: 1.5;
+}
+
+.settings-modal__batching-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.settings-modal__batching-grid .provider-form__field {
+  gap: 5px;
+}
+
+.settings-modal__retry-add {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: end;
+}
+
+.settings-modal__retry-list {
+  display: grid;
+  gap: 8px;
+  max-height: clamp(144px, 28dvh, 260px);
+  margin: 0;
+  overflow-y: auto;
+  padding: 0;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  list-style: none;
+}
+
+.settings-modal__retry-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+  padding: 8px;
+  border: 1px solid var(--app-color-border);
+  border-radius: var(--app-radius-control);
+  background: var(--app-color-surface-paper);
+}
+
+.settings-modal__retry-priority {
+  display: grid;
+  width: 24px;
+  height: 24px;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--app-color-selected);
+  color: var(--app-color-accent);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.settings-modal__retry-label {
+  gap: 2px;
+  min-width: 0;
+}
+
+.settings-modal__retry-label strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+}
+
+.settings-modal__retry-actions {
+  display: grid;
+  grid-template-columns: repeat(3, 52px);
+  gap: 4px;
+}
+
+.settings-modal__retry-actions .button {
+  width: 52px;
+  min-width: 52px;
+}
+
+.settings-modal__retry-empty {
+  margin: 0;
+  font-size: 12px;
 }
 
 .template-modal__editor-header {
@@ -2497,6 +2665,38 @@ p {
   }
 }
 
+@media (max-width: 760px) {
+  .settings-modal__workspace {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .settings-modal__categories {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: 40px;
+    grid-auto-rows: 40px;
+  }
+
+  .settings-modal__panel {
+    min-height: 0;
+  }
+}
+
+@media (max-width: 520px) {
+  .settings-modal__batching-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .settings-modal__retry-row {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .settings-modal__retry-actions {
+    grid-column: 2;
+    justify-self: start;
+  }
+}
+
 @media (max-width: 640px) {
   .project-gate-main,
   .workbench-main {
@@ -2553,6 +2753,10 @@ p {
   .provider-modal {
     max-height: calc(100dvh - 24px);
     padding: 14px;
+  }
+
+  .settings-modal {
+    height: calc(100dvh - 24px);
   }
 
   .provider-modal__header,

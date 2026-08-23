@@ -1,6 +1,12 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { DesktopSettingsDto, SaveDesktopSettingsDto } from "../shared/ipcTypes";
+import { getDefaultConfig, type StagedBatchSizeDefaults } from "@novel-extractor/config";
+import type {
+  DesktopSettingsDto,
+  RetryModelRefDto,
+  SaveDesktopSettingsDto,
+  StagedBatchingSettingsDto
+} from "../shared/ipcTypes";
 import type { DesktopIpcHandlers } from "./ipc";
 
 export interface DesktopSettingsStore {
@@ -15,6 +21,9 @@ export interface FileDesktopSettingsStoreOptions {
 
 interface DesktopSettingsState {
   projectStorageDirectory?: string;
+  /** Presence distinguishes legacy automatic fallback from an explicit list, including []. */
+  retryModels?: RetryModelRefDto[];
+  stagedBatching?: StagedBatchingSettingsDto;
 }
 
 type DesktopSettingsHandlers = Pick<
@@ -27,6 +36,90 @@ function normalizeDirectory(value: string | undefined): string | undefined {
   return trimmedValue ? path.resolve(trimmedValue) : undefined;
 }
 
+function normalizeRetryModels(value: unknown): RetryModelRefDto[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const seen = new Set<string>();
+  return value.flatMap((item) => {
+    if (!item || typeof item !== "object") return [];
+    const candidate = item as Partial<RetryModelRefDto>;
+    const providerConfigId = candidate.providerConfigId?.trim();
+    const modelId = candidate.modelId?.trim();
+    if (!providerConfigId || !modelId) return [];
+    const key = JSON.stringify([providerConfigId, modelId]);
+    if (seen.has(key)) return [];
+    seen.add(key);
+    return [{ providerConfigId, modelId }];
+  });
+}
+
+const STAGED_BATCHING_DEFAULTS = getDefaultConfig().stagedCardFlowDefaults.batching;
+
+function effectiveStagedBatchingDefaults(): StagedBatchingSettingsDto {
+  return {
+    candidateScreeningBatchSize: STAGED_BATCHING_DEFAULTS.candidateScreening.defaultSize,
+    mergeBatchSize: STAGED_BATCHING_DEFAULTS.merge.defaultSize
+  };
+}
+
+function normalizePersistedBatchSize(value: unknown, policy: StagedBatchSizeDefaults): number {
+  return Number.isSafeInteger(value) &&
+    (value as number) >= policy.minSize &&
+    (value as number) <= policy.maxSize
+    ? value as number
+    : policy.defaultSize;
+}
+
+function normalizePersistedStagedBatching(value: unknown): StagedBatchingSettingsDto | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const input = value as Partial<StagedBatchingSettingsDto>;
+  return {
+    candidateScreeningBatchSize: normalizePersistedBatchSize(
+      input.candidateScreeningBatchSize,
+      STAGED_BATCHING_DEFAULTS.candidateScreening
+    ),
+    mergeBatchSize: normalizePersistedBatchSize(
+      input.mergeBatchSize,
+      STAGED_BATCHING_DEFAULTS.merge
+    )
+  };
+}
+
+function requireBatchSize(
+  value: unknown,
+  fieldName: keyof StagedBatchingSettingsDto,
+  policy: StagedBatchSizeDefaults
+): number {
+  if (
+    !Number.isSafeInteger(value) ||
+    (value as number) < policy.minSize ||
+    (value as number) > policy.maxSize
+  ) {
+    throw new RangeError(
+      `${fieldName} must be an integer between ${policy.minSize} and ${policy.maxSize}`
+    );
+  }
+  return value as number;
+}
+
+function validateStagedBatching(input: unknown): StagedBatchingSettingsDto {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw new RangeError("stagedBatching must be an object with valid integer batch sizes");
+  }
+  const value = input as Partial<StagedBatchingSettingsDto>;
+  return {
+    candidateScreeningBatchSize: requireBatchSize(
+      value.candidateScreeningBatchSize,
+      "candidateScreeningBatchSize",
+      STAGED_BATCHING_DEFAULTS.candidateScreening
+    ),
+    mergeBatchSize: requireBatchSize(
+      value.mergeBatchSize,
+      "mergeBatchSize",
+      STAGED_BATCHING_DEFAULTS.merge
+    )
+  };
+}
+
 function normalizeState(value: unknown): DesktopSettingsState {
   if (!value || typeof value !== "object") {
     return {};
@@ -34,8 +127,12 @@ function normalizeState(value: unknown): DesktopSettingsState {
 
   const state = value as DesktopSettingsState;
   const projectStorageDirectory = normalizeDirectory(state.projectStorageDirectory);
+  const retryModels = normalizeRetryModels(state.retryModels);
+  const stagedBatching = normalizePersistedStagedBatching(state.stagedBatching);
   return {
-    ...(projectStorageDirectory ? { projectStorageDirectory } : {})
+    ...(projectStorageDirectory ? { projectStorageDirectory } : {}),
+    ...(retryModels === undefined ? {} : { retryModels }),
+    ...(stagedBatching === undefined ? {} : { stagedBatching })
   };
 }
 
@@ -70,7 +167,10 @@ export function createFileDesktopSettingsStore(
     return {
       defaultProjectStorageDirectory,
       effectiveProjectStorageDirectory: projectStorageDirectory ?? defaultProjectStorageDirectory,
-      projectStorageDirectory
+      projectStorageDirectory,
+      retryModels: state.retryModels ?? [],
+      retryModelsConfigured: state.retryModels !== undefined,
+      stagedBatching: state.stagedBatching ?? effectiveStagedBatchingDefaults()
     };
   }
 
@@ -86,10 +186,18 @@ export function createFileDesktopSettingsStore(
     },
 
     async saveSettings(input) {
-      await loadState();
+      const currentState = await loadState();
       const projectStorageDirectory = normalizeDirectory(input.projectStorageDirectory);
+      const retryModels = input.retryModels === undefined
+        ? currentState.retryModels
+        : normalizeRetryModels(input.retryModels) ?? [];
+      const stagedBatching = input.stagedBatching === undefined
+        ? currentState.stagedBatching
+        : validateStagedBatching(input.stagedBatching);
       const nextState: DesktopSettingsState = {
-        ...(projectStorageDirectory ? { projectStorageDirectory } : {})
+        ...(projectStorageDirectory ? { projectStorageDirectory } : {}),
+        ...(retryModels === undefined ? {} : { retryModels }),
+        ...(stagedBatching === undefined ? {} : { stagedBatching })
       };
       const nextSettings = toDto(nextState);
       await fs.mkdir(nextSettings.effectiveProjectStorageDirectory, { recursive: true });

@@ -67,12 +67,24 @@ function createHandlers(): DesktopIpcHandlers {
     "settings:get": async () => ({
       defaultProjectStorageDirectory: "C:\\NovelExtractor\\projects",
       effectiveProjectStorageDirectory: "C:\\NovelExtractor\\projects",
-      projectStorageDirectory: undefined
+      projectStorageDirectory: undefined,
+      retryModels: [],
+      retryModelsConfigured: false,
+      stagedBatching: {
+        candidateScreeningBatchSize: 4,
+        mergeBatchSize: 3
+      }
     }),
     "settings:save": async (input) => ({
       defaultProjectStorageDirectory: "C:\\NovelExtractor\\projects",
       effectiveProjectStorageDirectory: input.projectStorageDirectory ?? "C:\\NovelExtractor\\projects",
-      projectStorageDirectory: input.projectStorageDirectory
+      projectStorageDirectory: input.projectStorageDirectory,
+      retryModels: input.retryModels ?? [],
+      retryModelsConfigured: input.retryModels !== undefined,
+      stagedBatching: input.stagedBatching ?? {
+        candidateScreeningBatchSize: 4,
+        mergeBatchSize: 3
+      }
     }),
     "settings:chooseProjectDirectory": async () => "D:\\NovelExtractorProjects",
     "providers:save": async () => undefined,

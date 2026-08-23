@@ -60,10 +60,25 @@ export interface DesktopSettingsDto {
   defaultProjectStorageDirectory: string;
   effectiveProjectStorageDirectory: string;
   projectStorageDirectory?: string;
+  retryModels: RetryModelRefDto[];
+  retryModelsConfigured: boolean;
+  stagedBatching: StagedBatchingSettingsDto;
 }
 
 export interface SaveDesktopSettingsDto {
   projectStorageDirectory?: string;
+  retryModels?: RetryModelRefDto[];
+  stagedBatching?: StagedBatchingSettingsDto;
+}
+
+export interface StagedBatchingSettingsDto {
+  candidateScreeningBatchSize: number;
+  mergeBatchSize: number;
+}
+
+export interface RetryModelRefDto {
+  providerConfigId: string;
+  modelId: string;
 }
 
 export interface SaveProviderDto {

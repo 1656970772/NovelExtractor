@@ -161,6 +161,27 @@ describe("Reasonix workspace parity", () => {
         maxChars: { type: "integer", minimum: 500, maximum: 20000 }
       }
     });
+    expect(tools.reject_report_card_match.schema()).toMatchObject({
+      required: ["rejectedCardIds", "reason"],
+      additionalProperties: false,
+      properties: {
+        identityDecisions: {
+          type: "array",
+          minItems: 1,
+          items: {
+            required: ["targetCardId", "relation"],
+            additionalProperties: false,
+            properties: {
+              targetCardId: { type: "string", minLength: 1 },
+              relation: {
+                type: "string",
+                enum: ["different_core_entity", "same_core_entity"]
+              }
+            }
+          }
+        }
+      }
+    });
     expect(tools.upsert_report_section.schema()).toMatchObject({
       type: "object",
       required: ["outputFileName", "updates"],

@@ -7,6 +7,11 @@ export interface ModelFallbackCandidate {
   modelDisplayName: string;
 }
 
+export interface ModelFallbackPreference {
+  providerConfigId: string;
+  modelId: string;
+}
+
 export interface ModelFallbackPlan {
   current(): ModelFallbackCandidate | undefined;
   advance(): ModelFallbackCandidate | undefined;
@@ -56,10 +61,15 @@ function rotateFrom<T>(values: readonly T[], startIndex: number): T[] {
   return [...values.slice(startIndex), ...values.slice(0, startIndex)];
 }
 
+function candidateKey(candidate: ModelFallbackCandidate): string {
+  return `${candidate.providerConfigId}/${candidate.modelId}`;
+}
+
 export function createModelFallbackPlan(
   providers: readonly FallbackProvider[],
   initialProviderConfigId: string,
-  initialModelId?: string
+  initialModelId?: string,
+  fallbackPreferences?: readonly ModelFallbackPreference[]
 ): ModelFallbackPlan {
   const candidates = providers.flatMap(toCandidates);
   const exactInitialIndex = candidates.findIndex(
@@ -76,12 +86,31 @@ export function createModelFallbackPlan(
   );
   const rotatedCandidates = rotateFrom(candidates, initialIndex);
   const initialCandidate = rotatedCandidates[0];
+  const initialCandidateKey = initialCandidate
+    ? candidateKey(initialCandidate.candidate)
+    : undefined;
+  const candidatesByKey = new Map(
+    candidates.map((candidate) => [candidateKey(candidate.candidate), candidate])
+  );
+  const preferredCandidateKeys = new Set<string>();
+  const preferredCandidates = (fallbackPreferences ?? []).flatMap((preference) => {
+    const key = `${preference.providerConfigId}/${preference.modelId}`;
+    if (key === initialCandidateKey || preferredCandidateKeys.has(key)) return [];
+    const candidate = candidatesByKey.get(key);
+    if (!candidate) return [];
+    preferredCandidateKeys.add(key);
+    return [candidate];
+  });
   const remainingCandidates = rotatedCandidates
     .slice(1)
+    .filter(({ candidate }) => !preferredCandidateKeys.has(candidateKey(candidate)))
     .sort((left, right) => right.fallbackPriority - left.fallbackPriority);
+  const retryCandidates = fallbackPreferences === undefined
+    ? remainingCandidates
+    : preferredCandidates;
   const orderedCandidates = initialCandidate
-    ? [initialCandidate, ...remainingCandidates]
-    : remainingCandidates;
+    ? [initialCandidate, ...retryCandidates]
+    : retryCandidates;
   let index = 0;
 
   return {

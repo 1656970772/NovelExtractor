@@ -333,6 +333,78 @@ describe("reportCards", () => {
     }
   });
 
+  it("将模型提交的重复整卡和字段变更标记为可纠错", () => {
+    const content = "### 甲\n\n- 身份：旧身份\n";
+    const reportRelativePath = "reports/角色报告.md";
+    const parsed = parseReportCards({ content, reportRelativePath });
+    const card = requireCard(parsed.cards, "甲");
+    const duplicateCard = applyWholeCardChanges({
+      content,
+      reportRelativePath,
+      expectedReportHash: hashReportContent(content),
+      matchedCardIds: [card.cardId],
+      changes: [
+        {
+          operation: "replace_card",
+          targetCardId: card.cardId,
+          expectedCardHash: card.cardHash,
+          content: "### 甲\n\n- 身份：新身份"
+        },
+        {
+          operation: "replace_card",
+          targetCardId: card.cardId,
+          expectedCardHash: card.cardHash,
+          content: "### 甲\n\n- 身份：另一个新身份"
+        }
+      ]
+    });
+    expect(duplicateCard).toMatchObject({
+      ok: false,
+      code: "DUPLICATE_CARD_CHANGE",
+      recoverableByModel: true,
+      content
+    });
+
+    const manifest = buildReportFieldManifest({
+      content,
+      reportRelativePath,
+      matchedCardIds: [card.cardId]
+    });
+    const identity = requireField(manifest.fields, "身份");
+    const duplicateField = applyFieldBatchChanges({
+      content,
+      reportRelativePath,
+      expectedReportHash: hashReportContent(content),
+      matchedCardIds: [card.cardId],
+      allowedFieldIds: [identity.fieldId],
+      fieldManifest: manifest.fields,
+      changes: [
+        {
+          operation: "replace_field",
+          targetCardId: card.cardId,
+          fieldId: identity.fieldId,
+          fieldName: identity.fieldName,
+          expectedFieldHash: identity.fieldHash,
+          content: "- 身份：新身份"
+        },
+        {
+          operation: "replace_field",
+          targetCardId: card.cardId,
+          fieldId: identity.fieldId,
+          fieldName: identity.fieldName,
+          expectedFieldHash: identity.fieldHash,
+          content: "- 身份：另一个新身份"
+        }
+      ]
+    });
+    expect(duplicateField).toMatchObject({
+      ok: false,
+      code: "DUPLICATE_FIELD_CHANGE",
+      recoverableByModel: true,
+      content
+    });
+  });
+
   it("建立完整字段清单，包含候选新增字段并按完整字段规划稳定批次", () => {
     const content = [
       "### 甲",

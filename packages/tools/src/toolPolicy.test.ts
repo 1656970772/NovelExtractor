@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { classifyToolEffects, isReadTool, isWriteTool } from "./toolPolicy";
+import {
+  classifyToolEffects,
+  isReadTool,
+  isWriteTool,
+  STAGED_CARD_BATCH_MATCH_TOOL_NAME,
+  STAGED_CARD_WHOLE_CARD_MERGE_BATCH_TOOL_NAME
+} from "./toolPolicy";
 
 describe("tool policy", () => {
   it("classifies reads and writes for ordered execution", () => {
@@ -17,6 +23,8 @@ describe("tool policy", () => {
     expect(classifyToolEffects("bash")).toBe("write");
     expect(classifyToolEffects("kill_shell")).toBe("write");
     expect(classifyToolEffects("mark_no_update")).toBe("state");
+    expect(classifyToolEffects(STAGED_CARD_BATCH_MATCH_TOOL_NAME)).toBe("state");
+    expect(classifyToolEffects(STAGED_CARD_WHOLE_CARD_MERGE_BATCH_TOOL_NAME)).toBe("state");
   });
 
   it("offers helpers for runtime scheduling", () => {
@@ -33,6 +41,10 @@ describe("tool policy", () => {
     expect(isReadTool("bash")).toBe(false);
     expect(isReadTool("mark_no_update")).toBe(false);
     expect(isWriteTool("mark_no_update")).toBe(false);
+    expect(isReadTool(STAGED_CARD_BATCH_MATCH_TOOL_NAME)).toBe(false);
+    expect(isWriteTool(STAGED_CARD_BATCH_MATCH_TOOL_NAME)).toBe(false);
+    expect(isReadTool(STAGED_CARD_WHOLE_CARD_MERGE_BATCH_TOOL_NAME)).toBe(false);
+    expect(isWriteTool(STAGED_CARD_WHOLE_CARD_MERGE_BATCH_TOOL_NAME)).toBe(false);
   });
 
   it("fails clearly for unknown tools", () => {

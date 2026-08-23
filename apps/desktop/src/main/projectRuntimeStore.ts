@@ -1,4 +1,6 @@
 import fs from "node:fs/promises";
+import { createHash } from "node:crypto";
+import type { Dirent } from "node:fs";
 import path from "node:path";
 import {
   STAGED_CARD_FLOW_VERSION,
@@ -425,6 +427,101 @@ function normalizeState(value: unknown): { changed: boolean; state: ProjectRunti
   };
 }
 
+function reportLogicalKey(bookId: string, fileName: string): string {
+  const normalizedFileName = fileName.normalize("NFC");
+  const comparableFileName = process.platform === "win32"
+    ? normalizedFileName.toLowerCase()
+    : normalizedFileName;
+  return `${bookId.normalize("NFC")}\0${comparableFileName}`;
+}
+
+function createRecoveredReportId(
+  projectId: string,
+  bookId: string,
+  fileName: string,
+  reportsById: ReadonlyMap<string, ReportAsset>
+): string {
+  const digest = createHash("sha256")
+    .update(`${projectId.normalize("NFC")}\0${reportLogicalKey(bookId, fileName)}`, "utf8")
+    .digest("hex")
+    .slice(0, 24);
+  const baseId = `report-recovered-${digest}`;
+  let candidateId = baseId;
+  let suffix = 2;
+  while (reportsById.has(candidateId)) {
+    candidateId = `${baseId}-${suffix}`;
+    suffix += 1;
+  }
+  return candidateId;
+}
+
+async function reconcilePhysicalReports(
+  projectRoot: string,
+  state: ProjectRuntimeState
+): Promise<boolean> {
+  const reportsById = new Map(state.reports.map((report) => [report.id, report]));
+  const reportsByLogicalKey = new Map(
+    state.reports.map((report) => [reportLogicalKey(report.bookId, report.fileName), report])
+  );
+  let changed = false;
+
+  for (const { book } of state.books) {
+    const reportsDirectory = path.join(projectRoot, "assets", "books", book.id, "reports");
+    let entries: Dirent<string>[];
+    try {
+      entries = await fs.readdir(reportsDirectory, { withFileTypes: true, encoding: "utf8" });
+    } catch {
+      continue;
+    }
+
+    for (const entry of entries) {
+      if (!entry.isFile() || path.extname(entry.name).toLowerCase() !== ".md") {
+        continue;
+      }
+
+      const logicalKey = reportLogicalKey(book.id, entry.name);
+      const reportPath = path.join(reportsDirectory, entry.name);
+      const existingReport = reportsByLogicalKey.get(logicalKey);
+      if (existingReport) {
+        if (state.reportPathById[existingReport.id] !== reportPath) {
+          state.reportPathById[existingReport.id] = reportPath;
+          changed = true;
+        }
+        continue;
+      }
+
+      let stat;
+      try {
+        stat = await fs.stat(reportPath);
+      } catch {
+        continue;
+      }
+      const createdAt = (stat.birthtimeMs > 0 ? stat.birthtime : stat.ctime).toISOString();
+      const report: ReportAsset = {
+        id: createRecoveredReportId(book.projectId, book.id, entry.name, reportsById),
+        bookId: book.id,
+        fileName: entry.name,
+        displayName: path.basename(entry.name, path.extname(entry.name)),
+        reportKind: "template-output",
+        relativePath: path
+          .relative(projectRoot, reportPath)
+          .split(path.sep)
+          .join("/"),
+        byteSize: stat.size,
+        createdAt,
+        updatedAt: stat.mtime.toISOString()
+      };
+      state.reports.push(report);
+      state.reportPathById[report.id] = reportPath;
+      reportsById.set(report.id, report);
+      reportsByLogicalKey.set(logicalKey, report);
+      changed = true;
+    }
+  }
+
+  return changed;
+}
+
 export function createFileProjectRuntimeStore(
   options: FileProjectRuntimeStoreOptions
 ): ProjectRuntimeStore {
@@ -458,7 +555,11 @@ export function createFileProjectRuntimeStore(
       }
 
       const normalized = normalizeState(parsed);
-      if (normalized.changed) {
+      const recoveredPhysicalReports = await reconcilePhysicalReports(
+        options.projectRoot,
+        normalized.state
+      );
+      if (normalized.changed || recoveredPhysicalReports) {
         try {
           await saveState(normalized.state);
         } catch {

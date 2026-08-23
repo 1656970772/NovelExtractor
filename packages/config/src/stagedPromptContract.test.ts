@@ -8,6 +8,7 @@ import {
   STAGED_TEMPLATE_FREE_SYSTEMS_V2,
   buildExtractSystemV2,
   buildFieldBatchMergeSystemV2,
+  buildScopeReviewSystemV2,
   buildWholeCardMergeSystemV2,
   isStagedPromptContractVersion
 } from "./stagedPromptContract";
@@ -32,15 +33,16 @@ describe("staged prompt contract", () => {
       "staged-prompt-v2"
     ]);
     expect(DEFAULT_STAGED_PROMPT_CONTRACT_VERSION).toBe("staged-prompt-v2");
-    expect(STAGED_PROMPT_CONFIGURATION_VERSION).toBe("staged-prompt-v2-config-2");
+    expect(STAGED_PROMPT_CONFIGURATION_VERSION).toBe("staged-prompt-v2-config-5");
     expect(isStagedPromptContractVersion("staged-prompt-v1")).toBe(true);
     expect(isStagedPromptContractVersion("staged-prompt-v2")).toBe(true);
     expect(isStagedPromptContractVersion("staged-prompt-v3")).toBe(false);
   });
 
-  it("registers exactly seven prompt kinds with three full-template modes", () => {
+  it("registers exactly eight prompt kinds with four full-template modes", () => {
     expect(STAGED_PROMPT_KINDS).toEqual([
       "extract",
+      "scope_review",
       "index_bootstrap",
       "index_summary_reevaluation",
       "match",
@@ -50,6 +52,7 @@ describe("staged prompt contract", () => {
     ]);
     expect(STAGED_PROMPT_TEMPLATE_MODES).toEqual({
       extract: "full",
+      scope_review: "full",
       index_bootstrap: "none",
       index_summary_reevaluation: "none",
       match: "none",
@@ -62,13 +65,14 @@ describe("staged prompt contract", () => {
   it("keeps each complete System independent", () => {
     const templateSystems = [
       buildExtractSystemV2(TEMPLATE_TEXT),
+      buildScopeReviewSystemV2(TEMPLATE_TEXT),
       buildWholeCardMergeSystemV2(TEMPLATE_TEXT),
       buildFieldBatchMergeSystemV2(TEMPLATE_TEXT)
     ];
     const allSystems = [...templateSystems, ...Object.values(STAGED_TEMPLATE_FREE_SYSTEMS_V2)];
 
-    expect(new Set(allSystems).size).toBe(7);
-    expect(new Set(templateSystems.map(staticPart)).size).toBe(3);
+    expect(new Set(allSystems).size).toBe(8);
+    expect(new Set(templateSystems.map(staticPart)).size).toBe(4);
     for (const system of Object.values(STAGED_TEMPLATE_FREE_SYSTEMS_V2)) {
       expect(system).not.toContain(TEMPLATE_START_MARKER);
       expect(system).not.toContain(TEMPLATE_END_MARKER);
@@ -78,6 +82,7 @@ describe("staged prompt contract", () => {
   it("inserts template text exactly once without changing its bytes", () => {
     const systems = [
       buildExtractSystemV2(TEMPLATE_TEXT),
+      buildScopeReviewSystemV2(TEMPLATE_TEXT),
       buildWholeCardMergeSystemV2(TEMPLATE_TEXT),
       buildFieldBatchMergeSystemV2(TEMPLATE_TEXT)
     ];
@@ -92,6 +97,7 @@ describe("staged prompt contract", () => {
 
   it("judges semantic changes before conditionally summarizing template-bearing content", () => {
     const extractSystem = buildExtractSystemV2(TEMPLATE_TEXT);
+    const scopeReviewSystem = buildScopeReviewSystemV2(TEMPLATE_TEXT);
     const wholeCardSystem = buildWholeCardMergeSystemV2(TEMPLATE_TEXT);
     const fieldBatchSystem = buildFieldBatchMergeSystemV2(TEMPLATE_TEXT);
 
@@ -103,6 +109,17 @@ describe("staged prompt contract", () => {
       "总结不得省略模板要求的独立事实、数量或范围、时间演变、条件、关系、例外与不确定性"
     );
     expect(extractSystem).toContain("不同对象、不同阶段或不同条件下的事实不得混为一项");
+    expect(extractSystem).toContain("只把明确符合当前模板要求的对象或事项作为候选卡片");
+    expect(extractSystem).toContain("排除、禁止收录和转入其他模板规则优先于正向收录规则");
+    expect(extractSystem).toContain("返回空候选是正常且必须采用的结果");
+    expect(extractSystem).toContain("不得为满足输出形式而虚构、扩大范围或生成占位卡片");
+
+    expect(scopeReviewSystem).toContain("独立的模板准入复审");
+    expect(scopeReviewSystem).toContain("排除、禁止收录和转入其他模板规则");
+    expect(scopeReviewSystem).toContain("不得修改、改写、删减或补充候选内容来使其符合模板");
+    expect(scopeReviewSystem).toContain("accept");
+    expect(scopeReviewSystem).toContain("reject_out_of_scope");
+    expect(scopeReviewSystem).toContain("uncertain");
 
     for (const mergeSystem of [wholeCardSystem, fieldBatchSystem]) {
       expect(mergeSystem).toContain("而不是默认改写");
@@ -150,6 +167,7 @@ describe("staged prompt contract", () => {
     ];
     const systems = [
       buildExtractSystemV2(TEMPLATE_TEXT),
+      buildScopeReviewSystemV2(TEMPLATE_TEXT),
       buildWholeCardMergeSystemV2(TEMPLATE_TEXT),
       buildFieldBatchMergeSystemV2(TEMPLATE_TEXT),
       ...Object.values(STAGED_TEMPLATE_FREE_SYSTEMS_V2)

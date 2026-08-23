@@ -8,6 +8,7 @@ import {
   getNextPendingFieldBatch,
   recoverStagedCardMatchRejectionLimit,
   rejectStagedCardMatch,
+  resumeFailedStagedCardCandidate,
   transitionStagedCardCandidate,
   type StagedCardArtifact
 } from "./stagedCardArtifacts";
@@ -160,6 +161,149 @@ describe("staged card artifacts", () => {
     ).rejects.toMatchObject({ code: "STAGED_CARD_ARTIFACT_CORRUPTED" });
   });
 
+  it("opts the staged V2 flow into a durable scope review before matching", async () => {
+    const store = createStagedCardArtifactStore({ projectRoot: tempRoot });
+    let state = createInitialStagedCardProcessingState(createArtifact(), {
+      initialCandidateStatus: "pending_scope_review"
+    });
+
+    expect(state.candidates[0]).toMatchObject({ status: "pending_scope_review" });
+    state = transitionStagedCardCandidate(state, "candidate-0001", {
+      status: "scope_accepted",
+      scopeReview: {
+        reason: "候选主体符合人物模板。",
+        templateHash: "template-hash",
+        candidateHash: "candidate-hash",
+        evidenceHash: "evidence-hash",
+        reviewedAt: "2026-08-08T00:01:00.000Z"
+      },
+      updatedAt: "2026-08-08T00:01:00.000Z"
+    });
+    await store.saveState(state);
+
+    const accepted = await store.loadState(artifactKey);
+    expect(accepted?.candidates[0]).toMatchObject({
+      status: "scope_accepted",
+      scopeReview: {
+        result: "accepted",
+        reason: "候选主体符合人物模板。",
+        templateHash: "template-hash",
+        candidateHash: "candidate-hash",
+        evidenceHash: "evidence-hash",
+        reviewedAt: "2026-08-08T00:01:00.000Z"
+      }
+    });
+
+    const readyToMatch = transitionStagedCardCandidate(accepted!, "candidate-0001", {
+      status: "pending_match",
+      updatedAt: "2026-08-08T00:02:00.000Z"
+    });
+    expect(readyToMatch.candidates[0]).toMatchObject({
+      status: "pending_match",
+      scopeReview: { result: "accepted", candidateHash: "candidate-hash" }
+    });
+  });
+
+  it("keeps rejected and uncertain scope decisions terminal and auditable", () => {
+    const initial = createInitialStagedCardProcessingState(createArtifact(), {
+      initialCandidateStatus: "pending_scope_review"
+    });
+    const reviewInput = {
+      reason: "候选不属于人物模板。",
+      templateHash: "template-hash",
+      candidateHash: "candidate-hash",
+      evidenceHash: "evidence-hash",
+      reviewedAt: "2026-08-08T00:01:00.000Z"
+    };
+    const rejected = transitionStagedCardCandidate(initial, "candidate-0001", {
+      status: "rejected_out_of_scope",
+      scopeReview: { ...reviewInput, suggestedTemplateId: "template-items" }
+    });
+    const uncertain = transitionStagedCardCandidate(initial, "candidate-0001", {
+      status: "scope_uncertain",
+      scopeReview: { ...reviewInput, reason: "模板边界不足以确定归属。" }
+    });
+
+    expect(rejected.candidates[0]).toMatchObject({
+      status: "rejected_out_of_scope",
+      scopeReview: {
+        result: "rejected_out_of_scope",
+        suggestedTemplateId: "template-items"
+      }
+    });
+    expect(uncertain.candidates[0]).toMatchObject({
+      status: "scope_uncertain",
+      scopeReview: { result: "uncertain" }
+    });
+    expect(() =>
+      transitionStagedCardCandidate(rejected, "candidate-0001", { status: "pending_match" })
+    ).toThrow(/transition/i);
+    expect(() =>
+      transitionStagedCardCandidate(uncertain, "candidate-0001", { status: "pending_match" })
+    ).toThrow(/transition/i);
+  });
+
+  it("resumes an interrupted scope review without advancing to matching", () => {
+    const initial = createInitialStagedCardProcessingState(createArtifact(), {
+      initialCandidateStatus: "pending_scope_review"
+    });
+    const failed = transitionStagedCardCandidate(initial, "candidate-0001", {
+      status: "failed",
+      failure: {
+        code: "SCOPE_REVIEW_INTERRUPTED",
+        message: "scope review request was interrupted"
+      }
+    });
+
+    expect(failed.candidates[0]).toMatchObject({
+      status: "failed",
+      resumeStatus: "pending_scope_review"
+    });
+    expect(resumeFailedStagedCardCandidate(failed, "candidate-0001").candidates[0]).toMatchObject({
+      status: "pending_scope_review"
+    });
+  });
+
+  it("keeps legacy V1 candidates pending match without requiring a scope record", async () => {
+    const store = createStagedCardArtifactStore({ projectRoot: tempRoot });
+    const legacyState = createInitialStagedCardProcessingState(
+      createArtifact(),
+      "2026-08-08T00:00:00.000Z"
+    );
+
+    expect(legacyState.candidates[0]).toEqual({
+      candidateId: "candidate-0001",
+      ordinal: 0,
+      status: "pending_match"
+    });
+    await store.saveState(legacyState);
+    await expect(store.loadState(artifactKey)).resolves.toEqual(legacyState);
+    expect(() =>
+      transitionStagedCardCandidate(legacyState, "candidate-0001", {
+        status: "matched_new",
+        matchedCardIds: []
+      })
+    ).not.toThrow();
+  });
+
+  it("rejects incomplete scope-review identities before they can be saved", () => {
+    const state = createInitialStagedCardProcessingState(createArtifact(), {
+      initialCandidateStatus: "pending_scope_review"
+    });
+
+    expect(() =>
+      transitionStagedCardCandidate(state, "candidate-0001", {
+        status: "scope_accepted",
+        scopeReview: {
+          reason: "候选符合模板。",
+          templateHash: "template-hash",
+          candidateHash: "",
+          evidenceHash: "evidence-hash"
+        }
+      })
+    ).toThrow(/scope review/i);
+  });
+
   it("atomically repairs a legacy report suffix without changing candidate identity or saved state", async () => {
     const store = createStagedCardArtifactStore({ projectRoot: tempRoot });
     const paths = store.getPaths(artifactKey);
@@ -272,7 +416,7 @@ describe("staged card artifacts", () => {
     let whole = transitionStagedCardCandidate(initial, "candidate-0001", {
       status: "matched_existing",
       matchedCardIds: ["card-wrong", "card-still-possible"],
-      createCandidateCard: true,
+      createCandidateCard: false,
       retrievalPolicyHash: "retrieval-policy-a",
       matchIndexSource: "retrieved_pool"
     });

@@ -1,5 +1,6 @@
 import type { TokenUsage } from "@novel-extractor/jobs";
 import { describe, expect, it, vi } from "vitest";
+import { createAdaptiveConcurrencyRamp } from "./adaptiveConcurrencyRamp";
 import { runTemplateBatchPipelines, TemplateBatchPipelineAbortError } from "./templateBatchPipelineCoordinator";
 
 function createDeferred<T = void>() {
@@ -40,6 +41,62 @@ function processResult(completed: number, skipped: number, executed: number) {
 }
 
 describe("template batch pipeline coordinator", () => {
+  it("starts at the adaptive limit and launches another worker after successful growth", async () => {
+    const releaseFirstWindow = createDeferred<void>();
+    const releaseRemainingWindows = createDeferred<void>();
+    const startedBatches: string[] = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const onConcurrencyChanged = vi.fn();
+    const adaptiveBatches = [
+      ...batches,
+      { batchId: "batch-0003", batchIndex: 2 }
+    ] as const;
+
+    const runPromise = runTemplateBatchPipelines({
+      batches: adaptiveBatches,
+      windows: [windows[0]],
+      retryIntervalMs: 60000,
+      concurrencyRamp: createAdaptiveConcurrencyRamp({
+        initialConcurrency: 1,
+        maxConcurrency: 2,
+        successfulWindowsPerIncrease: 1,
+        increaseStep: 1
+      }),
+      onConcurrencyChanged,
+      sleep: vi.fn(async () => "elapsed" as const),
+      async processWindow({ batch }) {
+        startedBatches.push(batch.batchId);
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        try {
+          if (batch.batchId === "batch-0001") {
+            await releaseFirstWindow.promise;
+          } else {
+            await releaseRemainingWindows.promise;
+          }
+          return processResult(1, 0, 1);
+        } finally {
+          inFlight -= 1;
+        }
+      },
+      onProgress: vi.fn(),
+      onBatchFailure: vi.fn()
+    });
+
+    await vi.waitFor(() => expect(startedBatches).toEqual(["batch-0001"]));
+    releaseFirstWindow.resolve();
+    await vi.waitFor(() => expect(startedBatches).toHaveLength(3));
+
+    expect(maxInFlight).toBe(2);
+    expect(onConcurrencyChanged).toHaveBeenCalledWith(
+      expect.objectContaining({ currentConcurrency: 2, growthFrozen: false })
+    );
+
+    releaseRemainingWindows.resolve();
+    await runPromise;
+  });
+
   it("starts all batches together and lets an unblocked batch enter its next window first", async () => {
     const secondBatchWindowOne = createDeferred<void>();
     const startedWindows: string[] = [];

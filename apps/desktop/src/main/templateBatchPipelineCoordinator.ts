@@ -1,4 +1,8 @@
 import type { TokenUsage } from "@novel-extractor/jobs";
+import type {
+  AdaptiveConcurrencyRamp,
+  AdaptiveConcurrencySnapshot
+} from "./adaptiveConcurrencyRamp";
 
 export class TemplateBatchPipelineAbortError extends Error {
   constructor(
@@ -23,6 +27,8 @@ export interface TemplateBatchPipelineProcessResult {
   completedTemplateTargetCount: number;
   skippedTemplateTargetCount: number;
   executedTemplateTargetCount: number;
+  /** Portion of completed/skipped already included in the runtime's durable coverage baseline. */
+  previouslyCoveredTemplateTargetCount?: number;
   executedWindowElapsedMs?: number;
   usage: TokenUsage;
   usageAlreadyPersisted?: boolean;
@@ -35,7 +41,9 @@ export interface RunTemplateBatchPipelinesInput<
   batches: readonly TBatch[];
   windows: readonly TWindow[];
   retryIntervalMs: number;
+  concurrencyRamp?: AdaptiveConcurrencyRamp;
   sleep(ms: number): Promise<"elapsed" | "woken">;
+  onConcurrencyChanged?(snapshot: AdaptiveConcurrencySnapshot): Promise<void> | void;
   onFatalStop?(error: unknown): void;
   waitForRunPermission?(): Promise<void>;
   shouldAbort?(): TemplateBatchPipelineAbortError | null;
@@ -47,6 +55,7 @@ export interface RunTemplateBatchPipelinesInput<
     completedTemplateTargetCount: number;
     skippedTemplateTargetCount: number;
     executedTemplateTargetCount: number;
+    previouslyCoveredTemplateTargetCount?: number;
     executedWindowElapsedMs?: number;
     usage: TokenUsage;
     usageAlreadyPersisted?: boolean;
@@ -145,10 +154,18 @@ export async function runTemplateBatchPipelines<
             completedTemplateTargetCount: result.completedTemplateTargetCount,
             skippedTemplateTargetCount: result.skippedTemplateTargetCount,
             executedTemplateTargetCount: result.executedTemplateTargetCount,
+            previouslyCoveredTemplateTargetCount: result.previouslyCoveredTemplateTargetCount,
             executedWindowElapsedMs: result.executedWindowElapsedMs,
             usage: result.usage,
             usageAlreadyPersisted: result.usageAlreadyPersisted
           });
+          if (
+            result.executedTemplateTargetCount > 0 &&
+            input.concurrencyRamp?.recordSuccess()
+          ) {
+            await input.onConcurrencyChanged?.(input.concurrencyRamp.snapshot());
+            startWorkers();
+          }
           throwIfStopped();
           break;
         }
@@ -163,18 +180,83 @@ export async function runTemplateBatchPipelines<
     }
   }
 
-  const workerResults = await Promise.allSettled(input.batches.map((batch) => runBatch(batch)));
+  let nextBatchIndex = 0;
+  let activeWorkers = 0;
+  let workersDone = false;
+  let resolveWorkersDone: (() => void) | undefined;
+  const allWorkersDone = new Promise<void>((resolve) => {
+    resolveWorkersDone = resolve;
+  });
+
+  function targetConcurrency(): number {
+    return Math.min(
+      input.batches.length,
+      input.concurrencyRamp?.snapshot().currentConcurrency ?? input.batches.length
+    );
+  }
+
+  function finishWorkersIfDone(): void {
+    if (
+      !workersDone &&
+      activeWorkers === 0 &&
+      (nextBatchIndex >= input.batches.length || hasFatalError || abortedError)
+    ) {
+      workersDone = true;
+      resolveWorkersDone?.();
+    }
+  }
+
+  async function runWorker(): Promise<void> {
+    while (!hasFatalError) {
+      const abortError = readAbort();
+      if (abortError) {
+        rememberAbort(abortError);
+        return;
+      }
+
+      const batch = input.batches[nextBatchIndex];
+      if (!batch) {
+        return;
+      }
+      nextBatchIndex += 1;
+      await runBatch(batch);
+    }
+  }
+
+  function startWorkers(): void {
+    const abortError = readAbort();
+    if (abortError) {
+      rememberAbort(abortError);
+    }
+
+    while (
+      !hasFatalError &&
+      !abortedError &&
+      activeWorkers < targetConcurrency() &&
+      nextBatchIndex < input.batches.length
+    ) {
+      activeWorkers += 1;
+      void runWorker()
+        .catch((error) => {
+          rememberFatal(error);
+        })
+        .finally(() => {
+          activeWorkers -= 1;
+          if (!hasFatalError && !abortedError) {
+            startWorkers();
+          }
+          finishWorkersIfDone();
+        });
+    }
+    finishWorkersIfDone();
+  }
+
+  startWorkers();
+  await allWorkersDone;
   if (hasFatalError) {
     throw fatalError;
   }
   if (abortedError) {
     throw abortedError;
-  }
-
-  const failedWorker = workerResults.find(
-    (result): result is PromiseRejectedResult => result.status === "rejected"
-  );
-  if (failedWorker) {
-    throw failedWorker.reason;
   }
 }

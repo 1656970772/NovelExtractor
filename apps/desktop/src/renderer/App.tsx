@@ -828,6 +828,7 @@ export function App({ initialState = DEFAULT_STATE }: AppProps) {
         errorMessage={settingsError}
         loadState={settingsLoadState}
         open={isSettingsModalOpen}
+        providers={providers}
         saveState={settingsSaveState}
         settings={desktopSettings}
         onClose={() => setSettingsModalOpen(false)}

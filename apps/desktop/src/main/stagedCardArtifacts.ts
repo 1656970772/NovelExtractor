@@ -57,6 +57,10 @@ export interface StagedCardArtifactPaths {
 }
 
 export type StagedCardCandidateStatus =
+  | "pending_scope_review"
+  | "scope_accepted"
+  | "rejected_out_of_scope"
+  | "scope_uncertain"
   | "pending_match"
   | "matched_new"
   | "writing_candidate_card"
@@ -73,6 +77,32 @@ export type StagedCardCandidateStatus =
   | "failed";
 
 export type StagedCardMergeMode = "whole_card" | "field_batch";
+
+export type StagedCardScopeReviewResult =
+  | "accepted"
+  | "rejected_out_of_scope"
+  | "uncertain";
+
+/**
+ * Durable identity and outcome of the independent template-scope review.
+ * Hashes bind a resumable decision to the exact inputs that were reviewed.
+ */
+export interface StagedCardScopeReviewRecord {
+  result: StagedCardScopeReviewResult;
+  reason: string;
+  reviewedAt: string;
+  templateHash: string;
+  candidateHash: string;
+  evidenceHash: string;
+  suggestedTemplateId?: string;
+}
+
+export type StagedCardScopeReviewInput = Omit<
+  StagedCardScopeReviewRecord,
+  "result" | "reviewedAt"
+> & {
+  reviewedAt?: string;
+};
 
 export interface StagedCardFieldManifestEntry {
   fieldId: string;
@@ -113,6 +143,7 @@ export interface StagedCardCandidateProcessingState {
   candidateId: string;
   ordinal: number;
   status: StagedCardCandidateStatus;
+  scopeReview?: StagedCardScopeReviewRecord;
   lastSuccessfulStage?: Exclude<StagedCardCandidateStatus, "failed" | "skipped_sensitive">;
   resumeStatus?: Exclude<StagedCardCandidateStatus, "failed" | "skipped_sensitive">;
   matchedCardIds?: string[];
@@ -176,6 +207,7 @@ export interface StagedCardMergeReceipt {
 
 export interface StagedCardCandidateTransition {
   status: StagedCardCandidateStatus;
+  scopeReview?: StagedCardScopeReviewInput;
   matchedCardIds?: string[];
   createCandidateCard?: boolean;
   retrievalPolicyHash?: string;
@@ -233,6 +265,10 @@ const defaultFileSystem: StagedCardArtifactFileSystem = {
 };
 
 const validStatuses = new Set<StagedCardCandidateStatus>([
+  "pending_scope_review",
+  "scope_accepted",
+  "rejected_out_of_scope",
+  "scope_uncertain",
   "pending_match",
   "matched_new",
   "writing_candidate_card",
@@ -250,6 +286,16 @@ const validStatuses = new Set<StagedCardCandidateStatus>([
 ]);
 
 const allowedTransitions: Readonly<Record<StagedCardCandidateStatus, readonly StagedCardCandidateStatus[]>> = {
+  pending_scope_review: [
+    "scope_accepted",
+    "rejected_out_of_scope",
+    "scope_uncertain",
+    "skipped_sensitive",
+    "failed"
+  ],
+  scope_accepted: ["pending_match"],
+  rejected_out_of_scope: [],
+  scope_uncertain: [],
   pending_match: ["matched_new", "matched_existing", "skipped_sensitive", "failed"],
   matched_new: ["writing_candidate_card", "skipped_sensitive", "failed"],
   writing_candidate_card: ["written_new", "failed"],
@@ -272,6 +318,41 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
+}
+
+function assertScopeReviewRecord(
+  value: unknown,
+  errorCode: "STAGED_CARD_ARTIFACT_CORRUPTED" | "STAGED_CARD_STATE_TRANSITION_INVALID"
+): asserts value is StagedCardScopeReviewRecord {
+  if (
+    !isPlainRecord(value) ||
+    (value.result !== "accepted" &&
+      value.result !== "rejected_out_of_scope" &&
+      value.result !== "uncertain") ||
+    !isNonEmptyString(value.reason) ||
+    !isNonEmptyString(value.reviewedAt) ||
+    !isNonEmptyString(value.templateHash) ||
+    !isNonEmptyString(value.candidateHash) ||
+    !isNonEmptyString(value.evidenceHash) ||
+    (value.suggestedTemplateId !== undefined && !isNonEmptyString(value.suggestedTemplateId))
+  ) {
+    throw new StagedCardArtifactError(errorCode, "staged card scope review is invalid");
+  }
+}
+
+function expectedScopeReviewResult(
+  status: StagedCardCandidateStatus
+): StagedCardScopeReviewResult | undefined {
+  if (status === "scope_accepted") {
+    return "accepted";
+  }
+  if (status === "rejected_out_of_scope") {
+    return "rejected_out_of_scope";
+  }
+  if (status === "scope_uncertain") {
+    return "uncertain";
+  }
+  return undefined;
 }
 
 function asArtifactError(error: unknown, fallbackMessage: string): StagedCardArtifactError {
@@ -343,6 +424,34 @@ function assertState(value: unknown): asserts value is StagedCardProcessingState
       throw new StagedCardArtifactError(
         "STAGED_CARD_ARTIFACT_CORRUPTED",
         "staged card state contains an invalid createCandidateCard flag"
+      );
+    }
+    if (candidate.scopeReview !== undefined) {
+      assertScopeReviewRecord(candidate.scopeReview, "STAGED_CARD_ARTIFACT_CORRUPTED");
+    }
+    const expectedReviewResult = expectedScopeReviewResult(
+      candidate.status as StagedCardCandidateStatus
+    );
+    if (
+      (expectedReviewResult !== undefined && candidate.scopeReview?.result !== expectedReviewResult) ||
+      (candidate.status === "pending_scope_review" && candidate.scopeReview !== undefined)
+    ) {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_ARTIFACT_CORRUPTED",
+        "staged card scope status does not match its saved review"
+      );
+    }
+    if (
+      candidate.scopeReview !== undefined &&
+      candidate.scopeReview.result !== "accepted" &&
+      candidate.status !== "rejected_out_of_scope" &&
+      candidate.status !== "scope_uncertain" &&
+      candidate.status !== "failed" &&
+      candidate.status !== "skipped_sensitive"
+    ) {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_ARTIFACT_CORRUPTED",
+        "a candidate cannot proceed to matching without an accepted scope review"
       );
     }
     if (candidate.rejectedCardIds !== undefined) {
@@ -682,11 +791,20 @@ async function readJson(
   }
 }
 
+export interface CreateInitialStagedCardProcessingStateOptions {
+  initialCandidateStatus?: "pending_match" | "pending_scope_review";
+}
+
 export function createInitialStagedCardProcessingState(
   artifact: StagedCardArtifact,
-  now = new Date().toISOString()
+  nowOrOptions: string | CreateInitialStagedCardProcessingStateOptions = new Date().toISOString(),
+  options: CreateInitialStagedCardProcessingStateOptions = {}
 ): StagedCardProcessingState {
   const normalizedArtifact = normalizeArtifact(artifact);
+  const now = typeof nowOrOptions === "string" ? nowOrOptions : new Date().toISOString();
+  const initialCandidateStatus =
+    (typeof nowOrOptions === "string" ? options : nowOrOptions).initialCandidateStatus ??
+    "pending_match";
   return {
     version: STAGED_CARD_ARTIFACT_VERSION,
     flowVersion: STAGED_CARD_FLOW_VERSION,
@@ -703,7 +821,7 @@ export function createInitialStagedCardProcessingState(
       .map((card) => ({
         candidateId: card.candidateId,
         ordinal: card.ordinal,
-        status: "pending_match"
+        status: initialCandidateStatus
       }))
   };
 }
@@ -725,6 +843,29 @@ export function transitionStagedCardCandidate(
 
   assertMatchingSet(candidate, transition.matchedCardIds);
   assertTransition(candidate.status, transition.status);
+
+  const scopeReviewResult = expectedScopeReviewResult(transition.status);
+  if (scopeReviewResult !== undefined) {
+    if (transition.scopeReview === undefined) {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_STATE_TRANSITION_INVALID",
+        `${transition.status} requires a persisted scope review`
+      );
+    }
+    const scopeReview: StagedCardScopeReviewRecord = {
+      ...clone(transition.scopeReview),
+      result: scopeReviewResult,
+      reviewedAt:
+        transition.scopeReview.reviewedAt ?? transition.updatedAt ?? new Date().toISOString()
+    };
+    assertScopeReviewRecord(scopeReview, "STAGED_CARD_STATE_TRANSITION_INVALID");
+    candidate.scopeReview = scopeReview;
+  } else if (transition.scopeReview !== undefined) {
+    throw new StagedCardArtifactError(
+      "STAGED_CARD_STATE_TRANSITION_INVALID",
+      "scope review input is only valid for a scope decision transition"
+    );
+  }
 
   if (transition.status === "matched_new") {
     if (transition.matchedCardIds && transition.matchedCardIds.length > 0) {
@@ -762,8 +903,14 @@ export function transitionStagedCardCandidate(
       transition.matchedCardIds,
       "matched card IDs must be non-empty and unique"
     );
+    if (transition.createCandidateCard === true) {
+      throw new StagedCardArtifactError(
+        "STAGED_CARD_STATE_TRANSITION_INVALID",
+        "an existing-identity match cannot also create the candidate as a separate card"
+      );
+    }
     candidate.matchedCardIds = [...transition.matchedCardIds];
-    candidate.createCandidateCard = transition.createCandidateCard ?? false;
+    candidate.createCandidateCard = false;
     if ((transition.retrievalPolicyHash === undefined) !== (transition.matchIndexSource === undefined)) {
       throw new StagedCardArtifactError(
         "STAGED_CARD_STATE_TRANSITION_INVALID",

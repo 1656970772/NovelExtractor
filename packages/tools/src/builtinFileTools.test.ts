@@ -248,6 +248,38 @@ describe("builtin file tools", () => {
       cardChangeSummaries: [{ targetCardId: card.cardId, summary: "补充身份。" }]
     };
 
+    await expect(
+      executeBuiltinFileTool(
+        "apply_field_batch_changes",
+        {
+          ...baseArguments,
+          changes: [baseArguments.changes[0], baseArguments.changes[0]]
+        },
+        scopedContext
+      )
+    ).rejects.toMatchObject({
+      code: "INVALID_ARGUMENTS",
+      message: expect.stringContaining("DUPLICATE_FIELD_CHANGE"),
+      recoverableByModel: true
+    });
+    expect(fs.readFileSync(reportPath, "utf8")).toBe(original);
+
+    await expect(
+      executeBuiltinFileTool(
+        "apply_field_batch_changes",
+        {
+          ...baseArguments,
+          cardChangeSummaries: [{ targetCardId: "card-not-changed", summary: "错误覆盖。" }]
+        },
+        scopedContext
+      )
+    ).rejects.toMatchObject({
+      code: "INVALID_ARGUMENTS",
+      message: expect.stringContaining("must cover exactly"),
+      recoverableByModel: true
+    });
+    expect(fs.readFileSync(reportPath, "utf8")).toBe(original);
+
     const result = JSON.parse(
       await executeBuiltinFileTool("apply_field_batch_changes", baseArguments, scopedContext)
     ) as Record<string, unknown>;

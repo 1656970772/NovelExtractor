@@ -5,6 +5,10 @@ import {
   normalizeToolArgumentsForSchema,
   validateToolArguments
 } from "./toolRegistry";
+import {
+  STAGED_CARD_BATCH_MATCH_TOOL_NAME,
+  STAGED_CARD_WHOLE_CARD_MERGE_BATCH_TOOL_NAME
+} from "./toolPolicy";
 
 describe("P0 tool registry", () => {
   it("exposes the configured Reasonix tools in deterministic order", () => {
@@ -45,6 +49,119 @@ describe("P0 tool registry", () => {
 
   it("filters enabled tools while preserving configured order", () => {
     expect(getEnabledTools(["multi_edit", "grep", "ls"]).map((tool) => tool.name)).toEqual(["multi_edit", "grep", "ls"]);
+  });
+
+  it("exposes staged-only batch state tool protocols", () => {
+    const [batchMatchTool, wholeCardMergeBatchTool] = getEnabledTools([
+      STAGED_CARD_BATCH_MATCH_TOOL_NAME,
+      STAGED_CARD_WHOLE_CARD_MERGE_BATCH_TOOL_NAME
+    ]);
+    const batchMatchParameters = batchMatchTool?.parameters as any;
+
+    expect(batchMatchTool).toMatchObject({
+      name: "submit_batch_match_results",
+      parameters: {
+        type: "object",
+        required: ["results"],
+        additionalProperties: false,
+        properties: {
+          results: {
+            type: "array",
+            minItems: 1,
+            items: {
+              type: "object",
+              required: ["candidateId", "result", "matchedCardIds", "reason", "createCandidateCard"],
+              additionalProperties: false,
+              properties: {
+                candidateId: { type: "string", minLength: 1 },
+                result: { type: "string", enum: ["new", "matched", "uncertain"] },
+                matchedCardIds: {
+                  type: "array",
+                  uniqueItems: true,
+                  items: { type: "string", minLength: 1 }
+                },
+                reason: { type: "string", minLength: 1 },
+                createCandidateCard: { type: "boolean" }
+              }
+            }
+          }
+        }
+      }
+    });
+    expect(
+      batchMatchParameters.properties.results.items.properties.matchedCardIds.description
+    ).toContain("同一实体、同一正式卡身份");
+    expect(
+      batchMatchParameters.properties.results.items.properties.matchedCardIds.description
+    ).toContain("其他关系不得填写");
+    expect(
+      batchMatchParameters.properties.results.items.properties.createCandidateCard.description
+    ).toContain("matched 或 uncertain 时必须为 false");
+    expect(wholeCardMergeBatchTool).toMatchObject({
+      name: "submit_whole_card_merge_batch",
+      parameters: {
+        type: "object",
+        required: ["decisions"],
+        additionalProperties: false,
+        properties: {
+          decisions: {
+            type: "array",
+            minItems: 1,
+            items: {
+              type: "object",
+              required: ["batchItemId", "outcome", "changes", "rejectedCardIds", "reason"],
+              additionalProperties: false,
+              properties: {
+                batchItemId: { type: "string", minLength: 1 },
+                outcome: { type: "string", enum: ["apply", "skip", "reject"] },
+                changes: {
+                  type: "array",
+                  items: {
+                    type: "object",
+                    required: ["targetCardId", "content", "summary"],
+                    additionalProperties: false,
+                    properties: {
+                      targetCardId: { type: "string", minLength: 1 },
+                      content: { type: "string", minLength: 1 },
+                      summary: { type: "string", minLength: 1 }
+                    }
+                  }
+                },
+                rejectedCardIds: {
+                  type: "array",
+                  uniqueItems: true,
+                  items: { type: "string", minLength: 1 }
+                },
+                reason: { type: "string", minLength: 1 }
+              }
+            }
+          }
+        }
+      }
+    });
+
+    expect(validateToolArguments(batchMatchTool!.parameters, {
+      results: [{
+        candidateId: "candidate-0001",
+        result: "matched",
+        matchedCardIds: ["card-0001"],
+        reason: "同一核心实体。",
+        createCandidateCard: false
+      }]
+    })).toEqual([]);
+    expect(validateToolArguments(wholeCardMergeBatchTool!.parameters, {
+      decisions: [{
+        batchItemId: "batch-item-0001",
+        outcome: "apply",
+        changes: [{
+          targetCardId: "card-0001",
+          content: "### 韩立\n\n- 身份：修士\n",
+          summary: "韩立的身份已更新。"
+        }],
+        rejectedCardIds: [],
+        reason: "候选证据补充了身份。"
+      }]
+    })).toEqual([]);
   });
 
   it("exposes Reasonix JSON Schema parameter definitions for tool calling", () => {
@@ -275,7 +392,11 @@ describe("P0 tool registry", () => {
 
   it("applies the configured staged-card summary target and hard limit to merge tool schemas", () => {
     const tools = getEnabledToolDefinitions(
-      ["apply_whole_card_changes", "apply_field_batch_changes"],
+      [
+        "apply_whole_card_changes",
+        "apply_field_batch_changes",
+        STAGED_CARD_WHOLE_CARD_MERGE_BATCH_TOOL_NAME
+      ],
       { stagedCardSummary: { targetChars: 200, maxChars: 300 } }
     );
 
@@ -291,6 +412,15 @@ describe("P0 tool registry", () => {
     const fieldBatchSummary =
       fieldBatchSchema.properties.cardChangeSummaries.items.properties.summary;
     expect(fieldBatchSummary).toMatchObject({
+      type: "string",
+      maxLength: 300,
+      description: expect.stringContaining("200 个 Unicode 字符以内")
+    });
+
+    const wholeCardMergeBatchSchema = tools[2]?.inputSchema as any;
+    const wholeCardMergeBatchSummary =
+      wholeCardMergeBatchSchema.properties.decisions.items.properties.changes.items.properties.summary;
+    expect(wholeCardMergeBatchSummary).toMatchObject({
       type: "string",
       maxLength: 300,
       description: expect.stringContaining("200 个 Unicode 字符以内")
@@ -325,8 +455,13 @@ describe("P0 tool registry", () => {
       uniqueItems: true,
       items: { type: "string", minLength: 1 }
     });
+    expect(matchSchema.properties.matchedCardIds.description).toContain("同一实体、同一正式卡身份");
+    expect(matchSchema.properties.matchedCardIds.description).toContain("其他关系不得填写");
     expect(matchSchema.properties.reason).toMatchObject({ type: "string", minLength: 1 });
     expect(matchSchema.properties.createCandidateCard).toMatchObject({ type: "boolean" });
+    expect(matchSchema.properties.createCandidateCard.description).toContain(
+      "matched 或 uncertain 时必须为 false"
+    );
 
     const wholeSchema = tools.apply_whole_card_changes.parameters;
     const wholeChange = wholeSchema.properties.changes.items;
@@ -360,6 +495,22 @@ describe("P0 tool registry", () => {
       minItems: 1,
       uniqueItems: true,
       items: { type: "string", minLength: 1 }
+    });
+    expect(rejectSchema.properties.identityDecisions).toMatchObject({
+      type: "array",
+      minItems: 1,
+      items: {
+        type: "object",
+        required: ["targetCardId", "relation"],
+        additionalProperties: false,
+        properties: {
+          targetCardId: { type: "string", minLength: 1 },
+          relation: {
+            type: "string",
+            enum: ["different_core_entity", "same_core_entity"]
+          }
+        }
+      }
     });
 
     for (const schema of [

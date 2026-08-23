@@ -105,6 +105,7 @@ describe("default config", () => {
       intermediateDirectoryName: "intermediate",
       cardIndexRelativeDirectory: "metadata/card-index",
       modelInteractionMaxChars: 500_000,
+      scopeReviewMaxUncertainRetries: 1,
       cardRetrieval: {
         contractVersion: "card-retrieval-v1",
         mode: "hybrid",
@@ -224,6 +225,13 @@ describe("default config", () => {
     );
   });
 
+  it("provides bounded staged candidate-screening and merge batch defaults", () => {
+    expect(getDefaultConfig().stagedCardFlowDefaults.batching).toEqual({
+      candidateScreening: { defaultSize: 4, minSize: 1, maxSize: 20 },
+      merge: { defaultSize: 3, minSize: 1, maxSize: 10 }
+    });
+  });
+
   it("provides configurable extraction batching defaults", () => {
     const config = getDefaultConfig();
 
@@ -326,10 +334,13 @@ describe("default config", () => {
         "maximum context length",
         "上下文长度超限"
       ]),
+      toolChoiceUnsupportedMessageFragments: expect.arrayContaining([
+        "does not support this tool_choice"
+      ]),
       sensitiveInputHttpStatuses: [400, 403],
       sensitiveInputErrorCodes: expect.arrayContaining(["image_content_policy_violation"]),
       sensitiveInputMessageFragments: expect.arrayContaining(["input new_sensitive"]),
-      switchableHttpStatuses: [408, 409, 425, 429, 500, 502, 503, 504],
+      switchableHttpStatuses: [408, 409, 425, 429, 500, 502, 503, 504, 529],
       switchableMessageFragments: expect.arrayContaining([
         "rate limit",
         "too many requests",
@@ -352,6 +363,15 @@ describe("default config", () => {
         "UND_ERR"
       ]),
       maxAutoFallbackRoundsPerWindow: 2
+    });
+  });
+
+  it("starts template batches at ten-way concurrency and ramps up gradually", () => {
+    expect(getDefaultConfig().templateBatchConcurrencyDefaults).toEqual({
+      initialConcurrency: 10,
+      maxConcurrency: 20,
+      successfulWindowsPerIncrease: 20,
+      increaseStep: 1
     });
   });
 });

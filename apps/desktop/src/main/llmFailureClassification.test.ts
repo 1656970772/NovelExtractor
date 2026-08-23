@@ -13,10 +13,11 @@ const defaults: LlmFailurePolicyDefaults = {
     "maximum context length",
     "上下文长度超限"
   ],
+  toolChoiceUnsupportedMessageFragments: ["does not support this tool_choice"],
   sensitiveInputHttpStatuses: [400, 403],
   sensitiveInputErrorCodes: ["image_content_policy_violation"],
   sensitiveInputMessageFragments: ["input new_sensitive"],
-  switchableHttpStatuses: [429],
+  switchableHttpStatuses: [429, 529],
   switchableMessageFragments: ["rate limit", "额度不足"],
   switchableNetworkErrorFragments: ["ETIMEDOUT"],
   maxAutoFallbackRoundsPerWindow: 2
@@ -101,6 +102,25 @@ describe("classifyLlmFailure", () => {
       retryable: true,
       reason: "http_status",
       detail: "429"
+    });
+  });
+
+  it("treats a MiniMax HTTP 529 overload as retryable and switchable", () => {
+    const error = new OpenAiCompatibleRequestError("HTTP 529", "http", {
+      status: 529,
+      body: {
+        error: {
+          code: "server_error",
+          message: "当前服务集群负载较高，请稍后重试，感谢您的耐心等待。 (2064)"
+        }
+      }
+    });
+
+    expect(classifyLlmFailure(error, defaults)).toEqual({
+      switchable: true,
+      retryable: true,
+      reason: "http_status",
+      detail: "529"
     });
   });
 

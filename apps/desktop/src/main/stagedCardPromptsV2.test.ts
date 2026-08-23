@@ -1,13 +1,21 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { buildToolCallCorrectionStageContext, type StagedStageContext } from "./stagedCardPrompts";
 import {
+  STAGED_CARD_BATCH_MATCH_TOOL_NAME,
+  STAGED_CARD_WHOLE_CARD_MERGE_BATCH_TOOL_NAME
+} from "@novel-extractor/tools";
+import { buildToolCallCorrectionStageContext, type StagedStageContext } from "./stagedCardPrompts";
+import { resolveStagedSensitiveInputScope } from "./stagedSensitiveRecovery";
+import {
+  buildBatchMatchStageContextV2,
+  buildCandidateScopeReviewStageContextV2,
   buildExtractStageContextV2,
   buildFieldBatchMergeStageContextV2,
   buildIndexStageContextV2,
   buildIndexSummaryReevaluationStageContextV2,
   buildMatchStageContextV2,
   buildStructuredRepairStageContextV2,
+  buildWholeCardMergeBatchStageContextV2,
   buildWholeCardMergeStageContextV2,
   type StagedJsonOutputContract
 } from "./stagedCardPromptsV2";
@@ -166,6 +174,227 @@ describe("staged card v2 prompt contract", () => {
     expect(JSON.stringify(userPayload(field))).not.toContain("internal-field-hash");
     expect(JSON.stringify(userPayload(whole))).not.toContain(candidate.candidateId);
     expect(JSON.stringify(userPayload(field))).not.toContain(candidate.candidateId);
+  });
+
+  it("builds an independent full-template scope review with candidate evidence and caller contract", () => {
+    const templateFullText = "候选准入完整模板-V2";
+    const scopeContract: StagedJsonOutputContract = {
+      kind: "json",
+      schema: {
+        type: "object",
+        required: ["candidateId", "decision", "reason"]
+      }
+    };
+    const context = buildCandidateScopeReviewStageContextV2({
+      candidate,
+      scopeReviewAttempt: 1,
+      templateFullText,
+      outputContract: scopeContract
+    });
+    const payload = userPayload(context) as {
+      instruction?: {
+        stage?: string;
+        requiredCandidateIds?: string[];
+        allowedDecisions?: string[];
+        outputContract?: StagedJsonOutputContract;
+      };
+      control?: { scopeReviewAttempt?: number };
+      data?: {
+        candidate?: { candidateId?: string; cardMarkdown?: string };
+        evidence?: Array<{ chapterTitle?: string; excerpt?: string }>;
+      };
+    };
+
+    expectFullTemplateOnlyInSystem(context, templateFullText);
+    expect(system(context)).toContain("独立的模板准入复审");
+    expect(system(context)).toContain("不得修改、改写、删减或补充候选内容来使其符合模板");
+    expect(payload.instruction).toMatchObject({
+      stage: "scope_review",
+      requiredCandidateIds: [candidate.candidateId],
+      allowedDecisions: ["accept", "reject_out_of_scope", "uncertain"],
+      outputContract: scopeContract
+    });
+    expect(payload.control).toEqual({ scopeReviewAttempt: 1 });
+    expect(payload.data?.candidate).toEqual({
+      candidateId: candidate.candidateId,
+      cardName: candidate.cardName,
+      summary: candidate.summary,
+      cardMarkdown: candidate.cardMarkdown
+    });
+    expect(payload.data?.evidence).toEqual(candidate.evidence);
+    expect(context.manifest).toMatchObject({
+      stage: "scope_review",
+      promptKind: "scope_review",
+      candidateId: candidate.candidateId,
+      scopeReviewAttempt: 1,
+      containsRawNovelText: false,
+      enabledTools: []
+    });
+    expect(resolveStagedSensitiveInputScope(context.manifest)).toBe("candidate_artifact");
+    expect(() =>
+      buildCandidateScopeReviewStageContextV2({
+        candidate,
+        scopeReviewAttempt: 0,
+        templateFullText,
+        outputContract: scopeContract
+      })
+    ).toThrow("scopeReviewAttempt must be a positive safe integer");
+  });
+
+  it("builds a template-free batch match payload with every candidate and no evidence or hashes", () => {
+    const secondCandidate = {
+      ...candidate,
+      candidateId: "candidate-internal-second",
+      cardName: "银月",
+      cardMarkdown: "### 银月\n\n- 身份：器灵\n",
+      evidence: [{ chapterTitle: "第596章", excerpt: "V2-BATCH-MATCH-EVIDENCE" }]
+    };
+    const context = buildBatchMatchStageContextV2({
+      batchId: "v2-match-batch-0001",
+      items: [
+        { candidate, indexCards },
+        {
+          candidate: secondCandidate,
+          indexCards: [
+            {
+              cardId: "character:yin-yue:0001",
+              cardName: "银月",
+              summary: "与韩立同行的器灵。"
+            }
+          ]
+        }
+      ]
+    });
+
+    const payload = userPayload(context) as {
+      instruction?: { requiredCandidateIds?: string[] };
+      data?: {
+        items?: Array<{
+          candidate: { candidateId: string; cardMarkdown: string };
+          indexCards: Array<{ cardId: string }>;
+        }>;
+      };
+    };
+    const serializedPayload = JSON.stringify(payload);
+    expect(payload.instruction?.requiredCandidateIds).toEqual([
+      candidate.candidateId,
+      secondCandidate.candidateId
+    ]);
+    expect(payload.data?.items?.map((item) => item.candidate.candidateId)).toEqual([
+      candidate.candidateId,
+      secondCandidate.candidateId
+    ]);
+    expect(payload.data?.items?.map((item) => item.candidate.cardMarkdown)).toEqual([
+      candidate.cardMarkdown,
+      secondCandidate.cardMarkdown
+    ]);
+    expect(payload.data?.items?.map((item) => item.indexCards.map((card) => card.cardId))).toEqual([
+      [indexCards[0]!.cardId],
+      ["character:yin-yue:0001"]
+    ]);
+    expect(hasKey(payload, "evidence")).toBe(false);
+    expect(hasKey(payload, "cardHash")).toBe(false);
+    expect(serializedPayload).not.toContain(candidate.evidence[0].excerpt);
+    expect(serializedPayload).not.toContain("V2-BATCH-MATCH-EVIDENCE");
+    expect(serializedPayload).not.toContain("card-hash-internal");
+    expect(context.toolNames).toEqual([STAGED_CARD_BATCH_MATCH_TOOL_NAME]);
+    expect(context.manifest).toMatchObject({
+      stage: "match",
+      batchId: "v2-match-batch-0001",
+      enabledTools: [STAGED_CARD_BATCH_MATCH_TOOL_NAME]
+    });
+  });
+
+  it("builds a full-template whole-card merge batch without evidence or internal hashes", () => {
+    const templateFullText = "批量合并完整模板-V2";
+    const secondCandidate = {
+      ...candidate,
+      candidateId: "candidate-internal-second",
+      cardName: "韩立别名补充",
+      cardMarkdown: "### 韩立别名补充\n\n- 经历：新增经历\n",
+      evidence: [{ chapterTitle: "第596章", excerpt: "V2-MERGE-EVIDENCE-SECOND" }]
+    };
+    const thirdCandidate = {
+      ...candidate,
+      candidateId: "candidate-internal-third",
+      cardName: "银月",
+      cardMarkdown: "### 银月\n\n- 身份：器灵\n",
+      evidence: [{ chapterTitle: "第597章", excerpt: "V2-MERGE-EVIDENCE-THIRD" }]
+    };
+    const context = buildWholeCardMergeBatchStageContextV2({
+      batchId: "v2-merge-batch-0001",
+      items: [
+        {
+          batchItemId: "v2-merge-item-han-li",
+          candidates: [candidate, secondCandidate],
+          matchedCards: [
+            {
+              ...indexCards[0]!,
+              cardHash: "v2-private-card-hash-han-li",
+              cardMarkdown: "### 韩立\n\n- 身份：旧身份\n"
+            }
+          ]
+        },
+        {
+          batchItemId: "v2-merge-item-yin-yue",
+          candidates: [thirdCandidate],
+          matchedCards: [
+            {
+              cardId: "character:yin-yue:0001",
+              cardName: "银月",
+              summary: "与韩立同行的器灵。",
+              cardHash: "v2-private-card-hash-yin-yue",
+              cardMarkdown: "### 银月\n\n- 身份：旧器灵\n"
+            }
+          ]
+        }
+      ],
+      templateFullText,
+      summaryTargetChars: 200
+    });
+
+    const payload = userPayload(context) as {
+      instruction?: { requiredBatchItemIds?: string[] };
+      data?: {
+        items?: Array<{
+          batchItemId: string;
+          candidates: Array<{ candidateId: string; cardMarkdown: string }>;
+        }>;
+      };
+    };
+    const serializedPayload = JSON.stringify(payload);
+    expectFullTemplateOnlyInSystem(context, templateFullText);
+    expect(payload.instruction?.requiredBatchItemIds).toEqual([
+      "v2-merge-item-han-li",
+      "v2-merge-item-yin-yue"
+    ]);
+    expect(payload.data?.items?.map((item) => item.batchItemId)).toEqual([
+      "v2-merge-item-han-li",
+      "v2-merge-item-yin-yue"
+    ]);
+    expect(payload.data?.items?.map((item) => item.candidates.map((item) => item.candidateId))).toEqual([
+      [candidate.candidateId, secondCandidate.candidateId],
+      [thirdCandidate.candidateId]
+    ]);
+    expect(payload.data?.items?.flatMap((item) => item.candidates.map((item) => item.cardMarkdown))).toEqual([
+      candidate.cardMarkdown,
+      secondCandidate.cardMarkdown,
+      thirdCandidate.cardMarkdown
+    ]);
+    expect(hasKey(payload, "evidence")).toBe(false);
+    expect(hasKey(payload, "cardHash")).toBe(false);
+    expect(serializedPayload).not.toContain(candidate.evidence[0].excerpt);
+    expect(serializedPayload).not.toContain("V2-MERGE-EVIDENCE-SECOND");
+    expect(serializedPayload).not.toContain("V2-MERGE-EVIDENCE-THIRD");
+    expect(serializedPayload).not.toContain("v2-private-card-hash-han-li");
+    expect(serializedPayload).not.toContain("v2-private-card-hash-yin-yue");
+    expect(context.toolNames).toEqual([STAGED_CARD_WHOLE_CARD_MERGE_BATCH_TOOL_NAME]);
+    expect(context.manifest).toMatchObject({
+      stage: "merge",
+      mergeMode: "whole_card",
+      batchId: "v2-merge-batch-0001",
+      enabledTools: [STAGED_CARD_WHOLE_CARD_MERGE_BATCH_TOOL_NAME]
+    });
   });
 
   it("keeps the v2 full-template System and manifest through a tool-call correction", () => {

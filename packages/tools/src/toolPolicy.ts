@@ -4,6 +4,8 @@ const TOOL_EFFECTS = {
   apply_field_batch_changes: "write",
   apply_whole_card_changes: "write",
   submit_match_result: "state",
+  submit_batch_match_results: "state",
+  submit_whole_card_merge_batch: "state",
   read_file: "read",
   read_report_excerpt: "read",
   grep: "read",
@@ -23,6 +25,8 @@ const TOOL_EFFECTS = {
 } as const;
 
 export const STAGED_CARD_MATCH_TOOL_NAME = "submit_match_result" as const;
+export const STAGED_CARD_BATCH_MATCH_TOOL_NAME = "submit_batch_match_results" as const;
+export const STAGED_CARD_WHOLE_CARD_MERGE_BATCH_TOOL_NAME = "submit_whole_card_merge_batch" as const;
 
 export const REPORT_CARD_MERGE_TOOL_NAMES = {
   whole_card: ["apply_whole_card_changes", "skip_report_card_changes", "reject_report_card_match"],
