@@ -735,6 +735,66 @@ p {
   transform: translateY(1px);
 }
 
+.asset-book-row {
+  grid-template-columns: minmax(0, 1fr) 44px;
+  gap: 0;
+  padding: 0;
+  overflow: hidden;
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease;
+}
+
+.asset-book-row:hover,
+.asset-book-row--selected {
+  border-color: var(--app-color-border-strong);
+  background: var(--app-color-selected);
+}
+
+.asset-book-row__select {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  padding: 10px;
+  border: 0;
+  background: transparent;
+  color: var(--app-color-ink);
+  cursor: pointer;
+  font: inherit;
+  text-align: left;
+}
+
+.asset-book-row__select:active {
+  transform: translateY(1px);
+}
+
+.asset-book-row__delete {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  border: 0;
+  border-left: 1px solid transparent;
+  background: transparent;
+  color: var(--app-color-ink-muted);
+  cursor: pointer;
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease,
+    color 140ms ease;
+}
+
+.asset-book-row__delete:hover,
+.asset-book-row__delete:focus-visible {
+  border-left-color: color-mix(in srgb, var(--app-color-danger) 24%, transparent);
+  background: color-mix(in srgb, var(--app-color-danger) 9%, transparent);
+  color: var(--app-color-danger);
+}
+
+.asset-book-row__delete:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
 .entity-row span,
 .job-card__meta span,
 .job-card__details span,

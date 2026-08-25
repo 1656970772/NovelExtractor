@@ -641,6 +641,31 @@ export function App({ initialState = DEFAULT_STATE }: AppProps) {
     }
   }
 
+  async function deleteAssetBook(bookId: string): Promise<void> {
+    const api = window.novelExtractor;
+    if (!api?.deleteBook) {
+      throw new Error("删除小说失败");
+    }
+
+    try {
+      await api.deleteBook({ bookId, confirm: true });
+      setBooks((currentBooks) => currentBooks.filter((book) => book.id !== bookId));
+      setJobs((currentJobs) => currentJobs.filter((job) => job.bookId !== bookId));
+      if (selectedAssetBookId === bookId) {
+        setSelectedAssetBookId(null);
+        setAssetReports([]);
+        setReportState("ready");
+        setReportError(undefined);
+        setSelectedReportId(null);
+        setReportPreview(null);
+        setPreviewState("ready");
+        setPreviewError(undefined);
+      }
+    } catch (error) {
+      throw new Error(getErrorMessage(error, "删除小说失败"));
+    }
+  }
+
   async function updateJobRetryPolicy(
     jobId: string,
     autoRetryOnFailure: boolean
@@ -774,6 +799,7 @@ export function App({ initialState = DEFAULT_STATE }: AppProps) {
             selectedBookId={selectedAssetBookId}
             selectedReportId={selectedReportId}
             state="ready"
+            onDeleteBook={deleteAssetBook}
             onDeleteBookReports={deleteAssetBookReports}
             onSelectBook={selectAssetBook}
             onSelectReport={selectReport}

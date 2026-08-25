@@ -26,11 +26,17 @@ const batches = [
 
 const windows = [{ windowId: "window-1" }, { windowId: "window-2" }] as const;
 
-function processResult(completed: number, skipped: number, executed: number) {
+function processResult(
+  completed: number,
+  skipped: number,
+  executed: number,
+  previouslyCovered?: number
+) {
   return {
     completedTemplateTargetCount: completed,
     skippedTemplateTargetCount: skipped,
     executedTemplateTargetCount: executed,
+    previouslyCoveredTemplateTargetCount: previouslyCovered,
     usage: {
       ...emptyUsage,
       inputTokens: completed,
@@ -95,6 +101,164 @@ describe("template batch pipeline coordinator", () => {
 
     releaseRemainingWindows.resolve();
     await runPromise;
+  });
+
+  it("round-robins least-served batches and does not count previously covered windows as service", async () => {
+    const scheduledBatches = [
+      ...batches,
+      { batchId: "batch-0003", batchIndex: 2 }
+    ] as const;
+    const attempts: string[] = [];
+    const executedByBatch = new Map([
+      ["batch-0001", 3],
+      ["batch-0002", 0],
+      ["batch-0003", 2]
+    ]);
+
+    await runTemplateBatchPipelines({
+      batches: scheduledBatches,
+      windows,
+      retryIntervalMs: 60000,
+      concurrencyRamp: createAdaptiveConcurrencyRamp({
+        initialConcurrency: 1,
+        maxConcurrency: 1,
+        successfulWindowsPerIncrease: 1,
+        increaseStep: 1
+      }),
+      sleep: vi.fn(async () => "elapsed" as const),
+      async processWindow({ batch, windowIndex }) {
+        attempts.push(`${batch.batchId}:${windowIndex}`);
+        const executed = executedByBatch.get(batch.batchId) ?? 0;
+        return executed > 0 ? processResult(executed, 0, executed) : processResult(1, 1, 0, 1);
+      },
+      onProgress: vi.fn(),
+      onBatchFailure: vi.fn()
+    });
+
+    expect(attempts).toEqual([
+      "batch-0001:0",
+      "batch-0002:0",
+      "batch-0003:0",
+      "batch-0002:1",
+      "batch-0003:1",
+      "batch-0001:1"
+    ]);
+  });
+
+  it("counts newly produced skips as fair service", async () => {
+    const attempts: string[] = [];
+
+    await runTemplateBatchPipelines({
+      batches,
+      windows,
+      retryIntervalMs: 60000,
+      concurrencyRamp: createAdaptiveConcurrencyRamp({
+        initialConcurrency: 1,
+        maxConcurrency: 1,
+        successfulWindowsPerIncrease: 100,
+        increaseStep: 1
+      }),
+      sleep: vi.fn(async () => "elapsed" as const),
+      async processWindow({ batch, windowIndex }) {
+        const key = `${batch.batchId}:${windowIndex}`;
+        attempts.push(key);
+        if (key === "batch-0001:0") {
+          return processResult(2, 2, 0, 0);
+        }
+        return processResult(1, 0, 1);
+      },
+      onProgress: vi.fn(),
+      onBatchFailure: vi.fn()
+    });
+
+    expect(attempts).toEqual([
+      "batch-0001:0",
+      "batch-0002:0",
+      "batch-0002:1",
+      "batch-0001:1"
+    ]);
+  });
+
+  it("releases the execution slot during retry backoff and retries the same window", async () => {
+    const retrySleep = createDeferred<"elapsed">();
+    const attempts: string[] = [];
+    let firstBatchAttemptCount = 0;
+
+    const runPromise = runTemplateBatchPipelines({
+      batches,
+      windows,
+      retryIntervalMs: 60000,
+      concurrencyRamp: createAdaptiveConcurrencyRamp({
+        initialConcurrency: 1,
+        maxConcurrency: 1,
+        successfulWindowsPerIncrease: 100,
+        increaseStep: 1
+      }),
+      sleep: vi.fn(() => retrySleep.promise),
+      async processWindow({ batch, windowIndex }) {
+        const key = `${batch.batchId}:${windowIndex}`;
+        attempts.push(key);
+        if (key === "batch-0001:0" && firstBatchAttemptCount === 0) {
+          firstBatchAttemptCount += 1;
+          throw new Error("temporary provider failure");
+        }
+        return processResult(1, 0, 1);
+      },
+      onProgress: vi.fn(),
+      onBatchFailure: vi.fn()
+    });
+
+    await vi.waitFor(() =>
+      expect(attempts).toEqual(["batch-0001:0", "batch-0002:0", "batch-0002:1"])
+    );
+
+    retrySleep.resolve("elapsed");
+    await runPromise;
+
+    expect(attempts).toEqual([
+      "batch-0001:0",
+      "batch-0002:0",
+      "batch-0002:1",
+      "batch-0001:0",
+      "batch-0001:1"
+    ]);
+  });
+
+  it("keeps batch affinity available as an explicit scheduling strategy", async () => {
+    const scheduledBatches = [
+      ...batches,
+      { batchId: "batch-0003", batchIndex: 2 }
+    ] as const;
+    const attempts: string[] = [];
+
+    await runTemplateBatchPipelines({
+      batches: scheduledBatches,
+      windows,
+      retryIntervalMs: 60000,
+      schedulingStrategy: "batch_affinity",
+      concurrencyRamp: createAdaptiveConcurrencyRamp({
+        initialConcurrency: 1,
+        maxConcurrency: 1,
+        successfulWindowsPerIncrease: 100,
+        increaseStep: 1
+      }),
+      sleep: vi.fn(async () => "elapsed" as const),
+      async processWindow({ batch, windowIndex }) {
+        attempts.push(`${batch.batchId}:${windowIndex}`);
+        return processResult(1, 0, 1);
+      },
+      onProgress: vi.fn(),
+      onBatchFailure: vi.fn()
+    });
+
+    expect(attempts).toEqual([
+      "batch-0001:0",
+      "batch-0001:1",
+      "batch-0002:0",
+      "batch-0002:1",
+      "batch-0003:0",
+      "batch-0003:1"
+    ]);
   });
 
   it("starts all batches together and lets an unblocked batch enter its next window first", async () => {
@@ -363,6 +527,42 @@ describe("template batch pipeline coordinator", () => {
       throw assertionError;
     }
   });
+
+  it.each(["cancelled", "deleted"] as const)(
+    "stops a retry sleeper without another attempt when the task is %s",
+    async (code) => {
+      const sleepEntered = createDeferred<void>();
+      const wakeSleep = createDeferred<"woken">();
+      const attempts: string[] = [];
+      let abortError: TemplateBatchPipelineAbortError | null = null;
+      const onBatchFailure = vi.fn();
+
+      const runPromise = runTemplateBatchPipelines({
+        batches: [batches[0]],
+        windows,
+        retryIntervalMs: 60000,
+        sleep: vi.fn(() => {
+          sleepEntered.resolve();
+          return wakeSleep.promise;
+        }),
+        shouldAbort: () => abortError,
+        async processWindow({ batch, windowIndex }) {
+          attempts.push(`${batch.batchId}:${windowIndex}`);
+          throw new Error("temporary provider failure");
+        },
+        onProgress: vi.fn(),
+        onBatchFailure
+      });
+
+      await sleepEntered.promise;
+      abortError = new TemplateBatchPipelineAbortError("stop requested", code);
+      wakeSleep.resolve("woken");
+
+      await expect(runPromise).rejects.toMatchObject({ code });
+      expect(attempts).toEqual(["batch-0001:0"]);
+      expect(onBatchFailure).toHaveBeenCalledTimes(1);
+    }
+  );
 
   it("waits at the pause gate when retry sleep is woken before retrying the same window", async () => {
     const sleepWake = createDeferred<"woken">();

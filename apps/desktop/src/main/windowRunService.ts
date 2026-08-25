@@ -3430,6 +3430,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
       const initialConcurrencySnapshot = batchConcurrencyRamp.snapshot();
       await options.taskLogger?.append(["上下文", "自适应并发"], {
         状态: "启动",
+        调度策略: DEFAULT_CONFIG.templateBatchConcurrencyDefaults.schedulingStrategy,
         初始并发: initialConcurrencySnapshot.currentConcurrency,
         最大并发: initialConcurrencySnapshot.maxConcurrency,
         每完成窗口数增加一次:
@@ -3705,6 +3706,8 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
             windows: pipelineWindows,
             retryIntervalMs,
             concurrencyRamp: batchConcurrencyRamp,
+            schedulingStrategy:
+              DEFAULT_CONFIG.templateBatchConcurrencyDefaults.schedulingStrategy,
             async onConcurrencyChanged(snapshot) {
               await options.taskLogger?.append(["上下文", "自适应并发"], {
                 状态: "逐步增加",

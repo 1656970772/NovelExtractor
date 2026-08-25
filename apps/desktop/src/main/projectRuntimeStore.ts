@@ -91,6 +91,7 @@ export interface ProjectRuntimeStore {
     book: Book;
     upload: BookUploadResultDto;
   }): Promise<void>;
+  deleteBook(bookId: string): Promise<void>;
   saveJob(job: ProjectRuntimeJobRecord): Promise<void>;
   deleteJob(jobId: string): Promise<void>;
   saveReport(input: SaveProjectRuntimeReportInput): Promise<void>;
@@ -596,6 +597,22 @@ export function createFileProjectRuntimeStore(
             upload: cloneUpload(input.upload)
           }
         ];
+      });
+    },
+
+    async deleteBook(bookId) {
+      await mutate((state) => {
+        const deletedReportIds = new Set(
+          state.reports
+            .filter((report) => report.bookId === bookId)
+            .map((report) => report.id)
+        );
+        state.books = state.books.filter((record) => record.book.id !== bookId);
+        state.jobs = state.jobs.filter((job) => job.bookId !== bookId);
+        state.reports = state.reports.filter((report) => report.bookId !== bookId);
+        for (const reportId of deletedReportIds) {
+          delete state.reportPathById[reportId];
+        }
       });
     },
 

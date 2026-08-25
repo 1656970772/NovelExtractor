@@ -1,6 +1,8 @@
 import type {
   BookUploadResultDto,
   CreateJobDto,
+  DeleteBookDto,
+  DeleteBookResultDto,
   DeleteBookReportsDto,
   DeleteBookReportsResultDto,
   DesktopIpcEvent,
@@ -50,6 +52,7 @@ export interface NovelExtractorDesktopApi {
   fetchProviderModels(input: FetchProviderModelsDto): Promise<FetchedProviderModelDto[]>;
   uploadTxt(input: UploadTxtDto): Promise<BookUploadResultDto>;
   listReports(input: { bookId: string }): Promise<ReportDto[]>;
+  deleteBook(input: DeleteBookDto): Promise<DeleteBookResultDto>;
   deleteBookReports(input: DeleteBookReportsDto): Promise<DeleteBookReportsResultDto>;
   previewReport(input: { reportId: string }): Promise<SafeMarkdownPreviewDto>;
   getProjectRuntime(input: { projectId: string }): Promise<ProjectRuntimeDto>;
@@ -97,6 +100,7 @@ export function createNovelExtractorDesktopApi(
     fetchProviderModels: (input) => invokeTyped(invoke, "providers:fetchModels", input),
     uploadTxt: (input) => invokeTyped(invoke, "books:uploadTxt", input),
     listReports: (input) => invokeTyped(invoke, "books:listReports", input),
+    deleteBook: (input) => invokeTyped(invoke, "books:delete", input),
     deleteBookReports: (input) => invokeTyped(invoke, "books:deleteReports", input),
     previewReport: (input) => invokeTyped(invoke, "reports:preview", input),
     getProjectRuntime: (input) => invokeTyped(invoke, "projectRuntime:get", input),

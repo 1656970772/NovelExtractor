@@ -101,6 +101,7 @@ function createHandlers(): DesktopIpcHandlers {
       chapterCount: 1
     }),
     "books:listReports": async () => [],
+    "books:delete": async () => ({ deletedJobCount: 0, deletedReportCount: 0 }),
     "books:deleteReports": async () => ({ deletedReportCount: 0, deletedFileCount: 0 }),
     "projectRuntime:get": async () => ({ books: [], jobs: [] }),
     "templates:list": async () => ({ templates: [template] }),
@@ -170,6 +171,7 @@ describe("desktop IPC contract", () => {
       "providers:fetchModels",
       "books:uploadTxt",
       "books:listReports",
+      "books:delete",
       "books:deleteReports",
       "projectRuntime:get",
       "templates:list",
@@ -333,6 +335,14 @@ describe("desktop IPC contract", () => {
     }>();
     expectTypeOf<JobLogDto>().toMatchTypeOf<{ jobId: string; logFilePath?: string; content: string }>();
     expectTypeOf<DeleteJobDto>().toMatchTypeOf<{ jobId: string; confirm: true }>();
+    expectTypeOf<DesktopIpcRequestMap["books:delete"]>().toMatchTypeOf<{
+      bookId: string;
+      confirm: true;
+    }>();
+    expectTypeOf<DesktopIpcResponseMap["books:delete"]>().toMatchTypeOf<{
+      deletedJobCount: number;
+      deletedReportCount: number;
+    }>();
     expectTypeOf<UpdateJobRetryPolicyDto>().toMatchTypeOf<{
       jobId: string;
       autoRetryOnFailure: boolean;

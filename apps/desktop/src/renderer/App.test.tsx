@@ -55,6 +55,7 @@ function installDesktopApiMock() {
     fetchProviderModels: vi.fn().mockResolvedValue([]),
     uploadTxt: vi.fn(),
     listReports: vi.fn(),
+    deleteBook: vi.fn(),
     deleteBookReports: vi.fn(),
     previewReport: vi.fn(),
     listTemplates: vi.fn().mockResolvedValue({ templates: defaultTemplates }),
@@ -1085,6 +1086,55 @@ describe("desktop workbench shell", () => {
     });
     expect(await screen.findByText("该书暂无 Markdown 报告")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /丹药分析/ })).not.toBeInTheDocument();
+  });
+
+  it("deletes a book from assets and allows the same novel to be uploaded again", async () => {
+    const user = userEvent.setup();
+    const api = installDesktopApiMock();
+    api.uploadTxt
+      .mockResolvedValueOnce({
+        bookId: "book-1",
+        displayName: "凡人修仙传.txt",
+        sourceAssetId: "asset-1",
+        sourceTextPath: "assets/books/book-1/source/original.txt",
+        fileName: "凡人修仙传.txt",
+        byteSize: 2048,
+        encoding: "utf-8",
+        chapterCount: 3
+      })
+      .mockResolvedValueOnce({
+        bookId: "book-2",
+        displayName: "凡人修仙传.txt",
+        sourceAssetId: "asset-2",
+        sourceTextPath: "assets/books/book-2/source/original.txt",
+        fileName: "凡人修仙传.txt",
+        byteSize: 2048,
+        encoding: "utf-8",
+        chapterCount: 3
+      });
+    api.deleteBook.mockResolvedValue({ deletedJobCount: 0, deletedReportCount: 0 });
+    render(<App initialState={{ project: { id: "project-a", displayName: "仙途资料" } }} />);
+
+    await user.click(screen.getByRole("button", { name: "提取" }));
+    const firstFile = new File(["第一章 初入仙途"], "凡人修仙传.txt", { type: "text/plain" });
+    await user.upload(screen.getByLabelText("选择小说文件"), firstFile);
+    await screen.findByRole("option", { name: "凡人修仙传.txt" });
+
+    await user.click(screen.getByRole("button", { name: "资源" }));
+    await user.click(screen.getByRole("button", { name: "删除小说" }));
+    await user.click(screen.getByRole("button", { name: "确认删除" }));
+
+    await waitFor(() => {
+      expect(api.deleteBook).toHaveBeenCalledWith({ bookId: "book-1", confirm: true });
+    });
+    expect(screen.getByText("暂无书籍资产")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "提取" }));
+    const secondFile = new File(["第一章 初入仙途"], "凡人修仙传.txt", { type: "text/plain" });
+    await user.upload(screen.getByLabelText("选择小说文件"), secondFile);
+
+    await waitFor(() => expect(api.uploadTxt).toHaveBeenCalledTimes(2));
+    expect(await screen.findByRole("option", { name: "凡人修仙传.txt" })).toBeInTheDocument();
   });
 });
 

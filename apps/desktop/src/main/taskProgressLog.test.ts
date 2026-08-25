@@ -115,6 +115,25 @@ describe("task progress log summarizer", () => {
         value: { 窗口: "1/4", 写入报告: ["材料分析.md"] }
       })
     ).toBe("04:39:36 更新覆盖索引：窗口 1/4 已记录");
+
+    expect(
+      summarizeTaskLogEntry({
+        tags: ["上下文", "候选模板准入统计"],
+        timestamp: "2026-07-02T04:39:37.000Z",
+        value: {
+          窗口: "1/4",
+          模板: "材料分析模板",
+          提取候选数: 5,
+          准入通过数: 3,
+          越界拒绝数: 1,
+          不确定数: 1,
+          待审核数: 0,
+          敏感跳过数: 0
+        }
+      })
+    ).toBe(
+      "04:39:37 候选准入：窗口 1/4，材料分析模板；提取 5，通过 3，越界拒绝 1，不确定 1，待审核 0，敏感跳过 0"
+    );
   });
 
   it("shows model switches with their source, target, and reason in the simple log", () => {

@@ -343,6 +343,17 @@ function createProjectRuntimeStoreFixture(input: {
         }
       ];
     },
+    async deleteBook(bookId) {
+      const deletedReportIds = new Set(
+        state.reports.filter((report) => report.bookId === bookId).map((report) => report.id)
+      );
+      state.books = state.books.filter((record) => record.book.id !== bookId);
+      state.jobs = state.jobs.filter((job) => job.bookId !== bookId);
+      state.reports = state.reports.filter((report) => report.bookId !== bookId);
+      for (const reportId of deletedReportIds) {
+        delete state.reportPathById[reportId];
+      }
+    },
     async saveJob(job) {
       if (shouldFailRunningJobSave && job.status === "running") {
         shouldFailRunningJobSave = false;
@@ -4416,6 +4427,63 @@ describe("P0 desktop IPC handlers", () => {
       corruptionStrategy: "fail"
     });
     expect(reloadedCoverage.records()).toEqual([]);
+  });
+
+  it("deletes an uploaded book, its jobs, and its asset directory through IPC", async () => {
+    const contract = createIpcContract();
+    const project: Project = {
+      id: "project-a",
+      displayName: "仙途资料",
+      slug: "xian-tu",
+      rootPath: path.join(tempRoot, "projects", "project-a"),
+      createdAt: fixedNow
+    };
+    const runtimeStore = createProjectRuntimeStoreFixture();
+    await fs.mkdir(project.rootPath, { recursive: true });
+    const handlers = createHandlers({
+      projectRuntimeStoreFactory: () => runtimeStore,
+      projectStore: {
+        async createProject() {
+          return project;
+        },
+        async ensureProject() {
+          return project;
+        },
+        async getProject() {
+          return project;
+        },
+        async listProjects() {
+          return [project];
+        }
+      }
+    });
+    const book = await contract.invoke(handlers, "books:uploadTxt", {
+      projectId: project.id,
+      filePath: utf8FixturePath,
+      displayName: "凡人修仙传.txt"
+    });
+    await contract.invoke(handlers, "jobs:create", {
+      bookId: book.bookId,
+      templateIds: ["pill-analysis"],
+      providerConfigId: "provider-1",
+      modelId: "mock-model",
+      singleRunChapterCount: 1,
+      extractionChapterCount: 1,
+      overlapChapterCount: 0,
+      templateBatchSize: 1,
+      skipAlreadyExtracted: true
+    });
+    const bookAssetRoot = path.join(project.rootPath, "assets", "books", book.bookId);
+
+    await expect(
+      contract.invoke(handlers, "books:delete", { bookId: book.bookId, confirm: true })
+    ).resolves.toEqual({ deletedJobCount: 1, deletedReportCount: 0 });
+
+    await expect(fs.stat(bookAssetRoot)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(runtimeStore.readState()).toMatchObject({ books: [], jobs: [], reports: [] });
+    await expect(
+      contract.invoke(handlers, "projectRuntime:get", { projectId: project.id })
+    ).resolves.toEqual({ books: [], jobs: [] });
   });
 
   it("reuses the active run when the same job is started concurrently", async () => {

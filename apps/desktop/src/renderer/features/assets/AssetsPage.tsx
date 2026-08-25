@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Trash2 } from "lucide-react";
 import type { ReportDto, SafeMarkdownPreviewDto } from "../../../shared/ipcTypes";
 import { MarkdownPreview } from "./MarkdownPreview";
 import { ReportList } from "./ReportList";
@@ -27,6 +28,7 @@ export interface AssetsPageProps {
   selectedReportId?: string | null;
   onSelectBook?: (bookId: string) => Promise<void> | void;
   onSelectReport?: (reportId: string) => Promise<void> | void;
+  onDeleteBook?: (bookId: string) => Promise<void>;
   onDeleteBookReports?: (bookId: string) => Promise<void>;
 }
 
@@ -45,11 +47,15 @@ export function AssetsPage({
   selectedReportId = null,
   onSelectBook,
   onSelectReport,
+  onDeleteBook,
   onDeleteBookReports
 }: AssetsPageProps) {
   const [isDeleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [isDeletingReports, setDeletingReports] = useState(false);
   const [deleteError, setDeleteError] = useState<string | undefined>();
+  const [bookDeleteTargetId, setBookDeleteTargetId] = useState<string | null>(null);
+  const [isDeletingBook, setDeletingBook] = useState(false);
+  const [bookDeleteError, setBookDeleteError] = useState<string | undefined>();
   const bookAssetLabel = getBookAssetTypeLabel(assetTypes);
   const reportsEmptyMessage =
     books.length === 0
@@ -58,6 +64,7 @@ export function AssetsPage({
         ? "该书暂无 Markdown 报告"
         : "选择书籍后显示报告";
   const selectedBook = books.find((book) => book.id === selectedBookId);
+  const bookDeleteTarget = books.find((book) => book.id === bookDeleteTargetId);
 
   async function confirmDeleteReports(): Promise<void> {
     if (!selectedBookId || !onDeleteBookReports || isDeletingReports) {
@@ -72,6 +79,22 @@ export function AssetsPage({
       setDeleteError(error instanceof Error ? error.message : "删除全部报告失败");
     } finally {
       setDeletingReports(false);
+    }
+  }
+
+  async function confirmDeleteBook(): Promise<void> {
+    if (!bookDeleteTargetId || !onDeleteBook || isDeletingBook) {
+      return;
+    }
+    setDeletingBook(true);
+    setBookDeleteError(undefined);
+    try {
+      await onDeleteBook(bookDeleteTargetId);
+      setBookDeleteTargetId(null);
+    } catch (error) {
+      setBookDeleteError(error instanceof Error ? error.message : "删除小说失败");
+    } finally {
+      setDeletingBook(false);
     }
   }
 
@@ -109,21 +132,43 @@ export function AssetsPage({
             <p className="empty-text">暂无书籍资产</p>
           ) : (
             <ul className="entity-list">
-              {books.map((book) => (
-                <li key={book.id}>
-                  <button
-                    aria-pressed={selectedBookId === book.id}
-                    className="entity-row entity-row--button"
-                    onClick={() => {
-                      void Promise.resolve(onSelectBook?.(book.id)).catch(() => undefined);
-                    }}
-                    type="button"
+              {books.map((book) => {
+                const titleId = `asset-book-title-${book.id}`;
+                return (
+                  <li
+                    className={`entity-row asset-book-row${
+                      selectedBookId === book.id ? " asset-book-row--selected" : ""
+                    }`}
+                    key={book.id}
                   >
-                    <strong>{book.displayName}</strong>
-                    <span>{getBookSummary(book)}</span>
-                  </button>
-                </li>
-              ))}
+                    <button
+                      aria-pressed={selectedBookId === book.id}
+                      className="asset-book-row__select"
+                      onClick={() => {
+                        void Promise.resolve(onSelectBook?.(book.id)).catch(() => undefined);
+                      }}
+                      type="button"
+                    >
+                      <strong id={titleId}>{book.displayName}</strong>
+                      <span>{getBookSummary(book)}</span>
+                    </button>
+                    <button
+                      aria-describedby={titleId}
+                      aria-label="删除小说"
+                      className="asset-book-row__delete"
+                      disabled={!onDeleteBook}
+                      onClick={() => {
+                        setBookDeleteError(undefined);
+                        setBookDeleteTargetId(book.id);
+                      }}
+                      title={`删除《${book.displayName}》`}
+                      type="button"
+                    >
+                      <Trash2 aria-hidden="true" size={18} strokeWidth={1.8} />
+                    </button>
+                  </li>
+                );
+              })}
             </ul>
           )}
         </section>
@@ -207,6 +252,48 @@ export function AssetsPage({
                 type="button"
               >
                 {isDeletingReports ? "正在删除…" : "确认删除"}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {bookDeleteTargetId ? (
+        <div className="delete-confirm__backdrop">
+          <div
+            aria-labelledby="delete-book-title"
+            aria-modal="true"
+            className="delete-confirm"
+            role="dialog"
+          >
+            <h3 id="delete-book-title">确认删除小说</h3>
+            <p>
+              将永久删除“{bookDeleteTarget?.displayName ?? bookDeleteTargetId}”及其关联任务、报告和本地资产。
+              删除后可重新上传该小说，此操作无法撤销。
+            </p>
+            {bookDeleteError ? (
+              <p className="danger-text" role="alert">
+                {bookDeleteError}
+              </p>
+            ) : null}
+            <div className="delete-confirm__actions">
+              <button
+                className="button button--secondary"
+                disabled={isDeletingBook}
+                onClick={() => setBookDeleteTargetId(null)}
+                type="button"
+              >
+                取消
+              </button>
+              <button
+                className="button button--danger"
+                disabled={isDeletingBook}
+                onClick={() => {
+                  void confirmDeleteBook();
+                }}
+                type="button"
+              >
+                {isDeletingBook ? "正在删除…" : "确认删除"}
               </button>
             </div>
           </div>

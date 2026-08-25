@@ -136,6 +136,30 @@ describe("AssetsPage", () => {
     expect(screen.getByRole("button", { name: /丹药分析/ })).toBeInTheDocument();
   });
 
+  it("confirms deleting a book from its row", async () => {
+    const user = userEvent.setup();
+    const onDeleteBook = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <AssetsPage
+        books={[{ id: "book-1", displayName: "凡人修仙传.txt", chapterCount: 12 }]}
+        reports={[]}
+        state="ready"
+        onDeleteBook={onDeleteBook}
+      />
+    );
+
+    await user.click(screen.getByRole("button", { name: "删除小说" }));
+    const dialog = screen.getByRole("dialog", { name: "确认删除小说" });
+    expect(dialog).toHaveTextContent("凡人修仙传.txt");
+    expect(dialog).toHaveTextContent("关联任务、报告和本地资产");
+
+    await user.click(screen.getByRole("button", { name: "确认删除" }));
+
+    expect(onDeleteBook).toHaveBeenCalledWith("book-1");
+    expect(screen.queryByRole("dialog", { name: "确认删除小说" })).not.toBeInTheDocument();
+  });
+
   it("confirms deleting every report for the selected book", async () => {
     const user = userEvent.setup();
     const onDeleteBookReports = vi.fn().mockResolvedValue(undefined);

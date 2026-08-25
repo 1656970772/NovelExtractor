@@ -20,6 +20,7 @@ export const DESKTOP_IPC_CHANNELS = [
   "providers:fetchModels",
   "books:uploadTxt",
   "books:listReports",
+  "books:delete",
   "books:deleteReports",
   "projectRuntime:get",
   "templates:list",
@@ -304,6 +305,16 @@ export interface DeleteBookReportsDto {
   confirm: true;
 }
 
+export interface DeleteBookDto {
+  bookId: string;
+  confirm: true;
+}
+
+export interface DeleteBookResultDto {
+  deletedJobCount: number;
+  deletedReportCount: number;
+}
+
 export interface DeleteBookReportsResultDto {
   deletedReportCount: number;
   deletedFileCount: number;
@@ -325,6 +336,7 @@ export interface DesktopIpcRequestMap {
   "providers:fetchModels": FetchProviderModelsDto;
   "books:uploadTxt": UploadTxtDto;
   "books:listReports": { bookId: string };
+  "books:delete": DeleteBookDto;
   "books:deleteReports": DeleteBookReportsDto;
   "projectRuntime:get": { projectId: string };
   "templates:list": ListTemplatesDto;
@@ -359,6 +371,7 @@ export interface DesktopIpcResponseMap {
   "providers:fetchModels": FetchedProviderModelDto[];
   "books:uploadTxt": BookUploadResultDto;
   "books:listReports": ReportDto[];
+  "books:delete": DeleteBookResultDto;
   "books:deleteReports": DeleteBookReportsResultDto;
   "projectRuntime:get": ProjectRuntimeDto;
   "templates:list": TemplateListDto;

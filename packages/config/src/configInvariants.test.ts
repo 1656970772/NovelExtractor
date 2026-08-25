@@ -801,6 +801,21 @@ describe("config invariants", () => {
     reversedBounds.templateBatchConcurrencyDefaults.initialConcurrency =
       reversedBounds.templateBatchConcurrencyDefaults.maxConcurrency + 1;
     expectInvariantViolation(reversedBounds, /must not exceed/i);
+
+    const batchAffinity = getDefaultConfig();
+    batchAffinity.templateBatchConcurrencyDefaults.schedulingStrategy = "batch_affinity";
+    expect(() => assertValidConfigInvariants(batchAffinity)).not.toThrow();
+
+    const missingStrategy = getDefaultConfig();
+    delete (missingStrategy.templateBatchConcurrencyDefaults as unknown as Record<string, unknown>)
+      .schedulingStrategy;
+    expectInvariantViolation(missingStrategy, /template batch scheduling strategy/i);
+
+    const invalidStrategy = getDefaultConfig();
+    (
+      invalidStrategy.templateBatchConcurrencyDefaults as unknown as Record<string, unknown>
+    ).schedulingStrategy = "fastest_first";
+    expectInvariantViolation(invalidStrategy, /template batch scheduling strategy/i);
   });
 
   it("requires LLM failure policy defaults to contain switchable error rules", () => {

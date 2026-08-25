@@ -53,6 +53,7 @@ describe("preload desktop API", () => {
     });
     await api.uploadTxt({ projectId: "project-1", filePath: "E:\\books\\novel.txt" });
     await api.listReports({ bookId: "book-1" });
+    await api.deleteBook({ bookId: "book-1", confirm: true });
     await api.deleteBookReports({ bookId: "book-1", confirm: true });
     await api.previewReport({ reportId: "report-1" });
     await api.getProjectRuntime({ projectId: "project-1" });
@@ -102,6 +103,7 @@ describe("preload desktop API", () => {
       "providers:fetchModels",
       "books:uploadTxt",
       "books:listReports",
+      "books:delete",
       "books:deleteReports",
       "reports:preview",
       "projectRuntime:get",
@@ -124,7 +126,7 @@ describe("preload desktop API", () => {
       "window:toggleMaximize",
       "window:close"
     ]);
-    expect(invoke).toHaveBeenCalledTimes(31);
+    expect(invoke).toHaveBeenCalledTimes(32);
   });
 
   it("updates a job retry policy through typed IPC", async () => {
@@ -195,6 +197,7 @@ describe("preload desktop API", () => {
       "fetchProviderModels",
       "uploadTxt",
       "listReports",
+      "deleteBook",
       "deleteBookReports",
       "previewReport",
       "getProjectRuntime",

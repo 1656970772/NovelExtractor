@@ -371,7 +371,8 @@ describe("default config", () => {
       initialConcurrency: 10,
       maxConcurrency: 20,
       successfulWindowsPerIncrease: 20,
-      increaseStep: 1
+      increaseStep: 1,
+      schedulingStrategy: "least_served_round_robin"
     });
   });
 });

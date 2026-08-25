@@ -261,6 +261,36 @@ describe("project runtime store", () => {
     });
   });
 
+  it("deletes a book together with its jobs and report records", async () => {
+    const store = createFileProjectRuntimeStore({ projectRoot: tempRoot });
+    const { book, upload } = createBookRecord();
+    const report: ReportAsset = {
+      id: "report-1",
+      bookId: book.id,
+      fileName: "丹药分析.md",
+      displayName: "丹药分析",
+      reportKind: "template-output",
+      relativePath: "assets/books/book-1/reports/丹药分析.md",
+      byteSize: 128,
+      createdAt: fixedNow,
+      updatedAt: fixedNow
+    };
+
+    await store.saveUploadedBook({ book, upload });
+    await store.saveJob(createRunningJob());
+    await store.saveReport({ report, path: path.join(tempRoot, report.relativePath) });
+
+    await store.deleteBook(book.id);
+
+    await expect(store.load()).resolves.toEqual({
+      schemaVersion: 1,
+      books: [],
+      jobs: [],
+      reports: [],
+      reportPathById: {}
+    });
+  });
+
   it("recovers unregistered physical reports with stable collision-safe ids", async () => {
     const { book, upload } = createBookRecord();
     const initialStore = createFileProjectRuntimeStore({ projectRoot: tempRoot });

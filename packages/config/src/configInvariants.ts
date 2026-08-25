@@ -13,6 +13,7 @@ import type {
   QuantityPolicyDefaults,
   ReportPathPolicyMode,
   TaskAction,
+  TemplateBatchSchedulingStrategy,
   TemplateGroupFallbackStrategy
 } from "./schema";
 import {
@@ -80,6 +81,11 @@ const ALLOWED_TEMPLATE_GROUP_FALLBACK_STRATEGIES = new Set<TemplateGroupFallback
   "one-template-per-group",
   "by-output-file"
 ]);
+const ALLOWED_TEMPLATE_BATCH_SCHEDULING_STRATEGIES =
+  new Set<TemplateBatchSchedulingStrategy>([
+    "batch_affinity",
+    "least_served_round_robin"
+  ]);
 const ALLOWED_COVERAGE_INDEX_CORRUPTION_STRATEGIES = new Set<CoverageIndexCorruptionStrategy>([
   "fail",
   "conservative-rerun"
@@ -1131,6 +1137,11 @@ function assertTemplateBatchConcurrencyDefaults(config: NovelExtractorConfig): v
     "template batch successful windows per concurrency increase"
   );
   assertPositiveInteger(defaults.increaseStep, "template batch concurrency increase step");
+  assertAllowedValue(
+    String(defaults.schedulingStrategy),
+    ALLOWED_TEMPLATE_BATCH_SCHEDULING_STRATEGIES,
+    "template batch scheduling strategy"
+  );
 
   if (defaults.initialConcurrency > defaults.maxConcurrency) {
     throw new ConfigInvariantError(

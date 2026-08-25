@@ -1,5 +1,13 @@
 import type { TemplateBatchConcurrencyDefaults } from "@novel-extractor/config";
 
+type AdaptiveConcurrencyDefaults = Pick<
+  TemplateBatchConcurrencyDefaults,
+  | "initialConcurrency"
+  | "maxConcurrency"
+  | "successfulWindowsPerIncrease"
+  | "increaseStep"
+>;
+
 export interface AdaptiveConcurrencySnapshot {
   currentConcurrency: number;
   maxConcurrency: number;
@@ -14,7 +22,7 @@ export interface AdaptiveConcurrencyRamp {
 }
 
 export function createAdaptiveConcurrencyRamp(
-  defaults: TemplateBatchConcurrencyDefaults
+  defaults: AdaptiveConcurrencyDefaults
 ): AdaptiveConcurrencyRamp {
   let currentConcurrency = defaults.initialConcurrency;
   let successfulWindowsSinceIncrease = 0;

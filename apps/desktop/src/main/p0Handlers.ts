@@ -71,6 +71,7 @@ type P0Handlers = Pick<
   | "project:list"
   | "books:uploadTxt"
   | "books:listReports"
+  | "books:delete"
   | "books:deleteReports"
   | "projectRuntime:get"
   | "templates:list"
@@ -2534,6 +2535,29 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
     return nextJob;
   }
 
+  async function deleteJobById(jobId: string): Promise<boolean> {
+    if (jobScheduler.isRunning(jobId) && !activeWindowRuntimes.has(jobId)) {
+      throw new Error("运行中的任务正在初始化删除控制，请稍后再试。");
+    }
+    failureRetryScheduler.cancel(jobId);
+    pendingAutoRetryRunLogsByJobId.delete(jobId);
+    jobScheduler.remove(jobId);
+    const runtime = activeWindowRuntimes.get(jobId);
+    if (runtime) {
+      const result = await runtime.deleteJob(jobId);
+      if (!result.ok && result.error.code !== "job_not_found") {
+        throw new Error(formatRuntimeControlFailure("删除", result.error));
+      }
+    }
+    const job = jobsById.get(jobId);
+    jobsById.delete(jobId);
+    if (job) {
+      await deletePersistedJob(job);
+      return true;
+    }
+    return false;
+  }
+
   async function deleteAllBookReports(bookId: string): Promise<{
     deletedReportCount: number;
     deletedFileCount: number;
@@ -2577,6 +2601,35 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
       deletedReportCount,
       deletedFileCount: artifactResult.deletedFileCount
     };
+  }
+
+  async function deleteBook(bookId: string): Promise<{
+    deletedJobCount: number;
+    deletedReportCount: number;
+  }> {
+    const book = requireBook(bookId);
+    const project = await ensureProject(book.projectId);
+    const bookJobIds = [...jobsById.values()]
+      .filter((job) => job.bookId === bookId)
+      .map((job) => job.id);
+    let deletedJobCount = 0;
+    for (const jobId of bookJobIds) {
+      if (await deleteJobById(jobId)) {
+        deletedJobCount += 1;
+      }
+    }
+
+    const { deletedReportCount } = await deleteAllBookReports(bookId);
+    const booksRoot = path.resolve(project.rootPath, "assets", "books");
+    const bookAssetRoot = path.resolve(booksRoot, bookId);
+    if (path.dirname(bookAssetRoot) !== booksRoot) {
+      throw new Error(`Invalid book asset path: ${bookId}`);
+    }
+    await fs.rm(bookAssetRoot, { recursive: true, force: true });
+    await getProjectRuntimeStore(project).deleteBook(bookId);
+    booksById.delete(bookId);
+
+    return { deletedJobCount, deletedReportCount };
   }
 
   return {
@@ -2628,6 +2681,12 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
         .filter((report) => report.bookId === input.bookId)
         .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
         .map(toReportDto),
+    "books:delete": async (input) => {
+      if (!input.confirm) {
+        throw new Error("Delete confirmation is required");
+      }
+      return deleteBook(input.bookId);
+    },
     "books:deleteReports": async (input) => {
       if (!input.confirm) {
         throw new Error("Delete confirmation is required");
@@ -2790,22 +2849,7 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
       if (!input.confirm) {
         throw new Error("Delete confirmation is required");
       }
-      const jobId = input.jobId;
-      failureRetryScheduler.cancel(jobId);
-      pendingAutoRetryRunLogsByJobId.delete(jobId);
-      jobScheduler.remove(jobId);
-      const runtime = activeWindowRuntimes.get(jobId);
-      if (runtime) {
-        const result = await runtime.deleteJob(jobId);
-        if (!result.ok && result.error.code !== "job_not_found") {
-          throw new Error(formatRuntimeControlFailure("删除", result.error));
-        }
-      }
-      const job = jobsById.get(jobId);
-      jobsById.delete(jobId);
-      if (job) {
-        await deletePersistedJob(job);
-      }
+      await deleteJobById(input.jobId);
     },
     "jobs:readLog": async (input) => {
       const job = requireJob(input.jobId);

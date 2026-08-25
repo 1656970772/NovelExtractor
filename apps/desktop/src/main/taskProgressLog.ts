@@ -515,6 +515,20 @@ function summarizeBatchResult(value: unknown): string {
   return `完成窗口 ${windowText}：写入 ${writtenCount} 个报告，标记 ${noUpdateCount} 个无新增`;
 }
 
+function summarizeCandidateScopeAdmission(value: unknown): string {
+  const windowText = stringField(value, "窗口") ?? "?/?";
+  const template =
+    stringField(value, "模板") ?? stringField(value, "报告文件") ?? "未知模板";
+  const extractedCount = numberField(value, "提取候选数") ?? 0;
+  const acceptedCount = numberField(value, "准入通过数") ?? 0;
+  const rejectedCount = numberField(value, "越界拒绝数") ?? 0;
+  const uncertainCount = numberField(value, "不确定数") ?? 0;
+  const pendingCount = numberField(value, "待审核数") ?? 0;
+  const skippedCount = numberField(value, "敏感跳过数") ?? 0;
+
+  return `候选准入：窗口 ${windowText}，${template}；提取 ${extractedCount}，通过 ${acceptedCount}，越界拒绝 ${rejectedCount}，不确定 ${uncertainCount}，待审核 ${pendingCount}，敏感跳过 ${skippedCount}`;
+}
+
 function summarizeCoverageUpdate(value: unknown): string {
   const windowText = stringField(value, "窗口") ?? stringField(value, "批次") ?? "?/?";
   return `更新覆盖索引：窗口 ${windowText} 已记录`;
@@ -787,6 +801,8 @@ export function summarizeTaskLogEntry(entry: TaskProgressLogEntry): string {
     message = summarizeRetry(entry.value);
   } else if (firstTag === "上下文" && secondTag === "批次结果") {
     message = summarizeBatchResult(entry.value);
+  } else if (firstTag === "上下文" && secondTag === "候选模板准入统计") {
+    message = summarizeCandidateScopeAdmission(entry.value);
   } else if (firstTag === "上下文" && secondTag === "覆盖索引更新") {
     message = summarizeCoverageUpdate(entry.value);
   } else if (firstTag === "上下文" && secondTag === "报告卡索引变更") {

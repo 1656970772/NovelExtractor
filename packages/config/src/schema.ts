@@ -366,11 +366,16 @@ export interface JobFailureRetryDefaults {
   nonAutoRetryableFailureCodes: string[];
 }
 
+export type TemplateBatchSchedulingStrategy =
+  | "batch_affinity"
+  | "least_served_round_robin";
+
 export interface TemplateBatchConcurrencyDefaults {
   initialConcurrency: number;
   maxConcurrency: number;
   successfulWindowsPerIncrease: number;
   increaseStep: number;
+  schedulingStrategy: TemplateBatchSchedulingStrategy;
 }
 
 export interface MiniMaxTokenPlanWaitDefaults {
