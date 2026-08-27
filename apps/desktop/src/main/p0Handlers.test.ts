@@ -2464,6 +2464,123 @@ describe("P0 desktop IPC handlers", () => {
     }
   });
 
+  it("writes canonical global template snapshots and migrates legacy undefined-field hashes", async () => {
+    let createdJobId = "";
+    const mockServer = await startMockOpenAiServer({
+      expectedApiKey: "sk-global-template-snapshot",
+      respond: () => ({
+        body: createChatCompletionResponse({ content: "NO_UPDATE" })
+      })
+    });
+    const contract = createIpcContract();
+    const { credentialStore, apiKeyRef } = createCredentialFixture("sk-global-template-snapshot");
+    const handlers = createHandlers({
+      credentialStore,
+      providerStore: createProviderStore(
+        createProviderConfig({
+          apiKeyRef,
+          baseUrl: mockServer.baseUrl
+        })
+      )
+    });
+    const legacyStableJson = (value: unknown): string => {
+      if (Array.isArray(value)) {
+        return `[${value.map(legacyStableJson).join(",")}]`;
+      }
+      if (value && typeof value === "object") {
+        return `{${Object.entries(value)
+          .sort(([left], [right]) => left.localeCompare(right))
+          .map(([key, item]) => `${JSON.stringify(key)}:${legacyStableJson(item)}`)
+          .join(",")}}`;
+      }
+      return JSON.stringify(value) as string;
+    };
+
+    try {
+      const book = await contract.invoke(handlers, "books:uploadTxt", {
+        projectId: "project-a",
+        filePath: utf8FixturePath,
+        displayName: "全局模板快照验证.txt"
+      });
+      const template = await contract.invoke(handlers, "templates:save", {
+        projectId: "project-a",
+        scope: "global",
+        name: "全局冻结模板",
+        fileName: "全局冻结.md",
+        body: "# 全局冻结模板\nGLOBAL_FROZEN_TEMPLATE"
+      });
+      expect(Object.hasOwn(template, "projectId")).toBe(false);
+
+      const job = await contract.invoke(handlers, "jobs:create", {
+        bookId: book.bookId,
+        templateIds: [template.id],
+        providerConfigId: "provider-1",
+        modelId: "mock-model",
+        singleRunChapterCount: 2,
+        extractionChapterCount: 2,
+        overlapChapterCount: 1,
+        templateBatchSize: 1,
+        skipAlreadyExtracted: true
+      });
+      createdJobId = job.id;
+      await startJobAndWaitForTerminal(contract, handlers, job.id);
+
+      const snapshotPath = path.join(
+        tempRoot,
+        "projects",
+        "project-a",
+        "runs",
+        job.id,
+        "rules",
+        "templates.snapshot.json"
+      );
+      const snapshot = JSON.parse(await fs.readFile(snapshotPath, "utf8")) as {
+        version: number;
+        promptContractVersion: string;
+        templateContentHashes: Record<string, string>;
+        templates: Array<Record<string, unknown>>;
+        snapshotHash: string;
+      };
+      expect(Object.hasOwn(snapshot.templates[0]!, "projectId")).toBe(false);
+
+      const legacyIdentity = {
+        promptContractVersion: snapshot.promptContractVersion,
+        templateContentHashes: snapshot.templateContentHashes,
+        templates: snapshot.templates.map((item, index) =>
+          index === 0 ? { ...item, projectId: undefined } : item
+        )
+      };
+      const legacySnapshotHash = createHash("sha256")
+        .update(legacyStableJson(legacyIdentity))
+        .digest("hex");
+      expect(snapshot.snapshotHash).not.toBe(legacySnapshotHash);
+
+      await fs.writeFile(
+        snapshotPath,
+        `${JSON.stringify({ ...snapshot, snapshotHash: legacySnapshotHash }, null, 2)}\n`,
+        "utf8"
+      );
+      await fs.rm(path.join(tempRoot, "projects", "project-a", "runs", job.id, "intermediate"), {
+        recursive: true,
+        force: true
+      });
+
+      await contract.invoke(handlers, "jobs:restart", { jobId: job.id });
+      const restarted = await waitForJobTerminal(contract, handlers, job.id);
+      expect(restarted.status).toBe("completed");
+      const migratedSnapshot = JSON.parse(await fs.readFile(snapshotPath, "utf8")) as {
+        snapshotHash: string;
+      };
+      expect(migratedSnapshot.snapshotHash).not.toBe(legacySnapshotHash);
+      expect(mockServer.requests).toHaveLength(2);
+    } finally {
+      if (createdJobId) {
+        await contract.invoke(handlers, "jobs:delete", { jobId: createdJobId, confirm: true }).catch(() => undefined);
+      }
+      await mockServer.close();
+    }
+  }, 20_000);
+
   it("restores from the exact frozen template and fails closed when a v2 sidecar is missing", async () => {
     let createdJobId = "";
     const frozenTemplateBody = "# 冻结模板\nFROZEN_TEMPLATE_BODY_ONLY\n末尾空白保留  ";
@@ -4969,11 +5086,11 @@ describe("P0 desktop IPC handlers", () => {
 
     expect(globalTemplate).toMatchObject({
       scope: "global",
-      projectId: undefined,
       name: "世界观模板",
       fileName: "world.md",
       body: "# 世界观\n记录势力、地名与修炼体系。"
     });
+    expect(Object.hasOwn(globalTemplate, "projectId")).toBe(false);
     expect(projectTemplate).toMatchObject({
       scope: "project",
       projectId: "project-a",

@@ -1182,6 +1182,24 @@ function modelCandidateKey(candidate: ModelFallbackCandidate): string {
   return `${candidate.providerConfigId}/${candidate.modelId}`;
 }
 
+function stagedSensitiveRecoveryScopeKey(manifest: StagedContextManifest): string {
+  return JSON.stringify({
+    stage: manifest.stage,
+    promptKind: manifest.promptKind,
+    windowId: manifest.windowId,
+    templateId: manifest.templateId,
+    candidateId: manifest.candidateId,
+    scopeReviewAttempt: manifest.scopeReviewAttempt,
+    mergeMode: manifest.mergeMode,
+    batchId: manifest.batchId,
+    batchOrdinal: manifest.batchOrdinal,
+    includedArtifacts: (manifest.includedArtifacts ?? []).map((artifact) => [
+      artifact.name,
+      artifact.hash
+    ])
+  });
+}
+
 function createStagedRetryModelFallback(
   chatClient: RuntimeChatClient
 ): NonNullable<StagedCardPipelineInput["retryModelFallback"]> {
@@ -1906,6 +1924,18 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
       return true;
     }
 
+    async function restoreInitialModelCandidate(reason: string): Promise<boolean> {
+      activeAvailabilitySession = undefined;
+      activeSensitiveRecoveryManifest = undefined;
+      sensitiveRecoveryCause = undefined;
+      fallbackPlan.reset();
+      const switched = await applyCandidateSwitch(initialCandidate, reason);
+      if (!switched) {
+        client = createClientForCandidate(currentCandidate);
+      }
+      return switched;
+    }
+
     async function appendSkippedCandidateLog(
       candidate: ModelFallbackCandidate,
       reason: "credential_unavailable" | "known_quota_blocked" | "context_budget_exceeded",
@@ -2000,11 +2030,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         return switched;
       },
       async restoreInitialCandidate(reason) {
-        activeAvailabilitySession = undefined;
-        activeSensitiveRecoveryManifest = undefined;
-        sensitiveRecoveryCause = undefined;
-        fallbackPlan.reset();
-        return applyCandidateSwitch(initialCandidate, reason);
+        return restoreInitialModelCandidate(reason);
       },
       createFallbackSession() {
         const state: FallbackSessionState = activeAvailabilitySession ?? {
@@ -2037,6 +2063,13 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         );
       },
       async chatCompletion(chatInput) {
+        if (
+          activeSensitiveRecoveryManifest !== undefined &&
+          stagedSensitiveRecoveryScopeKey(activeSensitiveRecoveryManifest) !==
+            stagedSensitiveRecoveryScopeKey(chatInput.manifest)
+        ) {
+          await restoreInitialModelCandidate("sensitive_request_scope_ended");
+        }
         let switchCount = 0;
         const callFallbackState: FallbackSessionState =
           activeAvailabilitySession ?? {

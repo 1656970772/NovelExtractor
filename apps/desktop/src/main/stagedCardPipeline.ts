@@ -4544,6 +4544,9 @@ async function skipSensitiveCandidate(
       { cause: error }
     );
   }
+  if (current.status === "skipped_sensitive") {
+    return state;
+  }
   if (candidateHasCommittedFieldBatch(current)) {
     throw new StagedSensitiveInputBlockedError(
       "STAGED_SENSITIVE_INPUT_BLOCKED",

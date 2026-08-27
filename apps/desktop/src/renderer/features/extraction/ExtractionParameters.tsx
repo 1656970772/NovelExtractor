@@ -4,7 +4,11 @@ import {
   AUTO_PROVIDER_OPTION_ID,
   type ExtractionProviderOption
 } from "../providers/providerViewModel";
-import type { ExtractionFormState, ExtractionBook } from "./extractionViewModel";
+import {
+  selectExtractionBook,
+  type ExtractionFormState,
+  type ExtractionBook
+} from "./extractionViewModel";
 
 export type CreateJobState = "idle" | "creating" | "error";
 
@@ -94,7 +98,9 @@ export function ExtractionParameters({
             <select
               disabled={books.length === 0 || isCreating}
               onChange={(event) => {
-                onFormChange({ ...formState, bookId: event.currentTarget.value });
+                onFormChange(
+                  selectExtractionBook(formState, books, event.currentTarget.value)
+                );
               }}
               value={formState.bookId}
             >

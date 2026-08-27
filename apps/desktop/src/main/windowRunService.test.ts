@@ -395,6 +395,130 @@ describe("window run coverage context", () => {
     });
   }, 20000);
 
+  it("clears sensitive recovery before processing the next candidate artifact", async () => {
+    const projectRoot = await fs.mkdtemp(
+      path.join(os.tmpdir(), "novel-extractor-sensitive-candidate-scope-")
+    );
+    scratchDirs.push(projectRoot);
+    await writeSingleWindowText(projectRoot);
+    const credentialStore = createMemoryCredentialStore({ idFactory: () => "api-key-1" });
+    const primaryKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "primary-provider",
+      apiKey: "sk-primary"
+    });
+    const fallbackKeyRef = credentialStore.saveApiKey({
+      providerConfigId: "fallback-provider",
+      apiKey: "sk-fallback"
+    });
+    const requestBodies: Record<string, unknown>[] = [];
+    const append = vi.fn(async () => {});
+    const onModelCandidateChanged = vi.fn();
+    const fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      requestBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      if (requestBodies.length === 1) {
+        return createSensitiveInputResponse();
+      }
+      return new Response(JSON.stringify(createChatCompletionResponse({ content: "{}" })), {
+        headers: { "Content-Type": "application/json" },
+        status: 200
+      });
+    });
+    const service = createWindowRunService({
+      clock: { now: () => "2026-08-27T00:00:00.000Z" },
+      credentialStore,
+      fetch,
+      findExistingReport: () => undefined,
+      idGenerator: { createId: (prefix: string) => `${prefix}-1` },
+      onModelCandidateChanged,
+      onRuntimeState: async () => {},
+      providerStore: createProviderStore([
+        createProviderConfig(primaryKeyRef, {
+          id: "primary-provider",
+          baseUrl: "https://primary.local/v1",
+          modelId: "primary-model",
+          displayName: "Primary"
+        }),
+        createProviderConfig(fallbackKeyRef, {
+          id: "fallback-provider",
+          baseUrl: "https://fallback.local/v1",
+          modelId: "fallback-model",
+          displayName: "Fallback"
+        })
+      ]),
+      registerReport: () => {},
+      taskLogger: { append, setSecrets: vi.fn() } as any,
+      runStagedCardPipeline: async (input) => {
+        const completeScopeReview = async (candidateId: string) =>
+          input.model.complete({
+            stage: "scope_review",
+            context: {
+              messages: [{ role: "user", content: candidateId }],
+              toolNames: [],
+              manifest: {
+                stage: "scope_review",
+                promptKind: "scope_review",
+                windowId: "1",
+                templateId: "template-1",
+                candidateId,
+                scopeReviewAttempt: 1,
+                includedArtifacts: [
+                  { name: "candidate", hash: candidateId, charCount: candidateId.length }
+                ],
+                containsRawNovelText: false,
+                enabledTools: [],
+                inputChars: candidateId.length,
+                estimatedOutputChars: 10,
+                interactionChars: candidateId.length + 10,
+                budgetChars: 10_000
+              }
+            },
+            toolNames: [],
+            toolChoice: "none"
+          });
+
+        await completeScopeReview("candidate-0003");
+        expect(input.retryModelFallback?.sensitiveRecoveryManifest?.()).toMatchObject({
+          candidateId: "candidate-0003"
+        });
+        await completeScopeReview("candidate-0004");
+        expect(input.retryModelFallback?.sensitiveRecoveryManifest?.()).toBeUndefined();
+        return {
+          status: "completed",
+          coverageOutcome: "no_update",
+          reportIndexConsistent: true
+        };
+      }
+    });
+
+    const result = await service.runJobWindows({
+      artifacts: createWindowArtifacts({
+        projectRoot,
+        templates: [createTemplate({ id: "template-1", name: "人物", fileName: "人物.md" })]
+      }),
+      job: createWindowRunJob({
+        modelId: "primary-model",
+        modelSelectionMode: "explicit",
+        providerConfigId: "primary-provider",
+        templateIds: ["template-1"]
+      })
+    });
+
+    expect(result.ok).toBe(true);
+    expect(requestBodies.map((body) => body.model)).toEqual([
+      "primary-model",
+      "fallback-model",
+      "primary-model"
+    ]);
+    expect(onModelCandidateChanged.mock.calls.map(([event]) => event.candidate.modelId)).toEqual([
+      "fallback-model",
+      "primary-model"
+    ]);
+    expect(append).toHaveBeenCalledWith(
+      ["上下文", "模型切换"],
+      expect.objectContaining({ 原因: "sensitive_request_scope_ended" })
+    );
+  }, 20_000);
+
   it("always switches to a new model for sensitive input in explicit mode", async () => {
     const projectRoot = await fs.mkdtemp(
       path.join(os.tmpdir(), "novel-extractor-sensitive-model-switch-disabled-")

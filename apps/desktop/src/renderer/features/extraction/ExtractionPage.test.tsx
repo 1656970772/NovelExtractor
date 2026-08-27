@@ -170,7 +170,35 @@ describe("ExtractionPage", () => {
     expect(within(modelGroup).getByLabelText("模型服务")).toBeEnabled();
   });
 
-  it("accepts txt and markdown uploads and shows uploaded book metadata", async () => {
+  it("defaults the extraction window to the selected book chapter count", async () => {
+    const user = userEvent.setup();
+    const secondBook = {
+      ...uploadedBookForTest,
+      id: "book-2",
+      displayName: "第二本小说",
+      fileName: "第二本小说.txt",
+      chapterCount: 18
+    };
+
+    render(
+      <ExtractionPage
+        providerOptions={providerOptionsForTest}
+        books={[uploadedBookForTest, secondBook]}
+        jobs={[]}
+        state="ready"
+      />
+    );
+
+    const extractionWindow = screen.getByRole("spinbutton", { name: "提取章节窗口" });
+
+    expect(extractionWindow).toHaveValue(uploadedBookForTest.chapterCount);
+
+    await user.selectOptions(screen.getByLabelText("书籍"), secondBook.id);
+
+    expect(extractionWindow).toHaveValue(secondBook.chapterCount);
+  });
+
+  it("accepts txt and markdown uploads and shows only uploaded novel names", async () => {
     const user = userEvent.setup();
     const onUploadTxt = vi.fn().mockResolvedValue(undefined);
     const { rerender } = render(
@@ -212,10 +240,13 @@ describe("ExtractionPage", () => {
       />
     );
 
-    expect(screen.getByText("凡人修仙传.txt")).toBeInTheDocument();
-    expect(screen.getByText("2 KB")).toBeInTheDocument();
-    expect(screen.getByText("utf-8")).toBeInTheDocument();
-    expect(screen.getByText("章节数 3")).toBeInTheDocument();
+    const novelUploadPanel = screen.getByRole("region", { name: "上传小说" });
+
+    expect(within(novelUploadPanel).getByText("凡人修仙传")).toBeInTheDocument();
+    expect(screen.queryByText("凡人修仙传.txt")).not.toBeInTheDocument();
+    expect(screen.queryByText("2 KB")).not.toBeInTheDocument();
+    expect(screen.queryByText("utf-8")).not.toBeInTheDocument();
+    expect(screen.queryByText("章节数 3")).not.toBeInTheDocument();
   });
 
   it("rejects unsupported source files before sending upload request", async () => {

@@ -131,6 +131,13 @@ function firstBookId(books: readonly (ExtractionBook | BookUploadResultDto)[]): 
   return books[0] ? getBookId(books[0]) : "";
 }
 
+function getBookChapterCount(
+  books: readonly (ExtractionBook | BookUploadResultDto)[],
+  bookId: string
+): number | undefined {
+  return books.find((book) => getBookId(book) === bookId)?.chapterCount;
+}
+
 function isProviderOption(option: ExtractionProviderOption): option is ProviderOption {
   return option.kind === "provider";
 }
@@ -196,16 +203,31 @@ export function createExtractionFormState({
   const modelSelection = createAutoModelSelection(providerOptions);
   const templateBatchSize =
     getDefaultConfig().extractionRuleDefaults.templateBatching.maxTemplatesPerCall;
+  const bookId = firstBookId(books);
 
   return {
-    bookId: firstBookId(books),
+    bookId,
     templateIds: getInitialTemplateIds(templates, selectedTemplateIds),
     ...modelSelection,
     singleRunChapterCount: defaults.singleRunChapterCount,
-    extractionChapterCount: defaults.extractionChapterCount,
+    extractionChapterCount:
+      getBookChapterCount(books, bookId) ?? defaults.extractionChapterCount,
     overlapChapterCount: defaults.overlapChapterCount,
     templateBatchSize,
     skipAlreadyExtracted: true
+  };
+}
+
+export function selectExtractionBook(
+  state: ExtractionFormState,
+  books: readonly (ExtractionBook | BookUploadResultDto)[],
+  bookId: string
+): ExtractionFormState {
+  return {
+    ...state,
+    bookId,
+    extractionChapterCount:
+      getBookChapterCount(books, bookId) ?? state.extractionChapterCount
   };
 }
 
@@ -219,6 +241,7 @@ export function reconcileExtractionFormState(
   }: ExtractionFormStateInput
 ): ExtractionFormState {
   const bookIds = new Set(books.map(getBookId));
+  const bookId = bookIds.has(state.bookId) ? state.bookId : firstBookId(books);
   const modelSelection = reconcileModelSelection(state, providerOptions);
   const templateIds = new Set(getTemplateIds(templates));
   const nextTemplateIds = selectedTemplateIds
@@ -227,7 +250,11 @@ export function reconcileExtractionFormState(
 
   return {
     ...state,
-    bookId: bookIds.has(state.bookId) ? state.bookId : firstBookId(books),
+    bookId,
+    extractionChapterCount:
+      bookId !== state.bookId
+        ? getBookChapterCount(books, bookId) ?? state.extractionChapterCount
+        : state.extractionChapterCount,
     ...modelSelection,
     templateIds: selectedTemplateIds
       ? nextTemplateIds
@@ -296,16 +323,6 @@ export function buildCreateJobDto(
     templateBatchSize,
     skipAlreadyExtracted: state.skipAlreadyExtracted
   };
-}
-
-export function formatByteSize(byteSize: number): string {
-  if (byteSize < 1024) {
-    return `${byteSize} B`;
-  }
-
-  const kilobytes = byteSize / 1024;
-  const rounded = Number.isInteger(kilobytes) ? kilobytes.toString() : kilobytes.toFixed(1);
-  return `${rounded} KB`;
 }
 
 export function mapUploadResultToBook(result: BookUploadResultDto): ExtractionBook {

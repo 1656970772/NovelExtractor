@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { ChangeEvent, DragEvent } from "react";
-import { formatByteSize, type ExtractionBook } from "./extractionViewModel";
+import type { ExtractionBook } from "./extractionViewModel";
 
 const NOVEL_FILE_ACCEPT = ".txt,.md,text/plain,text/markdown";
 const SUPPORTED_NOVEL_FILE_EXTENSIONS = [".txt", ".md"] as const;
@@ -98,9 +98,6 @@ export function UploadNovelPanel({
         role="button"
         tabIndex={0}
       >
-        <span className="novel-upload__icon" aria-hidden="true">
-          TXT
-        </span>
         <span className="novel-upload__copy">
           <strong>拖拽小说原文</strong>
           <span>支持 .txt / .md，单次上传一本</span>
@@ -128,25 +125,10 @@ export function UploadNovelPanel({
       {books.length === 0 ? (
         <p className="empty-text">暂无书籍可提取</p>
       ) : (
-        <ul className="entity-list">
+        <ul className="entity-list novel-book-list">
           {books.map((book) => (
-            <li className="entity-row entity-row--metadata" key={book.id}>
-              <strong>{book.fileName}</strong>
-              <span>{book.displayName}</span>
-              <dl className="metadata-grid">
-                <div>
-                  <dt>大小</dt>
-                  <dd>{formatByteSize(book.byteSize)}</dd>
-                </div>
-                <div>
-                  <dt>编码</dt>
-                  <dd>{book.encoding}</dd>
-                </div>
-                <div>
-                  <dt>章节</dt>
-                  <dd>章节数 {book.chapterCount}</dd>
-                </div>
-              </dl>
+            <li className="entity-row novel-book-list__item" key={book.id}>
+              <strong title={book.displayName}>{book.displayName}</strong>
             </li>
           ))}
         </ul>

@@ -215,17 +215,27 @@ function deriveSimpleLogFilePath(logFilePath: string): string {
 
 function stableJson(value: unknown): string {
   if (Array.isArray(value)) {
-    return `[${value.map(stableJson).join(",")}]`;
+    return `[${value
+      .map((item) =>
+        item === undefined || typeof item === "function" || typeof item === "symbol"
+          ? "null"
+          : stableJson(item)
+      )
+      .join(",")}]`;
   }
 
   if (value && typeof value === "object") {
     return `{${Object.entries(value)
+      .filter(
+        ([, item]) =>
+          item !== undefined && typeof item !== "function" && typeof item !== "symbol"
+      )
       .sort(([left], [right]) => left.localeCompare(right))
       .map(([key, item]) => `${JSON.stringify(key)}:${stableJson(item)}`)
       .join(",")}}`;
   }
 
-  return JSON.stringify(value);
+  return JSON.stringify(value) ?? "null";
 }
 
 function assertSupportedTemplateFile(fileName: string): void {
@@ -285,11 +295,16 @@ function toFrozenTemplateSnapshotDocument(input: {
   )}\n`;
 }
 
+interface ParsedFrozenTemplateSnapshot {
+  templates: TemplateDto[];
+  requiresCanonicalRewrite: boolean;
+}
+
 function parseFrozenTemplateSnapshotDocument(input: {
   content: string;
   expectedTemplateIds: readonly string[];
   expectedPromptContractVersion: StagedPromptContractVersion;
-}): TemplateDto[] {
+}): ParsedFrozenTemplateSnapshot {
   let parsed: unknown;
   try {
     parsed = JSON.parse(input.content) as unknown;
@@ -317,7 +332,8 @@ function parseFrozenTemplateSnapshotDocument(input: {
     typeof document.templateContentHashes !== "object" ||
     Array.isArray(document.templateContentHashes) ||
     !Array.isArray(document.templates) ||
-    typeof document.snapshotHash !== "string"
+    typeof document.snapshotHash !== "string" ||
+    !/^[a-f0-9]{64}$/iu.test(document.snapshotHash)
   ) {
     throw new Error("运行级模板快照格式无效：版本或模板列表不匹配");
   }
@@ -341,6 +357,9 @@ function parseFrozenTemplateSnapshotDocument(input: {
     if (candidate.scope === "project" && typeof candidate.projectId !== "string") {
       throw new Error(`运行级模板快照格式无效：第 ${index + 1} 个项目模板缺少项目 ID`);
     }
+    if (candidate.scope === "global" && candidate.projectId !== undefined) {
+      throw new Error(`运行级模板快照格式无效：第 ${index + 1} 个全局模板包含项目 ID`);
+    }
     return candidate as TemplateDto;
   });
 
@@ -359,13 +378,13 @@ function parseFrozenTemplateSnapshotDocument(input: {
     promptContractVersion: input.expectedPromptContractVersion,
     templates: orderedTemplates
   });
-  if (
-    stableJson(document.templateContentHashes) !== stableJson(identity.templateContentHashes) ||
-    document.snapshotHash !== sha256(stableJson(identity))
-  ) {
+  if (stableJson(document.templateContentHashes) !== stableJson(identity.templateContentHashes)) {
     throw new Error("运行级模板快照格式无效：模板正文 Hash 不匹配");
   }
-  return orderedTemplates;
+  return {
+    templates: orderedTemplates,
+    requiresCanonicalRewrite: document.snapshotHash !== sha256(stableJson(identity))
+  };
 }
 
 function parseLegacyTemplatesFromRulesSnapshot(input: {
@@ -451,7 +470,7 @@ async function readFrozenTemplatesSnapshot(input: {
   absolutePath: string;
   expectedTemplateIds: readonly string[];
   expectedPromptContractVersion: StagedPromptContractVersion;
-}): Promise<TemplateDto[] | undefined> {
+}): Promise<ParsedFrozenTemplateSnapshot | undefined> {
   try {
     const content = await fs.readFile(input.absolutePath, "utf8");
     return parseFrozenTemplateSnapshotDocument({
@@ -1546,15 +1565,16 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
       }
     }
 
-    const exactFrozenTemplates = await readFrozenTemplatesSnapshot({
+    const frozenTemplateSnapshot = await readFrozenTemplatesSnapshot({
       absolutePath: templateSnapshotAbsolutePath,
       expectedTemplateIds: job.input.templateIds,
       expectedPromptContractVersion: job.promptContractVersion
     });
     let templates: TemplateDto[];
     let replaceCorruptedRulesSnapshot = false;
-    if (exactFrozenTemplates) {
-      templates = exactFrozenTemplates;
+    if (frozenTemplateSnapshot) {
+      templates = frozenTemplateSnapshot.templates;
+      let rulesSnapshotMatches = false;
       if (snapshotRules !== undefined) {
         try {
           assertRulesSnapshotMatchesFrozenTemplates({
@@ -1563,10 +1583,23 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
             snapshotCreatedAt: job.createdAt,
             templates
           });
+          rulesSnapshotMatches = true;
         } catch {
           snapshotRules = undefined;
           replaceCorruptedRulesSnapshot = true;
         }
+      }
+      if (frozenTemplateSnapshot.requiresCanonicalRewrite) {
+        if (!rulesSnapshotMatches) {
+          throw new Error(
+            "运行级模板快照整体 Hash 不匹配，且规则快照无法交叉验证，拒绝有损恢复"
+          );
+        }
+        await writeFrozenTemplatesSnapshot({
+          absolutePath: templateSnapshotAbsolutePath,
+          promptContractVersion: job.promptContractVersion,
+          templates
+        });
       }
     } else if (snapshotRules !== undefined) {
       if (job.promptContractVersion === "staged-prompt-v2") {
@@ -2709,7 +2742,7 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
       const savedTemplate: TemplateDto = {
         id: existingTemplate?.id ?? createUniqueTemplateId(usedTemplateIds),
         scope: input.scope,
-        projectId: input.scope === "project" ? input.projectId : undefined,
+        ...(input.scope === "project" ? { projectId: input.projectId } : {}),
         name: normalizeTemplateName(input.name),
         fileName: input.fileName.trim(),
         body: normalizeTemplateBody(input.body),

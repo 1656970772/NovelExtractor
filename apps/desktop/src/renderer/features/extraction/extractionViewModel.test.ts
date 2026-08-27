@@ -4,10 +4,10 @@ import type { BookUploadResultDto, JobDto } from "../../../shared/ipcTypes";
 import {
   buildCreateJobDto,
   createExtractionFormState,
-  formatByteSize,
   getNextTaskStatusForAction,
   mapJobDtoToExtractionJob,
   reconcileExtractionFormState,
+  selectExtractionBook,
   sortExtractionJobsByCreatedAtDesc
 } from "./extractionViewModel";
 import {
@@ -51,7 +51,7 @@ const providerOptions: ExtractionProviderOption[] = [
 ];
 
 describe("extractionViewModel", () => {
-  it("creates default form state from configured templates, books, models, and defaults", () => {
+  it("uses the selected book chapter count as the default extraction window", () => {
     const state = createExtractionFormState({
       books: [book],
       providerOptions,
@@ -79,7 +79,7 @@ describe("extractionViewModel", () => {
     expect(state.modelSelectionMode).toBe("auto");
     expect(state.templateIds).toEqual(["pill-analysis"]);
     expect(state.singleRunChapterCount).toBe(2);
-    expect(state.extractionChapterCount).toBe(8);
+    expect(state.extractionChapterCount).toBe(3);
     expect(state.overlapChapterCount).toBe(1);
     expect(state.templateBatchSize).toBe(
       getDefaultConfig().extractionRuleDefaults.templateBatching.maxTemplatesPerCall
@@ -87,17 +87,43 @@ describe("extractionViewModel", () => {
     expect(state.skipAlreadyExtracted).toBe(true);
   });
 
-  it("uses configured extraction parameter defaults when none are passed", () => {
+  it("uses configured extraction parameter defaults for fields without book-derived values", () => {
     const defaults = getDefaultConfig().extractionParameterDefaults;
     const defaultTemplateBatchSize =
       getDefaultConfig().extractionRuleDefaults.templateBatching.maxTemplatesPerCall;
     const state = createExtractionFormState({ books: [book], providerOptions });
 
     expect(state.singleRunChapterCount).toBe(defaults.singleRunChapterCount);
-    expect(state.extractionChapterCount).toBe(defaults.extractionChapterCount);
+    expect(state.extractionChapterCount).toBe(book.chapterCount);
     expect(state.overlapChapterCount).toBe(defaults.overlapChapterCount);
     expect(state.templateBatchSize).toBe(defaultTemplateBatchSize);
     expect(state.skipAlreadyExtracted).toBe(true);
+  });
+
+  it("updates the extraction window when selecting or automatically reconciling a book", () => {
+    const secondBook: BookUploadResultDto = {
+      ...book,
+      bookId: "book-2",
+      displayName: "第二本小说",
+      fileName: "第二本小说.txt",
+      chapterCount: 18
+    };
+    const emptyState = createExtractionFormState({ books: [], providerOptions });
+    const reconciled = reconcileExtractionFormState(emptyState, {
+      books: [book, secondBook],
+      providerOptions
+    });
+    const selected = selectExtractionBook(reconciled, [book, secondBook], secondBook.bookId);
+    const manuallyEdited = reconcileExtractionFormState(
+      { ...selected, extractionChapterCount: 7 },
+      { books: [book, secondBook], providerOptions }
+    );
+
+    expect(reconciled.bookId).toBe(book.bookId);
+    expect(reconciled.extractionChapterCount).toBe(book.chapterCount);
+    expect(selected.bookId).toBe(secondBook.bookId);
+    expect(selected.extractionChapterCount).toBe(secondBook.chapterCount);
+    expect(manuallyEdited.extractionChapterCount).toBe(7);
   });
 
   it("keeps explicit provider and repairs unavailable child models during reconcile", () => {
@@ -284,11 +310,6 @@ describe("extractionViewModel", () => {
 
     expect(equalOverlapDto.overlapChapterCount).toBe(2);
     expect(shortExtractionDto.extractionChapterCount).toBe(5);
-  });
-
-  it("formats uploaded byte size for compact metadata rows", () => {
-    expect(formatByteSize(2048)).toBe("2 KB");
-    expect(formatByteSize(1536)).toBe("1.5 KB");
   });
 
   it("maps domain job status to configured task status for the UI", () => {
