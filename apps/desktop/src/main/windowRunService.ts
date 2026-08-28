@@ -3464,6 +3464,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
       await options.taskLogger?.append(["上下文", "自适应并发"], {
         状态: "启动",
         调度策略: DEFAULT_CONFIG.templateBatchConcurrencyDefaults.schedulingStrategy,
+        最大领先窗口数: DEFAULT_CONFIG.templateBatchConcurrencyDefaults.maxLeadWindows,
         初始并发: initialConcurrencySnapshot.currentConcurrency,
         最大并发: initialConcurrencySnapshot.maxConcurrency,
         每完成窗口数增加一次:
@@ -3741,6 +3742,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
             concurrencyRamp: batchConcurrencyRamp,
             schedulingStrategy:
               DEFAULT_CONFIG.templateBatchConcurrencyDefaults.schedulingStrategy,
+            maxLeadWindows: DEFAULT_CONFIG.templateBatchConcurrencyDefaults.maxLeadWindows,
             async onConcurrencyChanged(snapshot) {
               await options.taskLogger?.append(["上下文", "自适应并发"], {
                 状态: "逐步增加",

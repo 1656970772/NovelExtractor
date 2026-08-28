@@ -113,7 +113,6 @@ export function App({ initialState = DEFAULT_STATE }: AppProps) {
     getDefaultTemplateViews().map((template) => template.id)
   );
   const [isTemplateModalOpen, setTemplateModalOpen] = useState(false);
-  const [templateModalInitialAction, setTemplateModalInitialAction] = useState<"new" | undefined>();
   const [templateSaveState, setTemplateSaveState] = useState<TemplateSaveState>("idle");
   const [templateSaveError, setTemplateSaveError] = useState<string | undefined>();
 
@@ -738,18 +737,11 @@ export function App({ initialState = DEFAULT_STATE }: AppProps) {
   }
 
   function openTemplateManager(): void {
-    setTemplateModalInitialAction(undefined);
-    setTemplateModalOpen(true);
-  }
-
-  function openNewTemplateDialog(): void {
-    setTemplateModalInitialAction("new");
     setTemplateModalOpen(true);
   }
 
   function closeTemplateManager(): void {
     setTemplateModalOpen(false);
-    setTemplateModalInitialAction(undefined);
   }
 
   if (!project) {
@@ -816,7 +808,6 @@ export function App({ initialState = DEFAULT_STATE }: AppProps) {
             projectId={project.id}
             onSaveTemplate={saveTemplate}
             onOpenProviderConfig={() => setProviderModalOpen(true)}
-            onOpenNewTemplate={openNewTemplateDialog}
             onOpenTemplateManager={openTemplateManager}
             onCreateJob={createJob}
             onDeleteJob={deleteJob}
@@ -862,7 +853,6 @@ export function App({ initialState = DEFAULT_STATE }: AppProps) {
         onSaveSettings={saveDesktopSettings}
       />
       <TemplateManagementModal
-        initialAction={templateModalInitialAction}
         open={isTemplateModalOpen}
         projectId={project.id}
         saveError={templateSaveError}

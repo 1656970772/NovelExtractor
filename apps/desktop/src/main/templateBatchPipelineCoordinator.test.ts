@@ -188,6 +188,7 @@ describe("template batch pipeline coordinator", () => {
       batches,
       windows,
       retryIntervalMs: 60000,
+      maxLeadWindows: 100,
       concurrencyRamp: createAdaptiveConcurrencyRamp({
         initialConcurrency: 1,
         maxConcurrency: 1,
@@ -283,6 +284,7 @@ describe("template batch pipeline coordinator", () => {
       batches,
       windows,
       retryIntervalMs: 60000,
+      maxLeadWindows: 100,
       sleep: vi.fn(async () => "elapsed" as const),
       async processWindow({ batch, windowIndex }) {
         const key = `${batch.batchId}:${windowIndex}`;
@@ -322,6 +324,220 @@ describe("template batch pipeline coordinator", () => {
       { batchId: "batch-0002", windowId: "window-2", completed: 41, skipped: 42, executed: 43, totalTokens: 83 }
     ]);
   });
+
+  it("blocks a fast batch at the lead bound and resumes it when the slow batch advances", async () => {
+    const boundedWindows = [
+      ...windows,
+      { windowId: "window-3" }
+    ] as const;
+    const releaseSlowWindows = boundedWindows.map(() => createDeferred<void>());
+    const fastWindowProgressed = boundedWindows.map(() => createDeferred<void>());
+    const attempts: string[] = [];
+
+    const runPromise = runTemplateBatchPipelines({
+      batches,
+      windows: boundedWindows,
+      retryIntervalMs: 60000,
+      maxLeadWindows: 0,
+      sleep: vi.fn(async () => "elapsed" as const),
+      async processWindow({ batch, windowIndex }) {
+        attempts.push(`${batch.batchId}:${windowIndex}`);
+        if (batch.batchId === "batch-0002") {
+          await releaseSlowWindows[windowIndex].promise;
+        }
+        return processResult(1, 0, 1);
+      },
+      onProgress({ batch, windowIndex }) {
+        if (batch.batchId === "batch-0001") {
+          fastWindowProgressed[windowIndex].resolve();
+        }
+      },
+      onBatchFailure: vi.fn()
+    });
+
+    await fastWindowProgressed[0].promise;
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(attempts).toEqual(["batch-0001:0", "batch-0002:0"]);
+
+    releaseSlowWindows[0].resolve();
+    await vi.waitFor(() =>
+      expect(attempts).toEqual([
+        "batch-0001:0",
+        "batch-0002:0",
+        "batch-0001:1",
+        "batch-0002:1"
+      ])
+    );
+    await fastWindowProgressed[1].promise;
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(attempts).toHaveLength(4);
+
+    releaseSlowWindows[1].resolve();
+    await vi.waitFor(() =>
+      expect(attempts).toEqual([
+        "batch-0001:0",
+        "batch-0002:0",
+        "batch-0001:1",
+        "batch-0002:1",
+        "batch-0001:2",
+        "batch-0002:2"
+      ])
+    );
+
+    releaseSlowWindows[2].resolve();
+    await runPromise;
+  });
+
+  it("rebuilds the absolute lead from covered windows and stops before exceeding the bound", async () => {
+    const restoredWindows = Array.from({ length: 5 }, (_, index) => ({
+      windowId: `window-${index + 1}`
+    }));
+    const releaseSlowFirstWindow = createDeferred<void>();
+    const coveredWindowProgressed = Array.from({ length: 3 }, () =>
+      createDeferred<void>()
+    );
+    const attempts: string[] = [];
+
+    const runPromise = runTemplateBatchPipelines({
+      batches,
+      windows: restoredWindows,
+      retryIntervalMs: 60000,
+      maxLeadWindows: 3,
+      sleep: vi.fn(async () => "elapsed" as const),
+      async processWindow({ batch, windowIndex }) {
+        attempts.push(`${batch.batchId}:${windowIndex}`);
+        if (batch.batchId === "batch-0001") {
+          return processResult(1, 1, 0, 1);
+        }
+        if (windowIndex === 0) {
+          await releaseSlowFirstWindow.promise;
+        }
+        return processResult(1, 0, 1);
+      },
+      onProgress({ batch, windowIndex }) {
+        if (batch.batchId === "batch-0001" && windowIndex < coveredWindowProgressed.length) {
+          coveredWindowProgressed[windowIndex].resolve();
+        }
+      },
+      onBatchFailure: vi.fn()
+    });
+
+    await coveredWindowProgressed[2].promise;
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(attempts).toEqual([
+      "batch-0001:0",
+      "batch-0002:0",
+      "batch-0001:1",
+      "batch-0001:2"
+    ]);
+
+    releaseSlowFirstWindow.resolve();
+    await runPromise;
+  });
+
+  it("lets the final unfinished batch run to completion with a zero lead bound", async () => {
+    const boundedWindows = [
+      ...windows,
+      { windowId: "window-3" }
+    ] as const;
+    const attempts: string[] = [];
+
+    await runTemplateBatchPipelines({
+      batches,
+      windows: boundedWindows,
+      retryIntervalMs: 60000,
+      maxLeadWindows: 0,
+      concurrencyRamp: createAdaptiveConcurrencyRamp({
+        initialConcurrency: 1,
+        maxConcurrency: 1,
+        successfulWindowsPerIncrease: 100,
+        increaseStep: 1
+      }),
+      sleep: vi.fn(async () => "elapsed" as const),
+      async processWindow({ batch, windowIndex }) {
+        attempts.push(`${batch.batchId}:${windowIndex}`);
+        return processResult(1, 0, 1);
+      },
+      onProgress: vi.fn(),
+      onBatchFailure: vi.fn()
+    });
+
+    expect(attempts).toEqual([
+      "batch-0001:0",
+      "batch-0002:0",
+      "batch-0001:1",
+      "batch-0002:1",
+      "batch-0001:2",
+      "batch-0002:2"
+    ]);
+  });
+
+  it("includes a retrying laggard in the lead baseline", async () => {
+    const sleepEntered = createDeferred<void>();
+    const retrySleep = createDeferred<"elapsed">();
+    const fastFirstWindowProgressed = createDeferred<void>();
+    const attempts: string[] = [];
+    let firstSlowAttempt = true;
+
+    const runPromise = runTemplateBatchPipelines({
+      batches,
+      windows,
+      retryIntervalMs: 60000,
+      maxLeadWindows: 0,
+      sleep: vi.fn(() => {
+        sleepEntered.resolve();
+        return retrySleep.promise;
+      }),
+      async processWindow({ batch, windowIndex }) {
+        const key = `${batch.batchId}:${windowIndex}`;
+        attempts.push(key);
+        if (key === "batch-0002:0" && firstSlowAttempt) {
+          firstSlowAttempt = false;
+          throw new Error("temporary provider failure");
+        }
+        return processResult(1, 0, 1);
+      },
+      onProgress({ batch, windowIndex }) {
+        if (batch.batchId === "batch-0001" && windowIndex === 0) {
+          fastFirstWindowProgressed.resolve();
+        }
+      },
+      onBatchFailure: vi.fn()
+    });
+
+    await Promise.all([sleepEntered.promise, fastFirstWindowProgressed.promise]);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(attempts).toEqual(["batch-0001:0", "batch-0002:0"]);
+
+    retrySleep.resolve("elapsed");
+    await runPromise;
+
+    expect(attempts).toEqual([
+      "batch-0001:0",
+      "batch-0002:0",
+      "batch-0002:0",
+      "batch-0001:1",
+      "batch-0002:1"
+    ]);
+  });
+
+  it.each([-1, 0.5, Number.NaN, Number.POSITIVE_INFINITY])(
+    "rejects invalid maxLeadWindows value %s",
+    async (maxLeadWindows) => {
+      await expect(
+        runTemplateBatchPipelines({
+          batches: [batches[0]],
+          windows: [windows[0]],
+          retryIntervalMs: 60000,
+          maxLeadWindows,
+          sleep: vi.fn(async () => "elapsed" as const),
+          processWindow: vi.fn(async () => processResult(1, 0, 1)),
+          onProgress: vi.fn(),
+          onBatchFailure: vi.fn()
+        })
+      ).rejects.toThrow("maxLeadWindows must be a non-negative integer");
+    }
+  );
 
   it("retries an ordinary provider failure for the same batch window only", async () => {
     const attempts: string[] = [];

@@ -816,6 +816,24 @@ describe("config invariants", () => {
       invalidStrategy.templateBatchConcurrencyDefaults as unknown as Record<string, unknown>
     ).schedulingStrategy = "fastest_first";
     expectInvariantViolation(invalidStrategy, /template batch scheduling strategy/i);
+
+    const zeroMaximumLead = getDefaultConfig();
+    zeroMaximumLead.templateBatchConcurrencyDefaults.maxLeadWindows = 0;
+    expect(() => assertValidConfigInvariants(zeroMaximumLead)).not.toThrow();
+
+    const negativeMaximumLead = getDefaultConfig();
+    negativeMaximumLead.templateBatchConcurrencyDefaults.maxLeadWindows = -1;
+    expectInvariantViolation(negativeMaximumLead, /maximum lead windows/i);
+
+    const fractionalMaximumLead = getDefaultConfig();
+    fractionalMaximumLead.templateBatchConcurrencyDefaults.maxLeadWindows = 1.5;
+    expectInvariantViolation(fractionalMaximumLead, /maximum lead windows/i);
+
+    const missingMaximumLead = getDefaultConfig();
+    delete (
+      missingMaximumLead.templateBatchConcurrencyDefaults as unknown as Record<string, unknown>
+    ).maxLeadWindows;
+    expectInvariantViolation(missingMaximumLead, /maximum lead windows/i);
   });
 
   it("requires LLM failure policy defaults to contain switchable error rules", () => {

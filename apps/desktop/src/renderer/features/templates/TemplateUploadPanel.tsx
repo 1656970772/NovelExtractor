@@ -5,7 +5,9 @@ export interface TemplateUploadPanelProps {
   projectId: string;
   templates: readonly Pick<TemplateDto, "name">[];
   isSaving?: boolean;
+  compact?: boolean;
   footerActions?: ReactNode;
+  showScopeOption?: boolean;
   onOpenNewTemplate?: () => void;
   onSaveTemplate: (input: SaveTemplateDto) => Promise<TemplateDto | void>;
 }
@@ -33,7 +35,9 @@ export function TemplateUploadPanel({
   projectId,
   templates,
   isSaving,
+  compact = false,
   footerActions,
+  showScopeOption = true,
   onOpenNewTemplate,
   onSaveTemplate
 }: TemplateUploadPanelProps) {
@@ -127,7 +131,7 @@ export function TemplateUploadPanel({
     <div className="template-upload">
       <div
         aria-label="拖拽上传模板"
-        className={`template-modal__upload-zone${
+        className={`template-modal__upload-zone${compact ? " template-upload__zone--compact" : ""}${
           isUploadDragActive ? " template-modal__upload-zone--active" : ""
         }`}
         onDragEnter={(event) => {
@@ -140,7 +144,14 @@ export function TemplateUploadPanel({
         role="button"
         tabIndex={0}
       >
-        <span>拖拽 .txt / .md 文件到这里</span>
+        {compact ? (
+          <span className="template-upload__copy">
+            <strong>拖拽模板文件</strong>
+            <span>支持 .txt / .md，可多选</span>
+          </span>
+        ) : (
+          <span>拖拽 .txt / .md 文件到这里</span>
+        )}
         <label className="button button--secondary button--compact template-modal__upload-picker">
           <span>选择模板文件</span>
           <input
@@ -164,14 +175,16 @@ export function TemplateUploadPanel({
         </ul>
       ) : null}
 
-      <label className="provider-form__radio">
-        <input
-          checked={isGlobalTemplate}
-          onChange={(event) => setIsGlobalTemplate(event.currentTarget.checked)}
-          type="checkbox"
-        />
-        <span>是否全局模板</span>
-      </label>
+      {showScopeOption ? (
+        <label className="provider-form__radio">
+          <input
+            checked={isGlobalTemplate}
+            onChange={(event) => setIsGlobalTemplate(event.currentTarget.checked)}
+            type="checkbox"
+          />
+          <span>是否全局模板</span>
+        </label>
+      ) : null}
 
       {errorMessage ? (
         <p className="form-error" role="alert">
@@ -180,19 +193,21 @@ export function TemplateUploadPanel({
       ) : null}
       {successMessage ? <p className="template-upload__success">{successMessage}</p> : null}
 
-      <div className="template-upload__actions">
-        <button
-          className="button button--primary button--compact template-upload__submit-button"
-          disabled={isSaving || pendingFiles.length === 0}
-          onClick={() => {
-            void uploadPendingFiles();
-          }}
-          type="button"
-        >
-          上传模板
-        </button>
-        {footerActions}
-      </div>
+      {!compact || pendingFiles.length > 0 || footerActions ? (
+        <div className="template-upload__actions">
+          <button
+            className="button button--primary button--compact template-upload__submit-button"
+            disabled={isSaving || pendingFiles.length === 0}
+            onClick={() => {
+              void uploadPendingFiles();
+            }}
+            type="button"
+          >
+            上传模板
+          </button>
+          {footerActions}
+        </div>
+      ) : null}
 
       {onOpenNewTemplate ? (
         <button

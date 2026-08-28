@@ -2017,6 +2017,7 @@ describe("window run parallel template batches", () => {
     expect(jobDetailedLog).toContain("[上下文][自适应并发]");
     expect(jobDetailedLog).toContain("状态: 启动");
     expect(jobDetailedLog).toContain("调度策略: least_served_round_robin");
+    expect(jobDetailedLog).toContain("最大领先窗口数: 3");
     expect(jobDetailedLog).toContain("初始并发: 10");
     expect(jobDetailedLog).toContain("状态: 限流后冻结");
     expect(jobDetailedLog).toContain("当前并发: 10");

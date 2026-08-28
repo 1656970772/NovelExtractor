@@ -7,12 +7,13 @@ import type { CreateJobDto, SaveTemplateDto, TemplateDto } from "../../../shared
 import type { ResourceState } from "../assets/AssetsPage";
 import { ExtractionParameters, type CreateJobState } from "./ExtractionParameters";
 import { JobList } from "./JobList";
-import { UploadNovelPanel, type UploadState } from "./UploadNovelPanel";
+import { NovelBookList, UploadNovelPanel, type UploadState } from "./UploadNovelPanel";
 import type { ExtractionProviderOption } from "../providers/providerViewModel";
 import {
   buildCreateJobDto,
   createExtractionFormState,
   reconcileExtractionFormState,
+  selectExtractionBook,
   type ExtractionBook,
   type ExtractionFormState,
   type ExtractionJob
@@ -45,7 +46,6 @@ export interface ExtractionPageProps {
   onOpenOutputDirectory?: (jobId: string) => Promise<void>;
   onRetryPolicyChange?: (jobId: string, autoRetryOnFailure: boolean) => Promise<void>;
   onOpenProviderConfig?: () => void;
-  onOpenNewTemplate?: () => void;
   onOpenTemplateManager?: () => void;
   onSaveTemplate?: (input: SaveTemplateDto) => Promise<TemplateDto | void>;
   onTemplateSelectionChange?: (templateIds: string[]) => void;
@@ -77,7 +77,6 @@ export function ExtractionPage({
   onOpenOutputDirectory,
   onRetryPolicyChange,
   onOpenProviderConfig,
-  onOpenNewTemplate,
   onOpenTemplateManager,
   onSaveTemplate,
   onTemplateSelectionChange
@@ -140,6 +139,10 @@ export function ExtractionPage({
     }
   }
 
+  function handleBookSelection(bookId: string): void {
+    updateFormState(selectExtractionBook(formState, books, bookId));
+  }
+
   return (
     <section className="page-surface extraction-page" aria-labelledby="extraction-title">
       <div className="extraction-page__chrome">
@@ -176,7 +179,6 @@ export function ExtractionPage({
       >
         <div className="extraction-layout__stack">
           <UploadNovelPanel
-            books={books}
             uploadError={uploadError}
             uploadState={uploadState}
             onUploadTxt={onUploadTxt}
@@ -188,16 +190,22 @@ export function ExtractionPage({
             >
               <div className="panel-heading">
                 <h2 id="template-upload-title">上传模板</h2>
-                <span>.txt / .md</span>
               </div>
               <TemplateUploadPanel
+                compact
                 projectId={projectId}
+                showScopeOption={false}
                 templates={templates}
-                onOpenNewTemplate={onOpenNewTemplate}
                 onSaveTemplate={onSaveTemplate}
               />
             </section>
           ) : null}
+          <NovelBookList
+            books={books}
+            disabled={createState === "creating"}
+            selectedBookId={formState.bookId}
+            onSelectBook={handleBookSelection}
+          />
         </div>
         <ExtractionParameters
           books={books}

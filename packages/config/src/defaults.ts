@@ -367,7 +367,8 @@ const DEFAULT_CONFIG_SOURCE = defineNovelExtractorConfig({
     maxConcurrency: 20,
     successfulWindowsPerIncrease: 20,
     increaseStep: 1,
-    schedulingStrategy: "least_served_round_robin"
+    schedulingStrategy: "least_served_round_robin",
+    maxLeadWindows: 3
   },
   minimaxTokenPlanWaitDefaults: {
     enabled: true,

@@ -118,7 +118,7 @@ describe("ExtractionPage", () => {
     ).toBe(false);
   });
 
-  it("renders novel upload before template upload and keeps their regions distinct", () => {
+  it("keeps both compact upload entries above the novel list", () => {
     const { container } = render(
       <ExtractionPage
         projectId="project-a"
@@ -132,11 +132,17 @@ describe("ExtractionPage", () => {
 
     const novelUploadPanel = screen.getByRole("region", { name: "上传小说" });
     const templateUploadPanel = screen.getByRole("region", { name: "上传模板" });
+    const novelListPanel = screen.getByRole("region", { name: "小说" });
     const dropZone = within(novelUploadPanel).getByRole("button", { name: "拖拽上传小说原文" });
+    const templateDropZone = within(templateUploadPanel).getByRole("button", { name: "拖拽上传模板" });
 
     expect(dropZone).toHaveClass("novel-upload__zone");
+    expect(templateDropZone).toHaveClass("template-upload__zone--compact");
     expect(container.querySelector(".extraction-layout")).toBeInTheDocument();
     expect(novelUploadPanel.compareDocumentPosition(templateUploadPanel) & Node.DOCUMENT_POSITION_FOLLOWING).toBe(
+      Node.DOCUMENT_POSITION_FOLLOWING
+    );
+    expect(templateUploadPanel.compareDocumentPosition(novelListPanel) & Node.DOCUMENT_POSITION_FOLLOWING).toBe(
       Node.DOCUMENT_POSITION_FOLLOWING
     );
   });
@@ -160,7 +166,7 @@ describe("ExtractionPage", () => {
     const duplicateFilterGroup = within(parametersPanel).getByRole("group", { name: "重复章节过滤" });
     const modelGroup = within(parametersPanel).getByRole("group", { name: "模型设置" });
 
-    expect(within(ruleGroup).getByLabelText("书籍")).toBeEnabled();
+    expect(within(ruleGroup).queryByLabelText("书籍")).not.toBeInTheDocument();
     expect(within(ruleGroup).getByRole("button", { name: /选择模板/ })).toBeEnabled();
     expect(within(chapterGroup).getByRole("spinbutton", { name: "单次运行章节数" })).toBeEnabled();
     expect(within(chapterGroup).getByRole("spinbutton", { name: "提取章节窗口" })).toBeEnabled();
@@ -170,8 +176,9 @@ describe("ExtractionPage", () => {
     expect(within(modelGroup).getByLabelText("模型服务")).toBeEnabled();
   });
 
-  it("defaults the extraction window to the selected book chapter count", async () => {
+  it("selects a novel from its extraction button and updates the chapter window", async () => {
     const user = userEvent.setup();
+    const onCreateJob = vi.fn().mockResolvedValue(undefined);
     const secondBook = {
       ...uploadedBookForTest,
       id: "book-2",
@@ -186,16 +193,26 @@ describe("ExtractionPage", () => {
         books={[uploadedBookForTest, secondBook]}
         jobs={[]}
         state="ready"
+        onCreateJob={onCreateJob}
       />
     );
 
     const extractionWindow = screen.getByRole("spinbutton", { name: "提取章节窗口" });
+    const firstExtractButton = screen.getByRole("button", { name: "提取 凡人修仙传" });
+    const secondExtractButton = screen.getByRole("button", { name: "提取 第二本小说" });
 
     expect(extractionWindow).toHaveValue(uploadedBookForTest.chapterCount);
+    expect(firstExtractButton).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByLabelText("书籍")).not.toBeInTheDocument();
 
-    await user.selectOptions(screen.getByLabelText("书籍"), secondBook.id);
+    await user.click(secondExtractButton);
 
     expect(extractionWindow).toHaveValue(secondBook.chapterCount);
+    expect(firstExtractButton).toHaveAttribute("aria-pressed", "false");
+    expect(secondExtractButton).toHaveAttribute("aria-pressed", "true");
+
+    await user.click(screen.getByRole("button", { name: "创建任务" }));
+    expect(onCreateJob).toHaveBeenCalledWith(expect.objectContaining({ bookId: secondBook.id }));
   });
 
   it("accepts txt and markdown uploads and shows only uploaded novel names", async () => {
@@ -240,9 +257,10 @@ describe("ExtractionPage", () => {
       />
     );
 
-    const novelUploadPanel = screen.getByRole("region", { name: "上传小说" });
+    const novelListPanel = screen.getByRole("region", { name: "小说" });
 
-    expect(within(novelUploadPanel).getByText("凡人修仙传")).toBeInTheDocument();
+    expect(within(novelListPanel).getByText("凡人修仙传")).toBeInTheDocument();
+    expect(within(novelListPanel).getByRole("button", { name: "提取 凡人修仙传" })).toBeInTheDocument();
     expect(screen.queryByText("凡人修仙传.txt")).not.toBeInTheDocument();
     expect(screen.queryByText("2 KB")).not.toBeInTheDocument();
     expect(screen.queryByText("utf-8")).not.toBeInTheDocument();
@@ -456,7 +474,6 @@ describe("ExtractionPage", () => {
   it("uploads templates from the extraction page after explicit confirmation", async () => {
     const user = userEvent.setup();
     const onSaveTemplate = vi.fn().mockResolvedValue(undefined);
-    const onOpenNewTemplate = vi.fn();
     render(
       <ExtractionPage
         projectId="project-a"
@@ -466,7 +483,6 @@ describe("ExtractionPage", () => {
         state="ready"
         templates={[globalTemplateForTest]}
         selectedTemplateIds={[]}
-        onOpenNewTemplate={onOpenNewTemplate}
         onSaveTemplate={onSaveTemplate}
       />
     );
@@ -475,7 +491,9 @@ describe("ExtractionPage", () => {
     const fileInput = within(uploadPanel).getByLabelText("选择模板文件");
 
     expect(fileInput).toHaveAttribute("multiple");
-    expect(within(uploadPanel).getByRole("button", { name: "上传模板" })).toBeDisabled();
+    expect(within(uploadPanel).queryByRole("button", { name: "上传模板" })).not.toBeInTheDocument();
+    expect(within(uploadPanel).queryByRole("checkbox", { name: "是否全局模板" })).not.toBeInTheDocument();
+    expect(within(uploadPanel).queryByRole("button", { name: "手动新增模板" })).not.toBeInTheDocument();
 
     await user.upload(fileInput, [
       new File(["# 世界规则"], "世界规则.md", { type: "text/markdown" }),
@@ -486,28 +504,24 @@ describe("ExtractionPage", () => {
     expect(within(uploadPanel).getByText("世界规则.md")).toBeInTheDocument();
     expect(within(uploadPanel).getByText("伏笔字段.txt")).toBeInTheDocument();
 
-    await user.click(within(uploadPanel).getByRole("checkbox", { name: "是否全局模板" }));
     await user.click(within(uploadPanel).getByRole("button", { name: "上传模板" }));
 
     await screen.findByText("已上传 2 个模板");
     expect(onSaveTemplate).toHaveBeenNthCalledWith(1, {
       projectId: "project-a",
-      scope: "global",
+      scope: "project",
       name: "世界规则",
       fileName: "世界规则.md",
       body: "# 世界规则"
     });
     expect(onSaveTemplate).toHaveBeenNthCalledWith(2, {
       projectId: "project-a",
-      scope: "global",
+      scope: "project",
       name: "伏笔字段",
       fileName: "伏笔字段.txt",
       body: "伏笔字段"
     });
 
-    await user.click(within(uploadPanel).getByRole("button", { name: "手动新增模板" }));
-
-    expect(onOpenNewTemplate).toHaveBeenCalledTimes(1);
   });
 
   it("shows empty books, empty models, empty jobs, and opens provider config", async () => {

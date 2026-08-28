@@ -1101,6 +1101,7 @@ p {
 
 .upload-panel,
 .template-upload-panel,
+.novel-library-panel,
 .parameters-panel {
   align-content: start;
 }
@@ -2136,7 +2137,8 @@ p {
   color: var(--app-color-accent);
 }
 
-.novel-upload__zone {
+.novel-upload__zone,
+.template-upload__zone--compact {
   align-content: center;
   align-items: center;
   grid-template-columns: minmax(0, 1fr) auto;
@@ -2147,19 +2149,22 @@ p {
   text-align: left;
 }
 
-.novel-upload__copy {
+.novel-upload__copy,
+.template-upload__copy {
   display: grid;
   gap: 2px;
   justify-items: start;
   min-width: 0;
 }
 
-.novel-upload__copy strong {
+.novel-upload__copy strong,
+.template-upload__copy strong {
   color: var(--app-color-ink);
   font-size: 14px;
 }
 
-.novel-upload__copy span {
+.novel-upload__copy span,
+.template-upload__copy span {
   color: var(--app-color-ink-muted);
   font-size: 12px;
 }
@@ -2169,13 +2174,30 @@ p {
 }
 
 .novel-book-list__item {
-  padding: 9px 10px;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  min-height: 46px;
+  padding: 7px 8px 7px 12px;
+  transition:
+    border-color var(--app-motion-duration) var(--app-motion-ease),
+    background-color var(--app-motion-duration) var(--app-motion-ease);
+}
+
+.novel-book-list__item--selected {
+  border-color: color-mix(in srgb, var(--app-color-accent) 45%, var(--app-color-border));
+  background: var(--app-color-selected);
 }
 
 .novel-book-list__item strong {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.novel-book-list__extract {
+  min-width: 58px;
 }
 
 .template-modal__upload-picker {

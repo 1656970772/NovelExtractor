@@ -4,11 +4,7 @@ import {
   AUTO_PROVIDER_OPTION_ID,
   type ExtractionProviderOption
 } from "../providers/providerViewModel";
-import {
-  selectExtractionBook,
-  type ExtractionFormState,
-  type ExtractionBook
-} from "./extractionViewModel";
+import type { ExtractionFormState, ExtractionBook } from "./extractionViewModel";
 
 export type CreateJobState = "idle" | "creating" | "error";
 
@@ -77,7 +73,7 @@ export function ExtractionParameters({
         ? selectedProviderOption.id
         : AUTO_PROVIDER_OPTION_ID;
   const canCreate =
-    books.length > 0 &&
+    books.some((book) => book.id === formState.bookId) &&
     providerOnlyOptions.length > 0 &&
     formState.templateIds.length > 0 &&
     !isCreating;
@@ -92,26 +88,6 @@ export function ExtractionParameters({
       <div className="parameters-panel__groups">
         <fieldset className="parameter-section">
           <legend>提取规则</legend>
-
-          <label className="provider-form__field">
-            <span>书籍</span>
-            <select
-              disabled={books.length === 0 || isCreating}
-              onChange={(event) => {
-                onFormChange(
-                  selectExtractionBook(formState, books, event.currentTarget.value)
-                );
-              }}
-              value={formState.bookId}
-            >
-              {books.length === 0 ? <option value="">先上传小说</option> : null}
-              {books.map((book) => (
-                <option key={book.id} value={book.id}>
-                  {book.displayName}
-                </option>
-              ))}
-            </select>
-          </label>
 
           <TemplateSelector
             disabled={isCreating}

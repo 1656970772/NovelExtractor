@@ -1137,6 +1137,7 @@ function assertTemplateBatchConcurrencyDefaults(config: NovelExtractorConfig): v
     "template batch successful windows per concurrency increase"
   );
   assertPositiveInteger(defaults.increaseStep, "template batch concurrency increase step");
+  assertNonNegativeInteger(defaults.maxLeadWindows, "template batch maximum lead windows");
   assertAllowedValue(
     String(defaults.schedulingStrategy),
     ALLOWED_TEMPLATE_BATCH_SCHEDULING_STRATEGIES,

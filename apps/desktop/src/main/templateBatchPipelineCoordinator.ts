@@ -43,6 +43,8 @@ export interface RunTemplateBatchPipelinesInput<
   windows: readonly TWindow[];
   retryIntervalMs: number;
   schedulingStrategy?: TemplateBatchSchedulingStrategy;
+  /** Window-index lead allowed when dispatching the next window. Defaults to 3. */
+  maxLeadWindows?: number;
   concurrencyRamp?: AdaptiveConcurrencyRamp;
   sleep(ms: number): Promise<"elapsed" | "woken">;
   onConcurrencyChanged?(snapshot: AdaptiveConcurrencySnapshot): Promise<void> | void;
@@ -75,6 +77,11 @@ export async function runTemplateBatchPipelines<
   TBatch extends TemplateBatchPipelineBatch,
   TWindow extends TemplateBatchPipelineWindow
 >(input: RunTemplateBatchPipelinesInput<TBatch, TWindow>): Promise<void> {
+  const maxLeadWindows = input.maxLeadWindows ?? 3;
+  if (!Number.isInteger(maxLeadWindows) || maxLeadWindows < 0) {
+    throw new RangeError("maxLeadWindows must be a non-negative integer");
+  }
+
   let abortedError: TemplateBatchPipelineAbortError | null = null;
   let fatalError: unknown;
   let hasFatalError = false;
@@ -220,6 +227,20 @@ export async function runTemplateBatchPipelines<
       return states.every((state) => state.status === "done");
     }
 
+    function minimumUnfinishedWindowIndex(): number | undefined {
+      let minimum: number | undefined;
+      for (const state of states) {
+        if (state.status === "done") {
+          continue;
+        }
+        minimum =
+          minimum === undefined
+            ? state.windowIndex
+            : Math.min(minimum, state.windowIndex);
+      }
+      return minimum;
+    }
+
     function finishSchedulerIfDone(): void {
       if (
         !schedulerDone &&
@@ -233,9 +254,17 @@ export async function runTemplateBatchPipelines<
     }
 
     function selectNextReadyBatch(): BatchState | undefined {
+      const minimumWindowIndex = minimumUnfinishedWindowIndex();
+      if (minimumWindowIndex === undefined) {
+        return undefined;
+      }
       let selected: BatchState | undefined;
       for (const state of states) {
-        if (state.status !== "ready") {
+        if (
+          state.status !== "ready" ||
+          (state.windowIndex !== minimumWindowIndex &&
+            state.windowIndex - minimumWindowIndex >= maxLeadWindows)
+        ) {
           continue;
         }
         if (

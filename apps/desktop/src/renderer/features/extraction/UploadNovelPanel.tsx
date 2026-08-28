@@ -9,14 +9,19 @@ const UNSUPPORTED_NOVEL_FILE_MESSAGE = "仅支持 .txt 或 .md 小说文件";
 export type UploadState = "idle" | "uploading" | "error";
 
 export interface UploadNovelPanelProps {
-  books: readonly ExtractionBook[];
   uploadState?: UploadState;
   uploadError?: string;
   onUploadTxt?: (file: File) => Promise<void>;
 }
 
+export interface NovelBookListProps {
+  books: readonly ExtractionBook[];
+  disabled?: boolean;
+  selectedBookId?: string;
+  onSelectBook?: (bookId: string) => void;
+}
+
 export function UploadNovelPanel({
-  books,
   uploadState = "idle",
   uploadError,
   onUploadTxt
@@ -83,7 +88,6 @@ export function UploadNovelPanel({
     <section className="tool-panel upload-panel" aria-labelledby="upload-title">
       <div className="panel-heading">
         <h2 id="upload-title">上传小说</h2>
-        <span>.txt / .md</span>
       </div>
 
       <div
@@ -121,16 +125,52 @@ export function UploadNovelPanel({
           {uploadError ?? localError}
         </p>
       ) : null}
+    </section>
+  );
+}
+
+export function NovelBookList({
+  books,
+  disabled = false,
+  selectedBookId,
+  onSelectBook
+}: NovelBookListProps) {
+  return (
+    <section className="tool-panel novel-library-panel" aria-labelledby="novel-library-title">
+      <div className="panel-heading">
+        <h2 id="novel-library-title">小说</h2>
+        <span>{books.length} 本</span>
+      </div>
 
       {books.length === 0 ? (
         <p className="empty-text">暂无书籍可提取</p>
       ) : (
         <ul className="entity-list novel-book-list">
-          {books.map((book) => (
-            <li className="entity-row novel-book-list__item" key={book.id}>
-              <strong title={book.displayName}>{book.displayName}</strong>
-            </li>
-          ))}
+          {books.map((book) => {
+            const isSelected = book.id === selectedBookId;
+            return (
+              <li
+                className={`entity-row novel-book-list__item${
+                  isSelected ? " novel-book-list__item--selected" : ""
+                }`}
+                key={book.id}
+              >
+                <strong title={book.displayName}>{book.displayName}</strong>
+                <button
+                  aria-label={`提取 ${book.displayName}`}
+                  aria-pressed={isSelected}
+                  className={`button button--compact novel-book-list__extract${
+                    isSelected ? " button--primary" : " button--secondary"
+                  }`}
+                  disabled={disabled || !onSelectBook}
+                  onClick={() => onSelectBook?.(book.id)}
+                  type="button"
+                >
+                  提取
+                </button>
+              </li>
+            );
+          })}
         </ul>
       )}
     </section>

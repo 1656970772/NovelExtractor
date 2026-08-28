@@ -376,6 +376,7 @@ export interface TemplateBatchConcurrencyDefaults {
   successfulWindowsPerIncrease: number;
   increaseStep: number;
   schedulingStrategy: TemplateBatchSchedulingStrategy;
+  maxLeadWindows: number;
 }
 
 export interface MiniMaxTokenPlanWaitDefaults {

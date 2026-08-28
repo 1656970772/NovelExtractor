@@ -375,7 +375,7 @@ describe("desktop workbench shell", () => {
     const file = new File(["第一章 初入仙途"], "凡人修仙传.txt", { type: "text/plain" });
     await user.upload(screen.getByLabelText("选择小说文件"), file);
 
-    expect(await screen.findByText("凡人修仙传.txt")).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "提取 凡人修仙传" })).toBeInTheDocument();
     expect(api.uploadTxt).toHaveBeenCalledWith(
       expect.objectContaining({
         projectId: "project-a",
@@ -543,7 +543,7 @@ describe("desktop workbench shell", () => {
 
     await user.click(screen.getByRole("button", { name: "提取" }));
 
-    expect(await screen.findByText("凡人修仙传.txt")).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "提取 凡人修仙传" })).toBeInTheDocument();
     expect(screen.getByText("已暂停")).toBeInTheDocument();
     expect(screen.getByText("进度：1/3")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "继续" })).toBeInTheDocument();
@@ -913,45 +913,21 @@ describe("desktop workbench shell", () => {
     expect(api.listTemplates).toHaveBeenCalledWith({ projectId: "project-a" });
   });
 
-  it("opens the template manager with the new-template dialog from the extraction upload panel", async () => {
+  it("keeps manual template creation in the template manager instead of the compact upload panel", async () => {
     const user = userEvent.setup();
     const api = installDesktopApiMock();
     api.listTemplates.mockResolvedValue({
       templates: [appGlobalTemplate, appProjectTemplate]
     });
-    api.saveTemplate.mockResolvedValue({
-      id: "template-manual",
-      scope: "project",
-      projectId: "project-a",
-      name: "手动新增模板",
-      fileName: "手动新增模板.md",
-      body: "",
-      createdAt: "2026-06-28T00:00:00.000Z",
-      updatedAt: "2026-06-28T00:00:00.000Z"
-    });
     render(<App initialState={{ project: { id: "project-a", displayName: "仙途资料" } }} />);
 
     await user.click(screen.getByRole("button", { name: "提取" }));
 
-    await user.click(await screen.findByRole("button", { name: "手动新增模板" }));
+    expect(screen.queryByRole("button", { name: "手动新增模板" })).not.toBeInTheDocument();
+    await user.click(await screen.findByRole("button", { name: /选择模板/ }));
 
     const templateDialog = screen.getByRole("dialog", { name: "模板选择与编辑" });
-    const nameDialog = within(templateDialog).getByRole("dialog", { name: "新增模板" });
-    expect(nameDialog).toBeInTheDocument();
-
-    await user.type(within(nameDialog).getByRole("textbox", { name: "新模板名字" }), "手动新增模板");
-    await user.click(within(nameDialog).getByRole("button", { name: "创建模板" }));
-
-    await waitFor(() => {
-      expect(api.saveTemplate).toHaveBeenCalledWith({
-        projectId: "project-a",
-        scope: "project",
-        name: "手动新增模板",
-        fileName: "手动新增模板.md",
-        body: ""
-      });
-    });
-    expect(screen.getByRole("dialog", { name: "模板选择与编辑" })).toBeInTheDocument();
+    expect(within(templateDialog).getByRole("button", { name: "新增模板" })).toBeInTheDocument();
   });
 
   it("loads uploaded book reports and previews safe report html through the desktop api", async () => {
@@ -989,7 +965,7 @@ describe("desktop workbench shell", () => {
     await user.click(screen.getByRole("button", { name: "提取" }));
     const file = new File(["第一章 初入仙途"], "凡人修仙传.txt", { type: "text/plain" });
     await user.upload(screen.getByLabelText("选择小说文件"), file);
-    expect(await screen.findByText("凡人修仙传.txt")).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "提取 凡人修仙传" })).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "资源" }));
     await user.click(screen.getByRole("button", { name: /凡人修仙传/ }));
@@ -1031,7 +1007,7 @@ describe("desktop workbench shell", () => {
     await user.click(screen.getByRole("button", { name: "提取" }));
     const file = new File(["第一章 初入仙途"], "凡人修仙传.txt", { type: "text/plain" });
     await user.upload(screen.getByLabelText("选择小说文件"), file);
-    await screen.findByText("凡人修仙传.txt");
+    await screen.findByRole("button", { name: "提取 凡人修仙传" });
 
     await user.click(screen.getByRole("button", { name: "资源" }));
     await user.click(screen.getByRole("button", { name: /凡人修仙传/ }));
@@ -1073,7 +1049,7 @@ describe("desktop workbench shell", () => {
       screen.getByLabelText("选择小说文件"),
       new File(["第一章 初入仙途"], "凡人修仙传.txt", { type: "text/plain" })
     );
-    await screen.findByText("凡人修仙传.txt");
+    await screen.findByRole("button", { name: "提取 凡人修仙传" });
 
     await user.click(screen.getByRole("button", { name: "资源" }));
     await user.click(screen.getByRole("button", { name: /凡人修仙传/ }));
@@ -1118,7 +1094,7 @@ describe("desktop workbench shell", () => {
     await user.click(screen.getByRole("button", { name: "提取" }));
     const firstFile = new File(["第一章 初入仙途"], "凡人修仙传.txt", { type: "text/plain" });
     await user.upload(screen.getByLabelText("选择小说文件"), firstFile);
-    await screen.findByRole("option", { name: "凡人修仙传.txt" });
+    await screen.findByRole("button", { name: "提取 凡人修仙传.txt" });
 
     await user.click(screen.getByRole("button", { name: "资源" }));
     await user.click(screen.getByRole("button", { name: "删除小说" }));
@@ -1134,7 +1110,7 @@ describe("desktop workbench shell", () => {
     await user.upload(screen.getByLabelText("选择小说文件"), secondFile);
 
     await waitFor(() => expect(api.uploadTxt).toHaveBeenCalledTimes(2));
-    expect(await screen.findByRole("option", { name: "凡人修仙传.txt" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "提取 凡人修仙传.txt" })).toBeInTheDocument();
   });
 });
 
