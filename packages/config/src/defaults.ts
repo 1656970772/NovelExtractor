@@ -389,6 +389,7 @@ const DEFAULT_CONFIG_SOURCE = defineNovelExtractorConfig({
     retrySafetyBufferMs: 30000
   },
   llmFailurePolicyDefaults: {
+    requestAttemptTimeoutMs: 180000,
     nonRetryableContextLimitFragments: [
       "context_length_exceeded",
       "maximum context length",

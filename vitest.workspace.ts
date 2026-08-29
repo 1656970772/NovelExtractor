@@ -80,5 +80,13 @@ export default defineWorkspace([
       include: ["src/**/*.test.ts"],
       environment: "node"
     }
+  },
+  {
+    test: {
+      name: "scripts",
+      root: "scripts",
+      include: ["**/*.test.ts"],
+      environment: "node"
+    }
   }
 ]);

@@ -1206,6 +1206,11 @@ function assertLlmFailurePolicyDefaults(config: NovelExtractorConfig): void {
   const defaults = config.llmFailurePolicyDefaults;
   assertConfigObject(defaults, "llm failure policy defaults");
 
+  if (typeof defaults.requestAttemptTimeoutMs !== "number") {
+    throw new ConfigInvariantError("request attempt timeout must be a positive integer.");
+  }
+  assertPositiveInteger(defaults.requestAttemptTimeoutMs, "request attempt timeout");
+
   assertNonEmptyStringArray(
     defaults.nonRetryableContextLimitFragments,
     "non-retryable context limit fragments"

@@ -20,6 +20,9 @@ importers:
       vite:
         specifier: ^5.4.11
         version: 5.4.11(@types/node@22.20.0)
+      vite-node:
+        specifier: 2.1.8
+        version: 2.1.8(@types/node@22.20.0)
       vitest:
         specifier: ^2.1.8
         version: 2.1.8(@types/node@22.20.0)(jsdom@29.1.1)

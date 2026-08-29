@@ -21,6 +21,7 @@ export interface ChatCompletionRequest {
   toolChoice?: ToolChoice;
   providerOptions?: Record<string, unknown>;
   onRequestPrepared?: (snapshot: PreparedChatCompletionRequest) => void | Promise<void>;
+  signal?: AbortSignal;
 }
 
 export type ToolCallArguments =
@@ -111,6 +112,7 @@ export interface OpenAiCompatibleRetryOptions {
 
 export interface OpenAiCompatibleClientOptions {
   fetch?: FetchLike;
+  attemptTimeoutMs?: number;
   retry?: Partial<OpenAiCompatibleRetryOptions>;
   toolChoiceCompatibilityMemory?: ToolChoiceCompatibilityMemory;
   toolChoiceUnsupportedMessageFragments?: readonly string[];
@@ -123,6 +125,8 @@ export interface ToolChoiceCompatibilityMemory {
 
 const DEFAULT_TOOL_CHOICE_UNSUPPORTED_MESSAGE_FRAGMENTS =
   getDefaultConfig().llmFailurePolicyDefaults.toolChoiceUnsupportedMessageFragments;
+const DEFAULT_REQUEST_ATTEMPT_TIMEOUT_MS =
+  getDefaultConfig().llmFailurePolicyDefaults.requestAttemptTimeoutMs;
 
 function toolChoiceCompatibilityKey(providerId: string, modelId: string): string {
   return `${providerId}\u0000${modelId}`;
@@ -368,22 +372,109 @@ function retryDelayMs(
   return Math.min(delay, retryOptions.maxDelayMs);
 }
 
-async function waitForRetry(delayMs: number): Promise<void> {
+function abortReason(signal: AbortSignal): Error {
+  return signal.reason instanceof Error
+    ? signal.reason
+    : new Error("OpenAI-compatible request was aborted.");
+}
+
+function throwIfRequestAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) {
+    throw abortReason(signal);
+  }
+}
+
+async function waitForRetry(delayMs: number, signal: AbortSignal | undefined): Promise<void> {
+  throwIfRequestAborted(signal);
   if (delayMs <= 0) {
     return;
   }
 
-  await new Promise((resolve) => setTimeout(resolve, delayMs));
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", rejectOnAbort);
+      resolve();
+    }, delayMs);
+    const rejectOnAbort = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", rejectOnAbort);
+      reject(signal ? abortReason(signal) : new Error("OpenAI-compatible request was aborted."));
+    };
+    signal?.addEventListener("abort", rejectOnAbort, { once: true });
+  });
+}
+
+function normalizeAttemptTimeoutMs(value: number | undefined): number {
+  const timeoutMs = value ?? DEFAULT_REQUEST_ATTEMPT_TIMEOUT_MS;
+  if (!Number.isInteger(timeoutMs) || timeoutMs <= 0) {
+    throw new RangeError("attemptTimeoutMs must be a positive integer");
+  }
+  return timeoutMs;
+}
+
+function createAttemptAbortControl(
+  callerSignal: AbortSignal | undefined,
+  timeoutMs: number
+): {
+  signal: AbortSignal;
+  race<T>(operation: PromiseLike<T>): Promise<T>;
+  didTimeout(): boolean;
+  cleanup(): void;
+} {
+  const controller = new AbortController();
+  let timedOut = false;
+  let rejectInterruption!: (reason: Error) => void;
+  const interruption = new Promise<never>((_resolve, reject) => {
+    rejectInterruption = reject;
+  });
+  const abortFromCaller = () => {
+    controller.abort(callerSignal?.reason);
+    rejectInterruption(
+      callerSignal
+        ? abortReason(callerSignal)
+        : new Error("OpenAI-compatible request was aborted.")
+    );
+  };
+
+  if (callerSignal?.aborted) {
+    abortFromCaller();
+  } else {
+    callerSignal?.addEventListener("abort", abortFromCaller, { once: true });
+  }
+
+  const timeout = setTimeout(() => {
+    timedOut = true;
+    const error = new Error(
+      `ETIMEDOUT: OpenAI-compatible HTTP attempt exceeded ${timeoutMs} ms`
+    );
+    controller.abort(error);
+    rejectInterruption(error);
+  }, timeoutMs);
+
+  return {
+    signal: controller.signal,
+    race: <T>(operation: PromiseLike<T>) => Promise.race([operation, interruption]),
+    didTimeout: () => timedOut,
+    cleanup() {
+      clearTimeout(timeout);
+      callerSignal?.removeEventListener("abort", abortFromCaller);
+    }
+  };
 }
 
 export class OpenAiCompatibleClient {
+  private readonly attemptTimeoutMs: number;
+
   constructor(
     private readonly provider: OpenAiCompatibleProviderDefinition,
     private readonly credentials: CredentialStore,
     private readonly options: OpenAiCompatibleClientOptions = {}
-  ) {}
+  ) {
+    this.attemptTimeoutMs = normalizeAttemptTimeoutMs(options.attemptTimeoutMs);
+  }
 
   async chatCompletion(request: ChatCompletionRequest): Promise<ChatCompletionResult> {
+    throwIfRequestAborted(request.signal);
     this.assertProviderMatches(request);
     assertSendableAuthScheme(this.provider);
     const apiKey = await this.resolveApiKey();
@@ -443,15 +534,24 @@ export class OpenAiCompatibleClient {
     const retryOptions = normalizeRetryOptions(this.options.retry);
 
     for (let attempt = 1; attempt <= retryOptions.maxAttempts; attempt += 1) {
+      throwIfRequestAborted(request.signal);
       try {
-        return await this.sendChatCompletionOnce(body, apiKey, redactionOptions, apiFormat, url);
+        return await this.sendChatCompletionOnce(
+          body,
+          apiKey,
+          redactionOptions,
+          apiFormat,
+          url,
+          request.signal
+        );
       } catch (error) {
+        throwIfRequestAborted(request.signal);
         const hasMoreAttempts = attempt < retryOptions.maxAttempts;
         if (!hasMoreAttempts || !isRetryableRequestError(error, retryOptions)) {
           throw error;
         }
 
-        await waitForRetry(retryDelayMs(attempt, retryOptions));
+        await waitForRetry(retryDelayMs(attempt, retryOptions), request.signal);
       }
     }
 
@@ -490,27 +590,50 @@ export class OpenAiCompatibleClient {
     apiKey: string,
     redactionOptions: RedactSecretsOptions,
     apiFormat: OpenAiCompatibleProviderDefinition["apiFormat"],
-    url: string
+    url: string,
+    callerSignal: AbortSignal | undefined
   ): Promise<ChatCompletionResult> {
+    const attemptAbort = createAttemptAbortControl(callerSignal, this.attemptTimeoutMs);
     let response: Response;
     try {
-      response = await getFetch(this.options)(url, {
-        method: "POST",
-        headers: {
-          ...createAuthHeaders(this.provider.authScheme, apiKey),
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify(body)
-      });
+      response = await attemptAbort.race(
+        getFetch(this.options)(url, {
+          method: "POST",
+          headers: {
+            ...createAuthHeaders(this.provider.authScheme, apiKey),
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify(body),
+          signal: attemptAbort.signal
+        })
+      );
     } catch (error) {
+      attemptAbort.cleanup();
+      throwIfRequestAborted(callerSignal);
+      if (attemptAbort.didTimeout()) {
+        const timeoutMessage = `ETIMEDOUT: OpenAI-compatible HTTP attempt exceeded ${this.attemptTimeoutMs} ms`;
+        throw new OpenAiCompatibleRequestError(timeoutMessage, "network", {
+          body: timeoutMessage
+        });
+      }
       const safeMessage = formatSafeError(error, redactionOptions);
       throw new OpenAiCompatibleRequestError(safeMessage, "network", { body: safeMessage });
     }
 
     let responseBody: unknown;
     try {
-      responseBody = await readResponseBody(response);
+      responseBody = await attemptAbort.race(readResponseBody(response));
     } catch (error) {
+      attemptAbort.cleanup();
+      throwIfRequestAborted(callerSignal);
+      if (attemptAbort.didTimeout()) {
+        const timeoutMessage = `ETIMEDOUT: OpenAI-compatible HTTP attempt exceeded ${this.attemptTimeoutMs} ms`;
+        throw new OpenAiCompatibleRequestError(timeoutMessage, "response_body", {
+          status: response.status,
+          statusText: redactSecrets(response.statusText, redactionOptions),
+          body: timeoutMessage
+        });
+      }
       const safeMessage = formatSafeError(error, redactionOptions);
       throw new OpenAiCompatibleRequestError(safeMessage, "response_body", {
         status: response.status,
@@ -518,6 +641,7 @@ export class OpenAiCompatibleClient {
         body: safeMessage
       });
     }
+    attemptAbort.cleanup();
 
     if (!response.ok) {
       throw new OpenAiCompatibleRequestError(

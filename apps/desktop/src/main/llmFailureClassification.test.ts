@@ -8,6 +8,7 @@ import {
 } from "./llmFailureClassification";
 
 const defaults: LlmFailurePolicyDefaults = {
+  requestAttemptTimeoutMs: 180000,
   nonRetryableContextLimitFragments: [
     "context_length_exceeded",
     "maximum context length",

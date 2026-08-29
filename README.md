@@ -40,6 +40,46 @@ export DEEPSEEK_MODEL="deepseek-v4-flash"
 
 桌面端是主入口。启动后在任务页选择小说、模板、章节范围和模型，再创建并运行提取任务。
 
+### 审计小说原文兼容性
+
+在正式提取前，可递归检查一个目录下的 `.txt` 是否能被真实解码器和章节解析器处理：
+
+```powershell
+pnpm audit:novels -- --input "D:\Novels"
+```
+
+命令向标准输出写入 JSON，包含每本书的编码、章节数、空章/短章/重复标题/异常标题统计。全部通过返回 `0`；存在超阈值或文件处理错误返回 `1`；参数或目录无效返回 `2`。阈值均可通过命令参数调整，运行 `pnpm audit:novels -- --help` 查看完整说明。该命令只读，不会整理或修改原文。
+
+若审计发现原文内已经存在真实的 Unicode 替换字符 `U+FFFD`，可以生成不覆盖源文件的规范化副本：
+
+```powershell
+pnpm normalize:novels -- --input "D:\Novels\book.txt" --output "D:\Novels-normalized"
+```
+
+规范化器只把 `U+FFFD` 替换为显式的 `〔原文缺字〕` 标记，并统一输出为无 BOM UTF-8；不会猜测缺失字符、补写正文或删除内容。输出目录同时包含确定性的 `normalization-manifest.json`，记录源/输出 SHA-256、编码、替换位置与数量。输入、输出和缺字标记均可配置，运行 `pnpm normalize:novels -- --help` 查看完整说明。
+
+若审计发现一部小说含有非相邻的完全重复章节，可对单个规范化副本执行保守的精确去重：
+
+```powershell
+pnpm dedupe:novel -- --input "D:\Novels-normalized\book.txt" --output "D:\Novels-cleaned\book.txt" --report "D:\Novels-cleaned\book.deduplication.json"
+```
+
+该工具只删除“规范化标题相同且解析后正文逐字相同”的后续副本；同名异文全部保留，不做模糊匹配，也绝不覆盖输入文件。写入前会用真实解码器和解析器回读校验，报告记录被删除章节的原解析索引、正文 SHA-256 以及所有同名异文组。运行 `pnpm dedupe:novel -- --help` 查看完整说明。
+
+若来源是 EPUB，可按书内 OPF/spine 的阅读顺序转换 XHTML 正文：
+
+```powershell
+rtk python scripts/convert-epub-to-txt.py --input "D:\Books\book.epub" --output "D:\Books-normalized\book.txt" --author "作者"
+```
+
+对于旧站导出的非标准 TXT，可显式选择“更新时间前一行”或“册级章节”策略包装标题；默认不会自动猜测：
+
+```powershell
+rtk python scripts/normalize-legacy-novel-txt.py --input "D:\Books\book.txt" --output "D:\Books-normalized\book.txt" --source-encoding gb18030 --heading-strategy before-update-marker
+```
+
+两项工具都拒绝直接覆盖输入源，并统一输出无 BOM UTF-8。EPUB 转换器还会报告 spine 节点数、文本块数和源/输出 SHA-256；转换后仍应运行 `pnpm audit:novels` 验证章节边界。
+
 ## 架构
 
 ### 核心模块

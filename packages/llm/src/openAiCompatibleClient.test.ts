@@ -1273,6 +1273,145 @@ describe("OpenAiCompatibleClient", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  it("aborts a timed-out HTTP attempt and retries with a fresh attempt timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      const attemptSignals: AbortSignal[] = [];
+      const fetchMock = vi.fn((_input: string | URL | Request, init?: RequestInit) => {
+        const signal = init?.signal as AbortSignal;
+        attemptSignals.push(signal);
+        if (attemptSignals.length === 1) {
+          return new Promise<Response>(() => {});
+        }
+
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              choices: [{ message: { content: "超时重试后完成" } }],
+              usage: { total_tokens: 13 }
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      });
+      const client = new OpenAiCompatibleClient(
+        createProvider(),
+        { resolveApiKey: async () => "sk-timeout-secret" },
+        {
+          fetch: fetchMock,
+          attemptTimeoutMs: 180000,
+          retry: { maxAttempts: 2, initialDelayMs: 0, maxDelayMs: 0 }
+        }
+      );
+
+      const pending = client.chatCompletion({
+        providerId: "deepseek-user",
+        modelId: "novel-analysis",
+        messages: [{ role: "user", content: "hello" }]
+      });
+      await vi.advanceTimersByTimeAsync(180000);
+
+      await expect(pending).resolves.toMatchObject({
+        content: "超时重试后完成",
+        usage: { total_tokens: 13 }
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(attemptSignals[0]?.aborted).toBe(true);
+      expect(attemptSignals[1]).not.toBe(attemptSignals[0]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("times out a stalled response body read and retries the HTTP request", async () => {
+    vi.useFakeTimers();
+    try {
+      const attemptSignals: AbortSignal[] = [];
+      const fetchMock = vi.fn((_input: string | URL | Request, init?: RequestInit) => {
+        attemptSignals.push(init?.signal as AbortSignal);
+        if (attemptSignals.length === 1) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            text: () => new Promise<string>(() => {})
+          } as Response);
+        }
+
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              choices: [{ message: { content: "正文超时重试后完成" } }],
+              usage: { total_tokens: 17 }
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      });
+      const client = new OpenAiCompatibleClient(
+        createProvider(),
+        { resolveApiKey: async () => "sk-body-timeout-secret" },
+        {
+          fetch: fetchMock,
+          attemptTimeoutMs: 180000,
+          retry: { maxAttempts: 2, initialDelayMs: 0, maxDelayMs: 0 }
+        }
+      );
+
+      const pending = client.chatCompletion({
+        providerId: "deepseek-user",
+        modelId: "novel-analysis",
+        messages: [{ role: "user", content: "hello" }]
+      });
+      await vi.advanceTimersByTimeAsync(180000);
+
+      await expect(pending).resolves.toMatchObject({
+        content: "正文超时重试后完成",
+        usage: { total_tokens: 17 }
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(attemptSignals[0]?.aborted).toBe(true);
+      expect(attemptSignals[1]).not.toBe(attemptSignals[0]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not retry when the caller aborts a chat completion", async () => {
+    const callerAbort = new AbortController();
+    const cancellation = new Error("job cancelled");
+    let markFetchStarted: (() => void) | undefined;
+    const fetchStarted = new Promise<void>((resolve) => {
+      markFetchStarted = resolve;
+    });
+    const fetchMock = vi.fn((_input: string | URL | Request, init?: RequestInit) => {
+      expect(init?.signal).toBeInstanceOf(AbortSignal);
+      markFetchStarted?.();
+      return new Promise<Response>(() => {});
+    });
+    const client = new OpenAiCompatibleClient(
+      createProvider(),
+      { resolveApiKey: async () => "sk-cancel-secret" },
+      {
+        fetch: fetchMock,
+        attemptTimeoutMs: 180000,
+        retry: { maxAttempts: 2, initialDelayMs: 0, maxDelayMs: 0 }
+      }
+    );
+
+    const pending = client.chatCompletion({
+      providerId: "deepseek-user",
+      modelId: "novel-analysis",
+      messages: [{ role: "user", content: "hello" }],
+      signal: callerAbort.signal
+    });
+    await fetchStarted;
+    callerAbort.abort(cancellation);
+
+    await expect(pending).rejects.toBe(cancellation);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it("retries terminated response body read failures before returning a chat completion", async () => {
     let attempts = 0;
     const fetchMock = vi.fn(async () => {

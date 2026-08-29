@@ -472,7 +472,7 @@ describe("template batch pipeline coordinator", () => {
     ]);
   });
 
-  it("includes a retrying laggard in the lead baseline", async () => {
+  it("excludes a retrying laggard from the lead baseline", async () => {
     const sleepEntered = createDeferred<void>();
     const retrySleep = createDeferred<"elapsed">();
     const fastFirstWindowProgressed = createDeferred<void>();
@@ -507,7 +507,7 @@ describe("template batch pipeline coordinator", () => {
 
     await Promise.all([sleepEntered.promise, fastFirstWindowProgressed.promise]);
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
-    expect(attempts).toEqual(["batch-0001:0", "batch-0002:0"]);
+    expect(attempts).toEqual(["batch-0001:0", "batch-0002:0", "batch-0001:1"]);
 
     retrySleep.resolve("elapsed");
     await runPromise;
@@ -515,10 +515,44 @@ describe("template batch pipeline coordinator", () => {
     expect(attempts).toEqual([
       "batch-0001:0",
       "batch-0002:0",
-      "batch-0002:0",
       "batch-0001:1",
+      "batch-0002:0",
       "batch-0002:1"
     ]);
+  });
+
+  it("reports the actual retry wait and timer wake-up delay", async () => {
+    const onRetryWaitCompleted = vi.fn();
+    const now = vi.fn().mockReturnValueOnce(1000).mockReturnValueOnce(62500);
+    let firstAttempt = true;
+
+    await runTemplateBatchPipelines({
+      batches: [batches[0]],
+      windows: [windows[0]],
+      retryIntervalMs: 60000,
+      sleep: vi.fn(async () => "elapsed" as const),
+      now,
+      async processWindow() {
+        if (firstAttempt) {
+          firstAttempt = false;
+          throw new Error("temporary provider failure");
+        }
+        return processResult(1, 0, 1);
+      },
+      onProgress: vi.fn(),
+      onBatchFailure: vi.fn(),
+      onRetryWaitCompleted
+    });
+
+    expect(onRetryWaitCompleted).toHaveBeenCalledWith({
+      batch: batches[0],
+      window: windows[0],
+      windowIndex: 0,
+      retryDelayMs: 60000,
+      sleepResult: "elapsed",
+      actualWaitMs: 61500,
+      wakeDelayMs: 1500
+    });
   });
 
   it.each([-1, 0.5, Number.NaN, Number.POSITIVE_INFINITY])(

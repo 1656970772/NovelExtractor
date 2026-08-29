@@ -9,6 +9,7 @@ interface JobFailureRetryDefaultsTestShape {
 }
 
 interface LlmFailurePolicyDefaultsTestShape {
+  requestAttemptTimeoutMs: number;
   nonRetryableContextLimitFragments: string[];
   sensitiveInputHttpStatuses: number[];
   sensitiveInputErrorCodes: string[];
@@ -885,7 +886,10 @@ describe("config invariants", () => {
       withLlmFailurePolicyDefaults({ maxAutoFallbackRoundsPerWindow: 0 }),
       /max auto fallback rounds/i
     );
-
+    expectInvariantViolation(
+      withLlmFailurePolicyDefaults({ requestAttemptTimeoutMs: 0 }),
+      /request attempt timeout/i
+    );
   });
 });
 
@@ -923,6 +927,7 @@ function withLlmFailurePolicyDefaults(
   const config = getDefaultConfig();
   (config as unknown as { llmFailurePolicyDefaults: LlmFailurePolicyDefaultsTestShape })
     .llmFailurePolicyDefaults = {
+      requestAttemptTimeoutMs: 180000,
       nonRetryableContextLimitFragments: ["context_length_exceeded", "maximum context length"],
       sensitiveInputHttpStatuses: [400, 403],
       sensitiveInputErrorCodes: ["image_content_policy_violation"],

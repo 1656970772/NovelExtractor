@@ -307,6 +307,7 @@ interface RuntimeChatClient {
     onRequestPrepared?: (snapshot: PreparedChatCompletionRequest) => void | Promise<void>;
     onTokenPlanWait?: (delayMs: number) => void | Promise<void>;
     waitForTokenPlan?: (delayMs: number) => Promise<void>;
+    signal?: AbortSignal;
   }): Promise<ChatCompletionResult>;
   currentCandidate(): ModelFallbackCandidate;
   contextWindowTokens(): number | undefined;
@@ -1405,6 +1406,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
   }
 
   function createStagedRuntimeModelAdapter(input: {
+    abortSignal: AbortSignal;
     batch: TemplateBatchRuntimeBatch;
     batchLogger: TaskTextLogger;
     chatClient: RuntimeChatClient;
@@ -1467,6 +1469,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
                 tools: toolDefinitions,
                 toolChoice: request.toolChoice,
                 manifest: request.context.manifest,
+                signal: input.abortSignal,
                 candidateRequirement: {
                   inputChars: request.context.manifest.inputChars,
                   estimatedOutputChars: request.context.manifest.estimatedOutputChars,
@@ -1844,6 +1847,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
 
       return new OpenAiCompatibleClient(provider, llmCredentialStore, {
         fetch: options.fetch,
+        attemptTimeoutMs: DEFAULT_CONFIG.llmFailurePolicyDefaults.requestAttemptTimeoutMs,
         ...(activeSensitiveRecoveryManifest === undefined
           ? {}
           : { retry: { maxAttempts: 1 } }),
@@ -2139,7 +2143,8 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
               messages: chatInput.messages,
               tools: chatInput.tools,
               toolChoice: chatInput.toolChoice,
-              onRequestPrepared: chatInput.onRequestPrepared
+              onRequestPrepared: chatInput.onRequestPrepared,
+              signal: chatInput.signal
             });
             if (
               activeAvailabilitySession === callFallbackState &&
@@ -3105,6 +3110,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
         throw new Error(`Missing rules semantic hash for staged template ${template.id}`);
       }
       const modelAdapter = createStagedRuntimeModelAdapter({
+        abortSignal: input.abortSignal,
         batch: input.batch,
         batchLogger: input.batchLogger,
         chatClient: input.chatClient,
@@ -3597,6 +3603,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
             const contextBudget = resolveStagedContextBudget(chatClient.contextWindowTokens());
             const bootstrapWindowId = `staged-index-bootstrap-${template.id}`;
             const modelAdapter = createStagedRuntimeModelAdapter({
+              abortSignal: runtimeControls.abortSignal,
               batch,
               batchLogger,
               chatClient,
@@ -3743,6 +3750,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
             schedulingStrategy:
               DEFAULT_CONFIG.templateBatchConcurrencyDefaults.schedulingStrategy,
             maxLeadWindows: DEFAULT_CONFIG.templateBatchConcurrencyDefaults.maxLeadWindows,
+            now: monotonicNow,
             async onConcurrencyChanged(snapshot) {
               await options.taskLogger?.append(["上下文", "自适应并发"], {
                 状态: "逐步增加",
@@ -3887,6 +3895,26 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
                   totalWindowCount: runtimeInput.windows.length
                 })
               );
+            },
+            async onRetryWaitCompleted({
+              batch,
+              window,
+              windowIndex,
+              retryDelayMs,
+              sleepResult,
+              actualWaitMs,
+              wakeDelayMs
+            }) {
+              const batchLogger = requireBatchValue(batchLoggerById, batch.batchId, "logger");
+              await batchLogger.append(["错误", "批次重试唤醒"], {
+                批次ID: batch.batchId,
+                窗口ID: window.windowId,
+                窗口序号: windowIndex + 1,
+                计划等待毫秒: retryDelayMs,
+                实际等待毫秒: actualWaitMs,
+                唤醒延迟毫秒: wakeDelayMs,
+                唤醒原因: sleepResult === "elapsed" ? "定时器到期" : "运行状态变化"
+              });
             }
           });
         }

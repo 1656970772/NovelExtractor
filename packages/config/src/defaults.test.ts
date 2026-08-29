@@ -329,6 +329,7 @@ describe("default config", () => {
       nonAutoRetryableFailureCodes: ["STAGED_MATCH_REJECTION_LIMIT_EXCEEDED"]
     });
     expect(getDefaultConfig().llmFailurePolicyDefaults).toEqual({
+      requestAttemptTimeoutMs: 180000,
       nonRetryableContextLimitFragments: expect.arrayContaining([
         "context_length_exceeded",
         "maximum context length",

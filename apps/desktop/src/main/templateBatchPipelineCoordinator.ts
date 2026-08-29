@@ -47,6 +47,7 @@ export interface RunTemplateBatchPipelinesInput<
   maxLeadWindows?: number;
   concurrencyRamp?: AdaptiveConcurrencyRamp;
   sleep(ms: number): Promise<"elapsed" | "woken">;
+  now?(): number;
   onConcurrencyChanged?(snapshot: AdaptiveConcurrencySnapshot): Promise<void> | void;
   onFatalStop?(error: unknown): void;
   waitForRunPermission?(): Promise<void>;
@@ -70,6 +71,15 @@ export interface RunTemplateBatchPipelinesInput<
     windowIndex: number;
     error: unknown;
     nextRetryDelayMs: number;
+  }): Promise<void> | void;
+  onRetryWaitCompleted?(input: {
+    batch: TBatch;
+    window: TWindow;
+    windowIndex: number;
+    retryDelayMs: number;
+    sleepResult: "elapsed" | "woken";
+    actualWaitMs: number;
+    wakeDelayMs: number;
   }): Promise<void> | void;
 }
 
@@ -121,6 +131,27 @@ export async function runTemplateBatchPipelines<
     throwIfStopped();
   }
 
+  async function waitForBatchRetry(
+    batch: TBatch,
+    window: TWindow,
+    windowIndex: number
+  ): Promise<"elapsed" | "woken"> {
+    const now = input.now ?? Date.now;
+    const waitStartedAtMs = now();
+    const sleepResult = await input.sleep(input.retryIntervalMs);
+    const actualWaitMs = Math.max(0, now() - waitStartedAtMs);
+    await input.onRetryWaitCompleted?.({
+      batch,
+      window,
+      windowIndex,
+      retryDelayMs: input.retryIntervalMs,
+      sleepResult,
+      actualWaitMs,
+      wakeDelayMs: Math.max(0, actualWaitMs - input.retryIntervalMs)
+    });
+    return sleepResult;
+  }
+
   async function runBatch(batch: TBatch): Promise<void> {
     try {
       for (let windowIndex = 0; windowIndex < input.windows.length; windowIndex += 1) {
@@ -148,7 +179,7 @@ export async function runTemplateBatchPipelines<
             });
             throwIfStopped();
 
-            const sleepResult = await input.sleep(input.retryIntervalMs);
+            const sleepResult = await waitForBatchRetry(batch, window, windowIndex);
             throwIfStopped();
             if (sleepResult === "woken") {
               await waitForRunPermission();
@@ -227,10 +258,10 @@ export async function runTemplateBatchPipelines<
       return states.every((state) => state.status === "done");
     }
 
-    function minimumUnfinishedWindowIndex(): number | undefined {
+    function minimumRunnableWindowIndex(): number | undefined {
       let minimum: number | undefined;
       for (const state of states) {
-        if (state.status === "done") {
+        if (state.status === "done" || state.status === "retrying") {
           continue;
         }
         minimum =
@@ -254,7 +285,7 @@ export async function runTemplateBatchPipelines<
     }
 
     function selectNextReadyBatch(): BatchState | undefined {
-      const minimumWindowIndex = minimumUnfinishedWindowIndex();
+      const minimumWindowIndex = minimumRunnableWindowIndex();
       if (minimumWindowIndex === undefined) {
         return undefined;
       }
@@ -292,7 +323,12 @@ export async function runTemplateBatchPipelines<
       retryWaiterCount += 1;
       void (async () => {
         try {
-          const sleepResult = await input.sleep(input.retryIntervalMs);
+          const window = input.windows[state.windowIndex];
+          const sleepResult = await waitForBatchRetry(
+            state.batch,
+            window,
+            state.windowIndex
+          );
           throwIfStopped();
           if (sleepResult === "woken") {
             await waitForRunPermission();

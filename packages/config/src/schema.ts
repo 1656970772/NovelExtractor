@@ -391,6 +391,7 @@ export interface MiniMaxTokenPlanWaitDefaults {
 }
 
 export interface LlmFailurePolicyDefaults {
+  requestAttemptTimeoutMs: number;
   nonRetryableContextLimitFragments: string[];
   toolChoiceUnsupportedMessageFragments: string[];
   sensitiveInputHttpStatuses: number[];
