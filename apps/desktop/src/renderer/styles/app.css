@@ -612,17 +612,16 @@ p {
   gap: 12px;
   align-items: stretch;
   min-height: 0;
-  overflow-x: hidden;
-  overflow-y: auto;
-  padding-right: 2px;
-  scrollbar-width: thin;
+  overflow: hidden;
 }
 
 .extraction-layout__stack {
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: 12px;
-  align-content: start;
   min-width: 0;
+  min-height: 0;
+  overflow: hidden;
 }
 
 @media (max-width: 1080px) {
@@ -1104,6 +1103,22 @@ p {
 .novel-library-panel,
 .parameters-panel {
   align-content: start;
+}
+
+.novel-library-panel {
+  flex: 1 1 0;
+  grid-template-rows: auto minmax(0, 1fr);
+  min-height: 0;
+  overflow: hidden;
+}
+
+.novel-library-panel > .novel-book-list {
+  align-content: start;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  padding-right: 2px;
+  scrollbar-width: thin;
 }
 
 .jobs-panel {

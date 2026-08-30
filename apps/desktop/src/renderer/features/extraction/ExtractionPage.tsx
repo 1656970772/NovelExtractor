@@ -20,7 +20,6 @@ import {
 } from "./extractionViewModel";
 import { getDefaultTemplateViews, type TemplateView } from "../templates/templateViewModel";
 import { TemplateUploadPanel } from "../templates/TemplateUploadPanel";
-import { useTransientScrollbar } from "./useTransientScrollbar";
 
 export type { ExtractionBook, ExtractionJob } from "./extractionViewModel";
 
@@ -98,7 +97,6 @@ export function ExtractionPage({
     createExtractionFormState({ books, providerOptions, templates, defaults, selectedTemplateIds })
   );
   const [localCreateError, setLocalCreateError] = useState<string | undefined>();
-  const layoutScrollbar = useTransientScrollbar();
 
   useEffect(() => {
     setFormState((currentState) =>
@@ -167,16 +165,7 @@ export function ExtractionPage({
         ) : null}
       </div>
 
-      <div
-        className={[
-          "extraction-layout",
-          "transient-scrollbar",
-          layoutScrollbar.isScrollbarActive ? "transient-scrollbar--active" : undefined
-        ]
-          .filter(Boolean)
-          .join(" ")}
-        onScroll={layoutScrollbar.onScroll}
-      >
+      <div className="extraction-layout">
         <div className="extraction-layout__stack">
           <UploadNovelPanel
             uploadError={uploadError}

@@ -1373,7 +1373,7 @@ describe("ExtractionPage", () => {
       const { container } = render(
         <ExtractionPage
           providerOptions={providerOptionsForTest}
-          books={[]}
+          books={[uploadedBookForTest]}
           jobs={[
             { id: "job-1", status: "completed", progressText: "完成 1" },
             { id: "job-2", status: "completed", progressText: "完成 2" }
@@ -1382,31 +1382,32 @@ describe("ExtractionPage", () => {
         />
       );
 
-      const layout = container.querySelector(".extraction-layout");
+      const novelList = container.querySelector(".novel-library-panel > .novel-book-list");
       const jobList = container.querySelector(".jobs-panel > .job-list");
-      expect(layout).toBeInstanceOf(HTMLElement);
+      expect(novelList).toBeInstanceOf(HTMLElement);
       expect(jobList).toBeInstanceOf(HTMLElement);
-      expect(layout).toHaveClass("transient-scrollbar");
+      expect(container.querySelector(".extraction-layout")).not.toHaveClass("transient-scrollbar");
+      expect(novelList).toHaveClass("transient-scrollbar");
       expect(jobList).toHaveClass("transient-scrollbar");
-      expect(layout).not.toHaveClass("transient-scrollbar--active");
+      expect(novelList).not.toHaveClass("transient-scrollbar--active");
       expect(jobList).not.toHaveClass("transient-scrollbar--active");
 
-      fireEvent.scroll(layout as HTMLElement);
+      fireEvent.scroll(novelList as HTMLElement);
       fireEvent.scroll(jobList as HTMLElement);
 
-      expect(layout).toHaveClass("transient-scrollbar--active");
+      expect(novelList).toHaveClass("transient-scrollbar--active");
       expect(jobList).toHaveClass("transient-scrollbar--active");
 
       act(() => {
         vi.advanceTimersByTime(499);
       });
-      expect(layout).toHaveClass("transient-scrollbar--active");
+      expect(novelList).toHaveClass("transient-scrollbar--active");
       expect(jobList).toHaveClass("transient-scrollbar--active");
 
       act(() => {
         vi.advanceTimersByTime(1);
       });
-      expect(layout).not.toHaveClass("transient-scrollbar--active");
+      expect(novelList).not.toHaveClass("transient-scrollbar--active");
       expect(jobList).not.toHaveClass("transient-scrollbar--active");
     } finally {
       vi.useRealTimers();

@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { ChangeEvent, DragEvent } from "react";
 import type { ExtractionBook } from "./extractionViewModel";
+import { useTransientScrollbar } from "./useTransientScrollbar";
 
 const NOVEL_FILE_ACCEPT = ".txt,.md,text/plain,text/markdown";
 const SUPPORTED_NOVEL_FILE_EXTENSIONS = [".txt", ".md"] as const;
@@ -135,6 +136,8 @@ export function NovelBookList({
   selectedBookId,
   onSelectBook
 }: NovelBookListProps) {
+  const listScrollbar = useTransientScrollbar();
+
   return (
     <section className="tool-panel novel-library-panel" aria-labelledby="novel-library-title">
       <div className="panel-heading">
@@ -145,7 +148,17 @@ export function NovelBookList({
       {books.length === 0 ? (
         <p className="empty-text">暂无书籍可提取</p>
       ) : (
-        <ul className="entity-list novel-book-list">
+        <ul
+          className={[
+            "entity-list",
+            "novel-book-list",
+            "transient-scrollbar",
+            listScrollbar.isScrollbarActive ? "transient-scrollbar--active" : undefined
+          ]
+            .filter(Boolean)
+            .join(" ")}
+          onScroll={listScrollbar.onScroll}
+        >
           {books.map((book) => {
             const isSelected = book.id === selectedBookId;
             return (

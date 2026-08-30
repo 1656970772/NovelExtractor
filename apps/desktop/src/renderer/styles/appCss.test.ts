@@ -47,10 +47,13 @@ describe("app css template modal layout", () => {
     expect(compactBreakpointRule).toContain("grid-template-columns: 1fr");
   });
 
-  it("keeps the extraction task queue scroll inside the jobs panel on desktop", () => {
+  it("keeps extraction scrolling inside the novel and task lists on desktop", () => {
     const extractionMainRule = getRuleBody(".workbench-main--extraction");
     const extractionPageRule = getRuleBody(".extraction-page");
     const extractionLayoutRule = getRuleBody(".extraction-layout");
+    const extractionStackRule = getRuleBody(".extraction-layout__stack");
+    const novelPanelRule = getRuleBody(".novel-library-panel");
+    const novelListRule = getRuleBody(".novel-library-panel > .novel-book-list");
     const jobsPanelRule = getRuleBody(".jobs-panel");
     const jobListRule = getRuleBody(".jobs-panel > .job-list");
 
@@ -60,11 +63,21 @@ describe("app css template modal layout", () => {
     expect(extractionPageRule).toContain("grid-template-rows: auto minmax(0, 1fr)");
     expect(extractionLayoutRule).toContain("min-height: 0");
     expect(extractionLayoutRule).toContain("align-items: stretch");
-    expect(extractionLayoutRule).toContain("overflow-y: auto");
-    expect(extractionLayoutRule).toContain("overflow-x: hidden");
-    expect(extractionLayoutRule).toContain("scrollbar-width: thin");
+    expect(extractionLayoutRule).toContain("overflow: hidden");
+    expect(extractionLayoutRule).not.toContain("overflow-y: auto");
     expect(appCss).toContain(".workbench-main--extraction {\n    overflow: auto;");
     expect(appCss).toContain("overflow: visible");
+    expect(extractionStackRule).toContain("display: flex");
+    expect(extractionStackRule).toContain("flex-direction: column");
+    expect(extractionStackRule).toContain("min-height: 0");
+    expect(extractionStackRule).toContain("overflow: hidden");
+    expect(novelPanelRule).toContain("flex: 1 1 0");
+    expect(novelPanelRule).toContain("grid-template-rows: auto minmax(0, 1fr)");
+    expect(novelPanelRule).toContain("min-height: 0");
+    expect(novelPanelRule).toContain("overflow: hidden");
+    expect(novelListRule).toContain("min-height: 0");
+    expect(novelListRule).toContain("overflow-y: auto");
+    expect(novelListRule).toContain("overflow-x: hidden");
     expect(jobsPanelRule).toContain("grid-template-rows: auto auto minmax(0, 1fr)");
     expect(jobsPanelRule).toContain("overflow: hidden");
     expect(jobListRule).toContain("min-height: 0");
