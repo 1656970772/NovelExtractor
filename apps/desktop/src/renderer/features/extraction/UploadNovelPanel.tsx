@@ -17,8 +17,13 @@ export interface UploadNovelPanelProps {
 
 export interface NovelBookListProps {
   books: readonly ExtractionBook[];
+  bulkCandidateCount?: number;
+  bulkDisabled?: boolean;
   disabled?: boolean;
+  isBulkCreating?: boolean;
   selectedBookId?: string;
+  templateCount?: number;
+  onBulkExtract?: () => void;
   onSelectBook?: (bookId: string) => void;
 }
 
@@ -132,8 +137,13 @@ export function UploadNovelPanel({
 
 export function NovelBookList({
   books,
+  bulkCandidateCount = 0,
+  bulkDisabled = false,
   disabled = false,
+  isBulkCreating = false,
   selectedBookId,
+  templateCount = 0,
+  onBulkExtract,
   onSelectBook
 }: NovelBookListProps) {
   const listScrollbar = useTransientScrollbar();
@@ -142,7 +152,23 @@ export function NovelBookList({
     <section className="tool-panel novel-library-panel" aria-labelledby="novel-library-title">
       <div className="panel-heading">
         <h2 id="novel-library-title">小说</h2>
-        <span>{books.length} 本</span>
+        <div className="panel-heading__actions">
+          <span>{books.length} 本</span>
+          <button
+            className="button button--secondary button--compact novel-library-panel__bulk-button"
+            disabled={
+              disabled ||
+              bulkDisabled ||
+              isBulkCreating ||
+              bulkCandidateCount === 0 ||
+              !onBulkExtract
+            }
+            onClick={onBulkExtract}
+            type="button"
+          >
+            {isBulkCreating ? "正在加入队列…" : `提取未处理小说（${bulkCandidateCount}）`}
+          </button>
+        </div>
       </div>
 
       {books.length === 0 ? (
@@ -169,6 +195,9 @@ export function NovelBookList({
                 key={book.id}
               >
                 <strong title={book.displayName}>{book.displayName}</strong>
+                <span className="novel-book-list__template-progress">
+                  已提取 {Math.min(Math.max(0, book.extractedTemplateCount ?? 0), templateCount)}/{templateCount}
+                </span>
                 <button
                   aria-label={`提取 ${book.displayName}`}
                   aria-pressed={isSelected}

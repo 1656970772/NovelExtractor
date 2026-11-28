@@ -1257,11 +1257,20 @@ function normalizeNewMatchArguments(value: unknown): unknown {
   if (
     !isRecord(value) ||
     value.result !== "new" ||
-    value.createCandidateCard !== true ||
-    value.matchedCardIds !== undefined
+    value.createCandidateCard !== true
   ) {
     return value;
   }
+
+  const matchedCardIds = value.matchedCardIds;
+  if (
+    matchedCardIds !== undefined &&
+    (!Array.isArray(matchedCardIds) ||
+      !matchedCardIds.every((cardId) => typeof cardId === "string" && cardId.trim().length === 0))
+  ) {
+    return value;
+  }
+
   return { ...value, matchedCardIds: [] };
 }
 
@@ -2455,10 +2464,23 @@ async function matchCandidateBatch(input: {
 }): Promise<Array<{ match: BatchMatchResponse; retrieval: ReportCardRetrievalServiceResult }>> {
   const context = createBatchMatchContext(input.pipeline, input.index, input.items, input.batchId);
   // A provider sensitivity rejection cannot identify which member of a batch
-  // caused it. Keep the batch request unclassified and let the caller retry
-  // the established candidate-scoped path, where skip/recovery is attributable.
+  // caused it. Hide both sensitivity-attribution sources from requestModel and
+  // let the caller retry the established candidate-scoped path, where
+  // skip/recovery is attributable.
+  const retryModelFallback = input.pipeline.retryModelFallback;
   const requestPipeline = input.pipeline.sensitiveInput
-    ? { ...input.pipeline, sensitiveInput: undefined }
+    ? {
+        ...input.pipeline,
+        sensitiveInput: undefined,
+        ...(retryModelFallback === undefined
+          ? {}
+          : {
+              retryModelFallback: {
+                ...retryModelFallback,
+                sensitiveRecoveryManifest: () => undefined
+              }
+            })
+      }
     : input.pipeline;
   const results = await requestValidatedSingleToolCallWithCorrection({
     pipeline: requestPipeline,

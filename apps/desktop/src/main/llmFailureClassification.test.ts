@@ -1,4 +1,4 @@
-import type { LlmFailurePolicyDefaults } from "@novel-extractor/config";
+import { getDefaultConfig, type LlmFailurePolicyDefaults } from "@novel-extractor/config";
 import { OpenAiCompatibleRequestError } from "@novel-extractor/llm";
 import { describe, expect, it } from "vitest";
 import {
@@ -37,6 +37,22 @@ describe("isSensitiveInputFailure", () => {
     });
 
     expect(isSensitiveInputFailure(error, defaults)).toBe(true);
+  });
+
+  it("recognizes MiniMax HTTP 422 input-sensitive errors from the default policy", () => {
+    const error = new OpenAiCompatibleRequestError("HTTP 422 Unprocessable Entity", "http", {
+      status: 422,
+      body: {
+        type: "error",
+        error: {
+          type: "unprocessable_entity_error",
+          message: "input new_sensitive (1026)",
+          http_code: "422"
+        }
+      }
+    });
+
+    expect(isSensitiveInputFailure(error, getDefaultConfig().llmFailurePolicyDefaults)).toBe(true);
   });
 
   it("does not classify echoed sensitive fragments outside the structured provider error", () => {

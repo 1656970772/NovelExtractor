@@ -12,6 +12,8 @@ afterEach(() => cleanup());
 const settings: DesktopSettingsDto = {
   defaultProjectStorageDirectory: "C:\\NovelExtractor\\projects",
   effectiveProjectStorageDirectory: "C:\\NovelExtractor\\projects",
+  detailedRuntimeLogsEnabled: false,
+  maxConcurrentJobs: 1,
   retryModels: [
     { providerConfigId: "deepseek", modelId: "deepseek-v4-flash" },
     { providerConfigId: "minimax", modelId: "MiniMax-M2.7" }
@@ -68,17 +70,23 @@ function renderModal(
   overrides: Partial<ComponentProps<typeof StorageSettingsModal>> = {}
 ) {
   const onSaveSettings = vi.fn().mockResolvedValue(undefined);
+  const onClearCompletedDetailedLogs = vi.fn().mockResolvedValue({
+    completedJobCount: 2,
+    clearedFileCount: 5,
+    freedBytes: 2048
+  });
   const props: ComponentProps<typeof StorageSettingsModal> = {
     open: true,
     providers,
     settings,
     onClose: vi.fn(),
+    onClearCompletedDetailedLogs,
     onSaveSettings,
     ...overrides
   };
 
   render(<StorageSettingsModal {...props} />);
-  return { onSaveSettings };
+  return { onClearCompletedDetailedLogs, onSaveSettings };
 }
 
 describe("StorageSettingsModal retry models", () => {
@@ -211,5 +219,63 @@ describe("StorageSettingsModal retry models", () => {
         mergeBatchSize: 5
       }
     });
+  });
+
+  it("shows and saves the novel-level concurrency separately from batching", async () => {
+    const user = userEvent.setup();
+    const { onSaveSettings } = renderModal();
+
+    await user.click(screen.getByRole("button", { name: "提取" }));
+    const concurrencyInput = screen.getByRole("spinbutton", {
+      name: "同时运行的小说任务数"
+    });
+
+    expect(concurrencyInput).toHaveAttribute("min", "1");
+    expect(concurrencyInput).toHaveAttribute("max", "10");
+    expect(concurrencyInput).toHaveValue(1);
+    expect(screen.getByText(/这不会改变单本小说内部的模板批次大小/)).toBeInTheDocument();
+    expect(screen.getByText(/范围 1-10，默认 1/)).toBeInTheDocument();
+    expect(screen.getByText(/设为 1 时一本完成后再运行下一本/)).toBeInTheDocument();
+
+    await user.clear(concurrencyInput);
+    await user.type(concurrencyInput, "11");
+    expect(concurrencyInput).toBeInvalid();
+    await user.click(screen.getByRole("button", { name: "保存设置" }));
+    expect(onSaveSettings).not.toHaveBeenCalled();
+
+    await user.clear(concurrencyInput);
+    await user.type(concurrencyInput, "4");
+    await user.click(screen.getByRole("button", { name: "保存设置" }));
+
+    expect(onSaveSettings).toHaveBeenCalledWith({
+      projectStorageDirectory: undefined,
+      maxConcurrentJobs: 4,
+      retryModels: settings.retryModels
+    });
+  });
+
+  it("defaults detailed logs off and requires confirmation before clearing completed logs", async () => {
+    const user = userEvent.setup();
+    const { onClearCompletedDetailedLogs, onSaveSettings } = renderModal();
+
+    await user.click(screen.getByRole("button", { name: "日志" }));
+    const detailedLogSwitch = screen.getByRole("checkbox", { name: "记录详细运行日志" });
+    expect(detailedLogSwitch).not.toBeChecked();
+
+    await user.click(detailedLogSwitch);
+    await user.click(screen.getByRole("button", { name: "保存设置" }));
+    expect(onSaveSettings).toHaveBeenCalledWith({
+      projectStorageDirectory: undefined,
+      detailedRuntimeLogsEnabled: true,
+      retryModels: settings.retryModels
+    });
+
+    await user.click(screen.getByRole("button", { name: "清除已完成任务详细日志" }));
+    expect(onClearCompletedDetailedLogs).not.toHaveBeenCalled();
+    expect(screen.getByText(/请再次点击确认清除/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "再次确认清除" }));
+    expect(onClearCompletedDetailedLogs).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText(/已清理 2 个已完成任务的 5 个详细日志，释放 2.0 KB/)).toBeInTheDocument();
   });
 });

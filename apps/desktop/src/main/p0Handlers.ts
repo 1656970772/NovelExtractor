@@ -26,6 +26,7 @@ import type { JobRuntime, JobRuntimeError, JobRuntimeState, TokenUsage } from "@
 import type { FetchLike } from "@novel-extractor/llm";
 import { renderSafeMarkdown } from "@novel-extractor/markdown/preview";
 import { deleteBookGeneratedReportArtifacts } from "./bookReportDeletion";
+import { createCharacterGraphHandlers } from "./characterGraphService";
 import { createMemoryCredentialStore, type MemoryCredentialStore } from "./credentials";
 import {
   canAutomaticallyRetryFailure,
@@ -47,9 +48,19 @@ import {
 } from "./projectRuntimeStore";
 import { createFileProjectStore, type MainProjectStore } from "./projectStore";
 import { createMemoryProviderStore, type MainProviderStore } from "./providerStore";
-import { appendTaskTextLogEntry, createTaskTextLogger, type TaskTextLogger } from "./taskTextLogger";
+import {
+  appendTaskTextLogEntry,
+  clearDetailedTaskLogs,
+  createTaskTextLogger,
+  serializeErrorForTaskLog,
+  type TaskTextLogger
+} from "./taskTextLogger";
 import { TEMPLATE_BATCH_COVERAGE_RELATIVE_DIRECTORY } from "./templateBatchArtifacts";
-import { createWindowRunService, type WindowRunArtifacts } from "./windowRunService";
+import {
+  createWindowRunService,
+  toFormalReportFileName,
+  type WindowRunArtifacts
+} from "./windowRunService";
 import type {
   CreateJobDto,
   InputSummaryDto,
@@ -65,7 +76,7 @@ import type {
   TemplateSelectionDto
 } from "../shared/ipcTypes";
 
-type P0Handlers = Pick<
+export type P0Handlers = Pick<
   DesktopIpcHandlers,
   | "project:create"
   | "project:list"
@@ -89,7 +100,10 @@ type P0Handlers = Pick<
   | "jobs:readLog"
   | "jobs:openLog"
   | "jobs:openOutputDirectory"
+  | "logs:clearCompletedDetailed"
   | "reports:preview"
+  | "graph:get"
+  | "graph:source"
 >;
 
 type P0JobRecord = ProjectRuntimeJobRecord;
@@ -121,6 +135,7 @@ export interface P0IpcHandlersOptions {
   /** Undefined keeps the legacy automatic fallback order; arrays are complete retry lists. */
   getRetryModels?: () => readonly RetryModelRefDto[] | undefined;
   getStagedBatching?: () => StagedBatchingSettingsDto;
+  getDetailedRuntimeLogsEnabled?: () => boolean;
   estimateRandom?: () => number;
   onJobUpdated?: (job: JobDto) => void;
   jobSchedulerDefaults?: Partial<NovelExtractorConfig["jobSchedulerDefaults"]>;
@@ -165,23 +180,31 @@ function createSequentialIdGenerator(): IdGenerator {
   };
 }
 
+export interface P0IpcRuntime {
+  handlers: P0Handlers;
+  setMaxConcurrentJobs(maxConcurrentJobs: number): void;
+}
+
 export function createCollisionSafeIdGenerator(
   delegate: IdGenerator,
   isIdTaken: (id: string) => boolean,
-  retryLimit = REPORT_ID_COLLISION_RETRY_LIMIT
+  retryLimit = REPORT_ID_COLLISION_RETRY_LIMIT,
+  knownIdCount: () => number = () => 0
 ): IdGenerator {
   const reservedIds = new Set<string>();
 
   return {
     createId(prefix) {
-      for (let attempt = 0; attempt < retryLimit; attempt += 1) {
+      const existingIdCount = Math.max(0, Math.floor(knownIdCount()));
+      const maxAttempts = retryLimit + existingIdCount + reservedIds.size;
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         const id = delegate.createId(prefix);
         if (!reservedIds.has(id) && !isIdTaken(id)) {
           reservedIds.add(id);
           return id;
         }
       }
-      throw new Error(`Unable to allocate a unique ${prefix ?? "id"} after ${retryLimit} attempts.`);
+      throw new Error(`Unable to allocate a unique ${prefix ?? "id"} after ${maxAttempts} attempts.`);
     }
   };
 }
@@ -1044,7 +1067,7 @@ function toReportDto(report: ReportAsset): ReportDto {
   };
 }
 
-export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handlers {
+export function createP0IpcRuntime(options: P0IpcHandlersOptions = {}): P0IpcRuntime {
   const clock = options.clock ?? systemClock;
   const createInitialWindowEstimateMs = () => createRandomInitialWindowEstimateMs(options.estimateRandom);
   const idGenerator = options.idGenerator ?? createSequentialIdGenerator();
@@ -1071,12 +1094,15 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
 
   const booksById = new Map<string, Book>();
   const jobsById = new Map<string, P0JobRecord>();
+  const jobsWithDetailedLogCleanup = new Set<string>();
   const pendingAutoRetryRunLogsByJobId = new Map<string, { intervalText: string }>();
   const reportsById = new Map<string, ReportAsset>();
   const reportPathById = new Map<string, string>();
   const reportIdGenerator = createCollisionSafeIdGenerator(
     idGenerator,
-    (id) => reportsById.has(id)
+    (id) => reportsById.has(id),
+    REPORT_ID_COLLISION_RETRY_LIMIT,
+    () => reportsById.size
   );
   const projectRuntimeStoresByRoot = new Map<string, ProjectRuntimeStore>();
   const providerStore = options.providerStore ?? createMemoryProviderStore();
@@ -1218,6 +1244,7 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
       id: job.id,
       bookId: job.bookId,
       status: job.status,
+      isQueued: jobScheduler.isQueued(job.id),
       modelSelectionMode: job.input.modelSelectionMode,
       autoRetryOnFailure: job.input.autoRetryOnFailure,
       progressText: job.progressText,
@@ -1225,7 +1252,7 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
       timing: toJobTimingDto(job, clock.now()),
       output: {
         outputDirectoryLabel: book.displayName,
-        canOpenOutputDirectory: job.status === "completed"
+        canOpenOutputDirectory: job.status === "running" || job.status === "completed"
       },
       inputSummary: toInputSummaryDto(job, book, templates),
       usage: job.usage ? { ...job.usage } : undefined,
@@ -1238,6 +1265,40 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
     };
   }
 
+  async function buildExtractedTemplateCountByBookId(
+    projectId: string,
+    state: ProjectRuntimeState
+  ): Promise<Record<string, number>> {
+    const availableTemplateOutputFileNames = new Set(
+      (await listTemplatesForProject(projectId)).map((template) =>
+        normalizeTemplateOutputFileNameForUniqueness(toFormalReportFileName(template.fileName))
+      )
+    );
+    const extractedOutputFileNamesByBookId = new Map(
+      state.books.map(({ book }) => [book.id, new Set<string>()])
+    );
+
+    for (const report of state.reports) {
+      if (report.reportKind !== "template-output") {
+        continue;
+      }
+      const extractedOutputFileNames = extractedOutputFileNamesByBookId.get(report.bookId);
+      if (!extractedOutputFileNames) {
+        continue;
+      }
+      const normalizedOutputFileName = normalizeTemplateOutputFileNameForUniqueness(
+        report.fileName
+      );
+      if (availableTemplateOutputFileNames.has(normalizedOutputFileName)) {
+        extractedOutputFileNames.add(normalizedOutputFileName);
+      }
+    }
+
+    return Object.fromEntries(
+      [...extractedOutputFileNamesByBookId].map(([bookId, fileNames]) => [bookId, fileNames.size])
+    );
+  }
+
   async function loadProjectRuntime(projectId: string): Promise<ProjectRuntimeDto> {
     const project = await ensureProject(projectId);
     const state = await getProjectRuntimeStore(project).load();
@@ -1245,7 +1306,8 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
 
     return {
       books: state.books.map((record) => record.upload),
-      jobs: await Promise.all(state.jobs.filter((job) => job.status !== "deleted").map(buildJobDto))
+      jobs: await Promise.all(state.jobs.filter((job) => job.status !== "deleted").map(buildJobDto)),
+      extractedTemplateCountByBookId: await buildExtractedTemplateCountByBookId(projectId, state)
     };
   }
 
@@ -1743,6 +1805,26 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
     ].join("，");
   }
 
+  async function readTaskLogRedactionSecrets(): Promise<string[]> {
+    try {
+      const providerConfigs = await providerStore.listProviderConfigs();
+      return [
+        ...new Set(
+          providerConfigs.flatMap((provider) => {
+            if (!provider.apiKeyRef) {
+              return [];
+            }
+            const apiKey = credentialStore.readApiKey(provider.apiKeyRef)?.trim();
+            return apiKey ? [apiKey] : [];
+          })
+        )
+      ];
+    } catch {
+      // Redaction discovery is best-effort and must not prevent a task from starting.
+      return [];
+    }
+  }
+
   async function createTaskLoggerForJob(job: P0JobRecord): Promise<TaskTextLogger> {
     const book = requireBook(job.bookId);
     const project = await ensureProject(book.projectId);
@@ -1751,7 +1833,9 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
       jobId: job.id,
       projectRoot: project.rootPath,
       appVersion: options.getAppVersion?.(),
-      taskInfo: buildTaskInfo(job, book)
+      taskInfo: buildTaskInfo(job, book),
+      detailedRuntimeLogsEnabled: options.getDetailedRuntimeLogsEnabled?.() ?? false,
+      secrets: await readTaskLogRedactionSecrets()
     });
   }
 
@@ -1810,6 +1894,7 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
     const project = await ensureProject(book.projectId);
     await appendTaskTextLogEntry({
       absolutePath: path.join(project.rootPath, job.logFilePath),
+      detailedRuntimeLogsEnabled: options.getDetailedRuntimeLogsEnabled?.() ?? false,
       simpleAbsolutePath: path.join(project.rootPath, deriveSimpleLogFilePath(job.logFilePath)),
       simpleStartedAt: job.timing?.startedAt,
       clock,
@@ -1995,7 +2080,8 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
       providerConfigId: requireStringField(input, "providerConfigId", "模型供应商"),
       modelId: requireStringField(input, "modelId", "模型"),
       modelSelectionMode,
-      autoRetryOnFailure: input.autoRetryOnFailure ?? false,
+      autoRetryOnFailure:
+        input.autoRetryOnFailure ?? defaultConfig.jobFailureRetryDefaults.autoRetryOnFailure,
       singleRunChapterCount,
       extractionChapterCount,
       overlapChapterCount,
@@ -2323,6 +2409,7 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
         providerStore,
         retryModels: options.getRetryModels?.(),
         stagedBatching: options.getStagedBatching?.(),
+        detailedRuntimeLogsEnabled: options.getDetailedRuntimeLogsEnabled?.() ?? false,
         templateBatchFailureRetryIntervalMs,
         tokenPlanWaitGate,
         taskLogger,
@@ -2343,6 +2430,15 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
       }
 
       if (!result.ok) {
+        await taskLogger.append(["错误", "任务"], {
+          任务ID: latestJob.id,
+          书籍ID: latestJob.bookId,
+          错误: getRuntimeErrorReason(result.error),
+          运行时错误码: result.error.code,
+          ...(result.error.code === "job_failed" && result.error.failureCode
+            ? { 失败代码: result.error.failureCode }
+            : {})
+        });
         const failedJob = await updateJob(
           latestJob,
           toTerminalFailurePatch(
@@ -2358,7 +2454,13 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
     } catch (error) {
       if (taskLogger) {
         try {
-          await taskLogger.append(["错误", "任务"], getFailureReason(error));
+          await taskLogger.append(["错误", "任务"], {
+            任务ID: runningJob.id,
+            书籍ID: runningJob.bookId,
+            供应商配置ID: runningJob.input.providerConfigId,
+            模型: runningJob.input.modelId,
+            ...serializeErrorForTaskLog(error)
+          });
         } catch {
           // The job status is the source of truth; logging must not keep it running forever.
         }
@@ -2496,6 +2598,9 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
     job: P0JobRecord,
     runOptions?: RunModelBackedJobOptions
   ): Promise<JobDto> {
+    if (jobsWithDetailedLogCleanup.has(job.id)) {
+      throw new Error("任务详细日志正在清理，请稍后再启动。");
+    }
     const scheduledJob = withRunOptions(job, runOptions);
     try {
       await jobScheduler.enqueue(scheduledJob);
@@ -2569,6 +2674,9 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
   }
 
   async function deleteJobById(jobId: string): Promise<boolean> {
+    if (jobsWithDetailedLogCleanup.has(jobId)) {
+      throw new Error("任务详细日志正在清理，请稍后再删除。");
+    }
     if (jobScheduler.isRunning(jobId) && !activeWindowRuntimes.has(jobId)) {
       throw new Error("运行中的任务正在初始化删除控制，请稍后再试。");
     }
@@ -2665,7 +2773,7 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
     return { deletedJobCount, deletedReportCount };
   }
 
-  return {
+  const handlers: P0Handlers = {
     "project:create": async (input) => {
       const project = await projectStore.createProject(input);
       return {
@@ -2709,6 +2817,11 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
       });
       return result;
     },
+    ...createCharacterGraphHandlers({
+      projectStore,
+      readSnapshot: (project) => getProjectRuntimeStore(project).readSnapshot(),
+      now: () => clock.now()
+    }),
     "books:listReports": async (input) =>
       [...reportsById.values()]
         .filter((report) => report.bookId === input.bookId)
@@ -2834,8 +2947,12 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
         }
         return await buildJobDto(requireJob(job.id));
       }
-      if (jobScheduler.isQueued(job.id)) {
-        throw new Error("排队中的任务暂不支持暂停；可删除排队任务或等待运行。");
+      if (jobScheduler.isQueued(job.id) || (job.status === "failed" && job.input.autoRetryOnFailure)) {
+        jobScheduler.remove(job.id);
+        return await buildJobDto(await updateJob(job, {
+          status: "paused",
+          progressText: "已暂停"
+        }));
       }
       if (job.status === "paused") {
         return await buildJobDto(job);
@@ -2867,7 +2984,7 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
       }
       const updatedJob = await updateJob(job, {
         progressText:
-          job.status === "failed"
+          job.status === "failed" && !jobScheduler.isQueued(job.id)
             ? formatFailedJobProgressText(input.autoRetryOnFailure, job.failureCode)
             : job.progressText,
         input: {
@@ -2900,6 +3017,38 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
       const job = requireJob(input.jobId);
       await openJobOutputDirectory(job);
     },
+    "logs:clearCompletedDetailed": async (input) => {
+      if (!input.confirm) {
+        throw new Error("Clear completed detailed logs confirmation is required");
+      }
+      const project = await ensureProject(input.projectId);
+      const state = await getProjectRuntimeStore(project).load();
+      hydrateProjectRuntimeState(state);
+      const completedJobIds = state.jobs
+        .filter((job) => {
+          const currentJob = jobsById.get(job.id);
+          return (
+            job.status === "completed" &&
+            currentJob?.status === "completed" &&
+            !jobScheduler.isQueued(job.id) &&
+            !jobScheduler.isRunning(job.id)
+          );
+        })
+        .map((job) => job.id);
+      completedJobIds.forEach((jobId) => jobsWithDetailedLogCleanup.add(jobId));
+      try {
+        const result = await clearDetailedTaskLogs({
+          jobIds: completedJobIds,
+          projectRoot: project.rootPath
+        });
+        return {
+          completedJobCount: completedJobIds.length,
+          ...result
+        };
+      } finally {
+        completedJobIds.forEach((jobId) => jobsWithDetailedLogCleanup.delete(jobId));
+      }
+    },
     "reports:preview": async (input) => {
       const report = reportsById.get(input.reportId);
       const reportPath = reportPathById.get(input.reportId);
@@ -2916,4 +3065,15 @@ export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handl
       };
     }
   };
+
+  return {
+    handlers,
+    setMaxConcurrentJobs(maxConcurrentJobs) {
+      jobScheduler.setMaxConcurrentJobs(maxConcurrentJobs);
+    }
+  };
+}
+
+export function createP0IpcHandlers(options: P0IpcHandlersOptions = {}): P0Handlers {
+  return createP0IpcRuntime(options).handlers;
 }

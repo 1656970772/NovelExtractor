@@ -45,6 +45,25 @@ describe("openAiChatAdapter", () => {
     expect(body).not.toHaveProperty("tool_choice");
   });
 
+  it("merges provider request options without allowing them to replace protocol fields", () => {
+    const body = openAiChatAdapter.buildBody({
+      modelId: "MiniMax-M3",
+      messages: [{ role: "user", content: "Extract facts." }],
+      providerOptions: {
+        model: "wrong-model",
+        messages: [],
+        thinking: { type: "disabled" }
+      },
+      tools: []
+    });
+
+    expect(body).toMatchObject({
+      model: "MiniMax-M3",
+      messages: [{ role: "user", content: "Extract facts." }],
+      thinking: { type: "disabled" }
+    });
+  });
+
   it("builds OpenAI Chat function tools with projected nested parameters", () => {
     const body = openAiChatAdapter.buildBody({
       modelId: "gpt-4.1-mini",

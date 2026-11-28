@@ -263,6 +263,26 @@ function formatBriefRetryDelay(value: unknown): string {
   return `${totalSeconds}秒`;
 }
 
+function formatElapsedMilliseconds(elapsedMs: number): string {
+  const normalizedMs = Math.max(0, Math.round(elapsedMs));
+  if (normalizedMs < 1000) {
+    return `${normalizedMs}毫秒`;
+  }
+
+  const totalSeconds = normalizedMs / 1000;
+  if (totalSeconds < 60) {
+    return `${Number(totalSeconds.toFixed(totalSeconds < 10 ? 2 : 1))}秒`;
+  }
+
+  const minutes = Math.floor(totalSeconds / 60);
+  const remainingSeconds = Math.round(totalSeconds % 60);
+  return remainingSeconds > 0 ? `${minutes}分${remainingSeconds}秒` : `${minutes}分钟`;
+}
+
+function formatMemoryBytes(bytes: number): string {
+  return `${Number((Math.max(0, bytes) / (1024 * 1024)).toFixed(1))} MB`;
+}
+
 function compactReason(value: unknown): string {
   const reason = stringField(value, "原因") ?? stringField(value, "错误") ?? asText(value) ?? "未知原因";
   const compact = reason.replace(/\s+/gu, " ").trim();
@@ -447,19 +467,52 @@ function summarizeModelRequest(value: unknown): string {
 }
 
 function summarizeModelResponse(value: unknown): string {
+  const requestElapsedMs = numberField(value, "请求耗时毫秒");
+  const interactionElapsedMs = numberField(value, "交互总耗时毫秒");
+  const requestLogElapsedMs = numberField(value, "请求日志写入耗时毫秒");
+  const requestLogTotalElapsedMs = numberField(value, "请求日志写入累计耗时毫秒");
+  const stage = stringField(value, "阶段");
+  const diagnosticParts = [
+    stage ? `阶段 ${stage}` : undefined,
+    requestElapsedMs === undefined ? undefined : `本次请求 ${formatElapsedMilliseconds(requestElapsedMs)}`,
+    interactionElapsedMs === undefined || interactionElapsedMs === requestElapsedMs
+      ? undefined
+      : `含重试总计 ${formatElapsedMilliseconds(interactionElapsedMs)}`,
+    requestLogElapsedMs === undefined
+      ? undefined
+      : `请求日志写入 ${formatElapsedMilliseconds(requestLogElapsedMs)}`,
+    requestLogTotalElapsedMs === undefined || requestLogTotalElapsedMs === requestLogElapsedMs
+      ? undefined
+      : `请求日志累计 ${formatElapsedMilliseconds(requestLogTotalElapsedMs)}`
+  ].filter((part): part is string => Boolean(part));
+  const diagnosticSuffix = diagnosticParts.length > 0 ? `（${diagnosticParts.join("，")}）` : "";
   const toolCalls = arrayField(value, "工具调用");
   if (toolCalls && toolCalls.length === 0) {
-    return "模型返回：无工具调用";
+    return `模型返回：无工具调用${diagnosticSuffix}`;
   }
   if (toolCalls && toolCalls.length > 0) {
-    return "模型返回：准备读取窗口文本和检查已有报告";
+    return `模型返回：准备读取窗口文本和检查已有报告${diagnosticSuffix}`;
   }
 
   const text = asText(value);
   if (text?.match(/^工具调用:\s*\[\]\s*$/mu)) {
-    return "模型返回：无工具调用";
+    return `模型返回：无工具调用${diagnosticSuffix}`;
   }
-  return "模型返回：准备读取窗口文本和检查已有报告";
+  return `模型返回：准备读取窗口文本和检查已有报告${diagnosticSuffix}`;
+}
+
+function summarizeCoveragePersistencePerformance(value: unknown): string {
+  const totalElapsedMs = numberField(value, "总耗时毫秒") ?? 0;
+  const globalElapsedMs = numberField(value, "全局索引耗时毫秒") ?? 0;
+  const batchElapsedMs = numberField(value, "批次索引耗时毫秒") ?? 0;
+  const rssBytes = numberField(value, "进程RSS字节");
+  const heapUsedBytes = numberField(value, "堆已用字节");
+  const memorySuffix =
+    rssBytes === undefined || heapUsedBytes === undefined
+      ? ""
+      : `，内存 RSS ${formatMemoryBytes(rssBytes)} / 堆 ${formatMemoryBytes(heapUsedBytes)}`;
+
+  return `性能诊断：覆盖索引保存 ${formatElapsedMilliseconds(totalElapsedMs)}（全局 ${formatElapsedMilliseconds(globalElapsedMs)}，批次 ${formatElapsedMilliseconds(batchElapsedMs)}${memorySuffix}）`;
 }
 
 function summarizeRetry(value: unknown): string {
@@ -789,6 +842,8 @@ export function summarizeTaskLogEntry(entry: TaskProgressLogEntry): string {
     message = summarizeModelRequest(entry.value);
   } else if (firstTag === "大模型返回") {
     message = summarizeModelResponse(entry.value);
+  } else if (firstTag === "性能" && secondTag === "覆盖索引持久化") {
+    message = summarizeCoveragePersistencePerformance(entry.value);
   } else if (firstTag === "工具参数错误" && secondTag) {
     message = summarizeToolParameterError(secondTag, entry.value);
   } else if (firstTag === "候选身份复核" && secondTag) {

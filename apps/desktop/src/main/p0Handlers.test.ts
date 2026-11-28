@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
@@ -334,6 +335,9 @@ function createProjectRuntimeStoreFixture(input: {
     async load() {
       return cloneJson(state);
     },
+    async readSnapshot() {
+      return cloneJson(state);
+    },
     async saveUploadedBook(upload) {
       state.books = [
         ...state.books.filter((record) => record.book.id !== upload.book.id),
@@ -411,12 +415,28 @@ describe("P0 desktop IPC handlers", () => {
     expect(generator.createId("report")).toBe("report-3");
   });
 
+  it("allocates past more restored report ids than the collision retry buffer", () => {
+    const restoredIds = new Set(Array.from({ length: 88 }, (_value, index) => `report-${index + 1}`));
+    let nextId = 0;
+    const generator = p0HandlersModule.createCollisionSafeIdGenerator(
+      {
+        createId: (prefix = "id") => `${prefix}-${++nextId}`
+      },
+      (id) => restoredIds.has(id),
+      50,
+      () => restoredIds.size
+    );
+
+    expect(generator.createId("report")).toBe("report-89");
+  });
+
   function createHandlers(p0Options: Record<string, unknown> = {}) {
     return {
       ...createNotImplementedIpcHandlers(),
       ...createP0IpcHandlers({
         workspaceRoot: tempRoot,
         clock: { now: () => fixedNow },
+        getDetailedRuntimeLogsEnabled: () => true,
         ...p0Options
       } as Parameters<typeof createP0IpcHandlers>[0])
     };
@@ -486,6 +506,70 @@ describe("P0 desktop IPC handlers", () => {
       simpleText: await fs.readFile(simpleLogPath, "utf8")
     };
   }
+
+  it("clears detailed logs only for completed jobs in the selected project", async () => {
+    const runtimeStore = createProjectRuntimeStoreFixture();
+    const handlers = createHandlers({ projectRuntimeStoreFactory: () => runtimeStore });
+    const contract = createIpcContract();
+    const book = await contract.invoke(handlers, "books:uploadTxt", {
+      projectId: "project-a",
+      filePath: utf8FixturePath,
+      displayName: "日志清理测试.txt"
+    });
+    const createJobInput = {
+      bookId: book.bookId,
+      templateIds: ["pill-analysis"],
+      providerConfigId: "provider-1",
+      modelId: "mock-model",
+      singleRunChapterCount: 2,
+      extractionChapterCount: 3,
+      overlapChapterCount: 1,
+      templateBatchSize: 1,
+      skipAlreadyExtracted: true
+    } satisfies CreateJobDto;
+    const completedJob = await contract.invoke(handlers, "jobs:create", createJobInput);
+    const failedJob = await contract.invoke(handlers, "jobs:create", createJobInput);
+    const storedJobs = runtimeStore.readState().jobs;
+    await runtimeStore.saveJob({
+      ...(storedJobs.find((job) => job.id === completedJob.id) as ProjectRuntimeJobRecord),
+      status: "completed",
+      progressText: "任务完成"
+    });
+    await runtimeStore.saveJob({
+      ...(storedJobs.find((job) => job.id === failedJob.id) as ProjectRuntimeJobRecord),
+      status: "failed",
+      progressText: "任务失败"
+    });
+
+    const projectRoot = path.join(tempRoot, "projects", "project-a");
+    const completedLogRoot = path.join(projectRoot, "runs", completedJob.id, "logs");
+    const failedLogRoot = path.join(projectRoot, "runs", failedJob.id, "logs");
+    await fs.mkdir(path.join(completedLogRoot, "batches", "batch-0001"), { recursive: true });
+    await fs.mkdir(failedLogRoot, { recursive: true });
+    const completedDetailPath = path.join(completedLogRoot, "run.txt");
+    const completedSimplePath = path.join(completedLogRoot, "run.simple.txt");
+    const completedBatchPath = path.join(completedLogRoot, "batches", "batch-0001", "batch.txt");
+    const failedDetailPath = path.join(failedLogRoot, "run.txt");
+    await fs.writeFile(completedDetailPath, "completed detail", "utf8");
+    await fs.writeFile(completedSimplePath, "GUI progress", "utf8");
+    await fs.writeFile(completedBatchPath, "batch detail", "utf8");
+    await fs.writeFile(failedDetailPath, "failed diagnostic", "utf8");
+
+    await expect(
+      contract.invoke(handlers, "logs:clearCompletedDetailed", {
+        projectId: "project-a",
+        confirm: true
+      })
+    ).resolves.toEqual({
+      completedJobCount: 1,
+      clearedFileCount: 2,
+      freedBytes: Buffer.byteLength("completed detail") + Buffer.byteLength("batch detail")
+    });
+    await expect(fs.readFile(completedDetailPath, "utf8")).resolves.toBe("");
+    await expect(fs.readFile(completedBatchPath, "utf8")).resolves.toBe("");
+    await expect(fs.readFile(completedSimplePath, "utf8")).resolves.toBe("GUI progress");
+    await expect(fs.readFile(failedDetailPath, "utf8")).resolves.toBe("failed diagnostic");
+  });
 
   it("preserves a structured runtime failure code in the persisted job patch", () => {
     const previousJob = {
@@ -1489,6 +1573,7 @@ describe("P0 desktop IPC handlers", () => {
     });
 
     expect(job).toMatchObject({
+      autoRetryOnFailure: true,
       progressText: "进度：0/370 模板窗口",
       progress: {
         completedWindowCount: 0,
@@ -2141,6 +2226,7 @@ describe("P0 desktop IPC handlers", () => {
         singleRunChapterCount: 2,
         extractionChapterCount: 3,
         overlapChapterCount: 1,
+        autoRetryOnFailure: false,
         templateBatchSize: 1,
         skipAlreadyExtracted: false
       });
@@ -2186,7 +2272,7 @@ describe("P0 desktop IPC handlers", () => {
     }
   }, 20000);
 
-  it("cancels a pending failed-job retry when retry policy is disabled", async () => {
+  it.each(["disable", "pause"] as const)("cancels a pending failed-job retry through %s", async (action) => {
     const mockServer = await startMockOpenAiServer({
       expectedApiKey: "sk-auto-retry-cancel",
       respond: () => createFatalStagedResponse()
@@ -2236,15 +2322,18 @@ describe("P0 desktop IPC handlers", () => {
         autoRetryOnFailure: true
       });
       expect(retryEnabledJob.progressText).toBe("任务失败，50ms 后自动续跑");
-      const retryDisabledJob = await contract.invoke(handlers, "jobs:updateRetryPolicy", {
-        jobId: job.id,
-        autoRetryOnFailure: false
-      });
+      const stoppedJob = requireJobDto(action === "pause"
+        ? await contract.invoke(handlers, "jobs:pause", { jobId: job.id })
+        : await contract.invoke(handlers, "jobs:updateRetryPolicy", {
+            jobId: job.id,
+            autoRetryOnFailure: false
+          }));
 
       await new Promise((resolve) => setTimeout(resolve, 80));
 
-      expect(retryDisabledJob.autoRetryOnFailure).toBe(false);
-      expect(retryDisabledJob.progressText).toBe("任务失败");
+      expect(stoppedJob.status).toBe(action === "pause" ? "paused" : "failed");
+      expect(stoppedJob.autoRetryOnFailure).toBe(action === "pause");
+      expect(stoppedJob.progressText).toBe(action === "pause" ? "已暂停" : "任务失败");
       expect(mockServer.requests).toHaveLength(1);
     } finally {
       await mockServer.close();
@@ -2269,8 +2358,10 @@ describe("P0 desktop IPC handlers", () => {
     });
     const contract = createIpcContract();
     const { credentialStore, apiKeyRef } = createCredentialFixture("sk-auto-retry-queued");
+    const onJobUpdated = vi.fn();
     const handlers = createHandlers({
       credentialStore,
+      onJobUpdated,
       failureRetryIntervalMs: 100,
       jobSchedulerDefaults: {
         maxConcurrentJobs: 1,
@@ -2334,6 +2425,7 @@ describe("P0 desktop IPC handlers", () => {
           const queuedRetryJob = requireJobDto(runtime.jobs.find((runtimeJob) => runtimeJob.id === retryJob.id));
           expect(queuedRetryJob).toMatchObject({
             autoRetryOnFailure: true,
+            isQueued: true,
             progressText: "等待可用运行槽",
             status: "failed"
           });
@@ -2341,6 +2433,14 @@ describe("P0 desktop IPC handlers", () => {
         { timeout: 15_000 }
       );
 
+      expect(onJobUpdated).toHaveBeenCalledWith(expect.objectContaining({
+        id: retryJob.id, isQueued: true, progressText: "等待可用运行槽"
+      }));
+      for (const autoRetryOnFailure of [false, true]) {
+        await expect(contract.invoke(handlers, "jobs:updateRetryPolicy", {
+          jobId: retryJob.id, autoRetryOnFailure
+        })).resolves.toMatchObject({ isQueued: true, progressText: "等待可用运行槽" });
+      }
       await new Promise((resolve) => setTimeout(resolve, 250));
       expect(mockServer.requests).toHaveLength(2);
 
@@ -3919,6 +4019,50 @@ describe("P0 desktop IPC handlers", () => {
     ).rejects.toThrow("无法打开目录");
   });
 
+  it("marks the output directory as available while a job is running", async () => {
+    const contract = createIpcContract();
+    const runtimeStore = createProjectRuntimeStoreFixture();
+    const handlers = createHandlers({
+      projectRuntimeStoreFactory: () => runtimeStore
+    });
+    const book = await contract.invoke(handlers, "books:uploadTxt", {
+      projectId: "project-a",
+      filePath: utf8FixturePath,
+      displayName: "运行中小说.txt"
+    });
+    const pendingJob = requireJobDto(
+      await contract.invoke(handlers, "jobs:create", {
+        bookId: book.bookId,
+        templateIds: ["pill-analysis"],
+        providerConfigId: "provider-1",
+        modelId: "mock-model",
+        singleRunChapterCount: 2,
+        extractionChapterCount: 2,
+        overlapChapterCount: 1,
+        templateBatchSize: 1,
+        skipAlreadyExtracted: true
+      })
+    );
+    expect(pendingJob.output?.canOpenOutputDirectory).toBe(false);
+
+    const persistedRuntime = runtimeStore.readState();
+    runtimeStore.load = async () => ({
+      ...persistedRuntime,
+      jobs: persistedRuntime.jobs.map((job) =>
+        job.id === pendingJob.id ? { ...job, status: "running" } : job
+      )
+    });
+
+    const runtime = await contract.invoke(handlers, "projectRuntime:get", {
+      projectId: "project-a"
+    });
+
+    expect(runtime.jobs.find((job) => job.id === pendingJob.id)?.output).toEqual({
+      outputDirectoryLabel: "运行中小说.txt",
+      canOpenOutputDirectory: true
+    });
+  });
+
   it("creates jobs with structured planned window progress instead of chapter count", async () => {
     const contract = createIpcContract();
     const handlers = createHandlers();
@@ -4600,7 +4744,7 @@ describe("P0 desktop IPC handlers", () => {
     expect(runtimeStore.readState()).toMatchObject({ books: [], jobs: [], reports: [] });
     await expect(
       contract.invoke(handlers, "projectRuntime:get", { projectId: project.id })
-    ).resolves.toEqual({ books: [], jobs: [] });
+    ).resolves.toEqual({ books: [], jobs: [], extractedTemplateCountByBookId: {} });
   });
 
   it("reuses the active run when the same job is started concurrently", async () => {
@@ -5132,6 +5276,124 @@ describe("P0 desktop IPC handlers", () => {
     expect(selectionAfterDelete.templateIds).toEqual([globalTemplate.id]);
   });
 
+  it("counts unique extracted outputs for currently available templates by book", async () => {
+    const contract = createIpcContract();
+    const runtimeStore = createProjectRuntimeStoreFixture();
+    const handlers = createHandlers({
+      projectRuntimeStoreFactory: () => runtimeStore
+    });
+    const globalTemplate = await contract.invoke(handlers, "templates:save", {
+      projectId: "project-a",
+      scope: "global",
+      name: "全局聚合模板",
+      fileName: "全局聚合模板.md",
+      body: "全局模板"
+    });
+    await contract.invoke(handlers, "templates:save", {
+      projectId: "project-a",
+      scope: "project",
+      name: "项目聚合模板",
+      fileName: "项目聚合模板.md",
+      body: "项目模板"
+    });
+    const deletedTemplate = await contract.invoke(handlers, "templates:save", {
+      projectId: "project-a",
+      scope: "project",
+      name: "已删除聚合模板",
+      fileName: "已删除聚合模板.md",
+      body: "历史模板"
+    });
+    await contract.invoke(handlers, "templates:delete", {
+      templateId: deletedTemplate.id
+    });
+
+    const firstNovelPath = await writeTempNovel(tempRoot, "counted-book.txt", 1);
+    const secondNovelPath = await writeTempNovel(tempRoot, "empty-book.txt", 1);
+    const firstBook = await contract.invoke(handlers, "books:uploadTxt", {
+      projectId: "project-a",
+      filePath: firstNovelPath,
+      displayName: "有提取结果.txt"
+    });
+    const secondBook = await contract.invoke(handlers, "books:uploadTxt", {
+      projectId: "project-a",
+      filePath: secondNovelPath,
+      displayName: "无提取结果.txt"
+    });
+
+    const reports: ReportAsset[] = [
+      {
+        id: "count-report-global",
+        bookId: firstBook.bookId,
+        fileName: "[报告]全局聚合.md",
+        displayName: "全局结果",
+        reportKind: "template-output",
+        relativePath: "reports/[报告]全局聚合.md",
+        byteSize: 10,
+        createdAt: fixedNow,
+        updatedAt: fixedNow
+      },
+      {
+        id: "count-report-project",
+        bookId: firstBook.bookId,
+        fileName: "[报告]项目聚合.md",
+        displayName: "项目结果",
+        reportKind: "template-output",
+        relativePath: "reports/[报告]项目聚合.md",
+        byteSize: 10,
+        createdAt: fixedNow,
+        updatedAt: fixedNow
+      },
+      {
+        id: "count-report-project-duplicate",
+        bookId: firstBook.bookId,
+        fileName: "  [报告]项目聚合.MD  ",
+        displayName: "项目重复结果",
+        reportKind: "template-output",
+        relativePath: "reports/project-count-duplicate.md",
+        byteSize: 10,
+        createdAt: fixedNow,
+        updatedAt: fixedNow
+      },
+      {
+        id: "count-report-raw-window",
+        bookId: firstBook.bookId,
+        fileName: globalTemplate.fileName,
+        displayName: "原始窗口",
+        reportKind: "raw-window",
+        relativePath: "reports/raw-window.md",
+        byteSize: 10,
+        createdAt: fixedNow,
+        updatedAt: fixedNow
+      },
+      {
+        id: "count-report-deleted-template",
+        bookId: firstBook.bookId,
+        fileName: "[报告]已删除聚合.md",
+        displayName: "历史模板结果",
+        reportKind: "template-output",
+        relativePath: "reports/deleted-count.md",
+        byteSize: 10,
+        createdAt: fixedNow,
+        updatedAt: fixedNow
+      }
+    ];
+    for (const report of reports) {
+      await runtimeStore.saveReport({
+        report,
+        path: path.join(tempRoot, report.relativePath)
+      });
+    }
+
+    const runtime = await contract.invoke(handlers, "projectRuntime:get", {
+      projectId: "project-a"
+    });
+
+    expect(runtime.extractedTemplateCountByBookId).toEqual({
+      [firstBook.bookId]: 2,
+      [secondBook.bookId]: 0
+    });
+  });
+
   it("does not auto-select newly created templates before the user chooses them", async () => {
     const contract = createIpcContract();
     const handlers = createHandlers();
@@ -5287,6 +5549,9 @@ describe("P0 desktop IPC handlers", () => {
     const { credentialStore, apiKeyRef } = createCredentialFixture("sk-parallel-books");
     const handlers = createHandlers({
       credentialStore,
+      jobSchedulerDefaults: {
+        maxConcurrentJobs: 2
+      },
       providerStore: createProviderStore(createProviderConfig({ apiKeyRef, baseUrl: mockServer.baseUrl }))
     });
 
@@ -5363,6 +5628,9 @@ describe("P0 desktop IPC handlers", () => {
     const { credentialStore, apiKeyRef } = createCredentialFixture("sk-book-lock");
     const handlers = createHandlers({
       credentialStore,
+      jobSchedulerDefaults: {
+        maxConcurrentJobs: 2
+      },
       providerStore: createProviderStore(createProviderConfig({ apiKeyRef, baseUrl: mockServer.baseUrl }))
     });
 
@@ -5423,7 +5691,7 @@ describe("P0 desktop IPC handlers", () => {
     }
   });
 
-  it("rejects pause for a queued background job and leaves it deletable before it starts", async () => {
+  it("pauses a queued background job before it starts", async () => {
     const heldResponse = createDeferred();
     const mockServer = await startMockOpenAiServer({
       expectedApiKey: "sk-queued-pause",
@@ -5469,17 +5737,21 @@ describe("P0 desktop IPC handlers", () => {
       await expect(contract.invoke(handlers, "jobs:start", { jobId: queuedJob.id })).resolves.toMatchObject({
         id: queuedJob.id,
         status: "created",
+        isQueued: true,
         progressText: "等待同书任务完成"
       });
 
-      await expect(contract.invoke(handlers, "jobs:pause", { jobId: queuedJob.id })).rejects.toThrow(
-        /排队中的任务暂不支持暂停/u
-      );
-      await expect(contract.invoke(handlers, "jobs:delete", { jobId: queuedJob.id, confirm: true })).resolves.toBeUndefined();
+      await expect(contract.invoke(handlers, "jobs:pause", { jobId: queuedJob.id })).resolves.toMatchObject({
+        status: "paused", isQueued: false
+      });
 
       heldResponse.resolve();
       const completedJob = await waitForJobTerminal(contract, handlers, firstJob.id);
       expect(completedJob.status).toBe("completed");
+      expect(mockServer.requests).toHaveLength(1);
+      await contract.invoke(handlers, "jobs:resume", { jobId: queuedJob.id });
+      expect((await waitForJobTerminal(contract, handlers, queuedJob.id)).status).toBe("completed");
+      // The first job has already covered this same book/template window.
       expect(mockServer.requests).toHaveLength(1);
     } finally {
       heldResponse.resolve();
@@ -5675,6 +5947,7 @@ describe("P0 desktop IPC handlers", () => {
       singleRunChapterCount: 2,
       extractionChapterCount: 2,
       overlapChapterCount: 1,
+      autoRetryOnFailure: false,
       templateBatchSize: 1,
       skipAlreadyExtracted: true
     });
@@ -5716,6 +5989,7 @@ describe("P0 desktop IPC handlers", () => {
       singleRunChapterCount: 2,
       extractionChapterCount: 2,
       overlapChapterCount: 1,
+      autoRetryOnFailure: false,
       templateBatchSize: 1,
       skipAlreadyExtracted: true
     });

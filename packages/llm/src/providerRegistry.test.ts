@@ -157,7 +157,11 @@ describe("LLM provider registry", () => {
     });
 
     const minimax = registry.resolveModelRef("minimax/MiniMax-M3");
+    expect(minimax.provider.apiFormat).toBe("openai_chat");
     expect(minimax.provider.toolChoicePolicy).toBe("omit");
+    expect(minimax.provider.models.find((model) => model.id === "MiniMax-M3")?.requestOptions).toEqual({
+      thinking: { type: "disabled" }
+    });
 
     const glm = registry.resolveModelRef("zhipu-glm/glm-5.2");
     expect(glm.provider.apiFormat).toBe("openai_chat");

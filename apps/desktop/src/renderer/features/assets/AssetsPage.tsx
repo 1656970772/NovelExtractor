@@ -99,22 +99,24 @@ export function AssetsPage({
   }
 
   return (
-    <section className="page-surface" aria-labelledby="assets-title">
-      <div className="page-heading">
-        <div>
-          <p className="section-kicker">资产库</p>
-          <h1 id="assets-title">资产</h1>
+    <section className="page-surface assets-page" aria-labelledby="assets-title">
+      <div className="assets-page__chrome">
+        <div className="page-heading">
+          <div>
+            <p className="section-kicker">资产库</p>
+            <h1 id="assets-title">资产</h1>
+          </div>
+          <span className="status-chip">
+            {books.length} 本 / {reports.length} 份报告
+          </span>
         </div>
-        <span className="status-chip">
-          {books.length} 本 / {reports.length} 份报告
-        </span>
-      </div>
 
-      {state === "error" ? (
-        <div className="state-banner state-banner--danger" role="alert">
-          {errorMessage ?? "读取资产失败"}
-        </div>
-      ) : null}
+        {state === "error" ? (
+          <div className="state-banner state-banner--danger" role="alert">
+            {errorMessage ?? "读取资产失败"}
+          </div>
+        ) : null}
+      </div>
 
       <div className="asset-layout">
         <section className="tool-panel" aria-labelledby="books-title">
@@ -131,7 +133,7 @@ export function AssetsPage({
           ) : books.length === 0 ? (
             <p className="empty-text">暂无书籍资产</p>
           ) : (
-            <ul className="entity-list">
+            <ul className="entity-list asset-scroll-region">
               {books.map((book) => {
                 const titleId = `asset-book-title-${book.id}`;
                 return (

@@ -625,6 +625,57 @@ describe("stagedCardPipeline", () => {
     expect(requests).toHaveLength(0);
   });
 
+  it("accepts a fenced index response after a model reasoning block without requesting repair", async () => {
+    const projectRoot = await createProjectRoot();
+    await writeReport(projectRoot, "# 角色卡\n\n### 韩立\n\n- 身份：修炼者\n\n### 银月\n\n- 身份：器灵\n");
+    const { model, requests } = createModel((request) => {
+      expect(request.stage).toBe("index");
+      const response = responseWithSummaries(request);
+      return {
+        content: `<think>Generate every requested summary before returning valid JSON.</think>\n\n\`\`\`json\n${response.content}\n\`\`\``
+      };
+    });
+
+    const result = await ensureStagedCardReportIndex(baseInput({ projectRoot, model }));
+
+    expect(result.status).toBe("rebuilt");
+    expect(result.index.cards.map((card) => card.cardName)).toEqual(["韩立", "银月"]);
+    expect(requests.map((request) => request.stage)).toEqual(["index"]);
+  });
+
+  it("accepts repaired raw index JSON when reasoning mentions a literal closing tag", async () => {
+    const projectRoot = await createProjectRoot();
+    await writeReport(projectRoot, "# 角色卡\n\n### 破邪神矛\n\n- 类型：攻击类秘宝\n");
+    let cardId = "";
+    const { model, requests } = createModel((request) => {
+      if (request.stage === "index") {
+        const payload = JSON.parse(request.context.messages.at(-1)?.content ?? "{}") as {
+          cards?: Array<{ cardId: string }>;
+        };
+        cardId = payload.cards?.[0]?.cardId ?? "";
+        return {
+          content: `<think>Prepare the final JSON.</think>\n\`\`\`json\n{"summaries":[{"cardId":"${cardId}","summary":"与舍魂刺形成"先伤神魂、再灭肉身"的协同战术。"}]}\n\`\`\``
+        };
+      }
+
+      expect(request.stage).toBe("repair");
+      expect(request.context.manifest.validationErrors).toEqual([
+        expect.stringContaining("STAGED_RESPONSE_INVALID_JSON")
+      ]);
+      return {
+        content: `<think>The fix removes the literal \`<think>...</think>\` block.</think>\n${JSON.stringify({
+          summaries: [{ cardId, summary: '与舍魂刺形成"先伤神魂、再灭肉身"的协同战术。' }]
+        })}`
+      };
+    });
+
+    const result = await ensureStagedCardReportIndex(baseInput({ projectRoot, model }));
+
+    expect(result.status).toBe("rebuilt");
+    expect(result.index.cards[0]?.summary).toBe('与舍魂刺形成"先伤神魂、再灭肉身"的协同战术。');
+    expect(requests.map((request) => request.stage)).toEqual(["index", "repair"]);
+  });
+
   it("builds and refreshes old-report summaries without raw text or tools, passing the old summary for re-evaluation", async () => {
     const projectRoot = await createProjectRoot();
     await writeReport(projectRoot, "# 角色卡\n\n### 韩立\n\n- 身份：修炼者\n\n### 银月\n\n- 身份：器灵\n");
@@ -787,7 +838,7 @@ describe("stagedCardPipeline", () => {
     expect(result.state.candidates.map((item) => item.status)).toEqual(["written_new", "merged", "merged"]);
   });
 
-  it("normalizes omitted empty batch matches before rematching deferred creations", async () => {
+  it("normalizes omitted and blank empty batch matches before rematching deferred creations", async () => {
     const projectRoot = await createProjectRoot();
     const extracted = [candidate("甲"), candidate("乙"), candidate("丙"), candidate("丁")];
     const { model, requests } = createModel((request) => {
@@ -807,9 +858,10 @@ describe("stagedCardPipeline", () => {
             id: "batch-match-1",
             name: "submit_batch_match_results",
             arguments: {
-              results: payload.items.map((item) => ({
+              results: payload.items.map((item, ordinal) => ({
                 candidateId: item.candidate.candidateId,
                 result: "new",
+                ...(ordinal === 0 ? { matchedCardIds: ["   "] } : {}),
                 reason: "当前索引无同一实体",
                 createCandidateCard: true
               }))
@@ -1288,6 +1340,9 @@ describe("stagedCardPipeline", () => {
     const projectRoot = await createProjectRoot();
     const sensitiveError = new Error("provider sensitive-input rejection");
     const decisions: Array<{ action: string; candidateId?: string }> = [];
+    let activeSensitiveManifest:
+      | StagedCardPipelineModelRequest["context"]["manifest"]
+      | undefined;
     const { model, requests } = createModel((request) => {
       if (request.stage === "extract") {
         return {
@@ -1296,8 +1351,10 @@ describe("stagedCardPipeline", () => {
       }
       if (request.stage === "match") {
         if (request.toolNames[0] === "submit_batch_match_results") {
+          activeSensitiveManifest = request.context.manifest;
           throw sensitiveError;
         }
+        activeSensitiveManifest = undefined;
         if (request.context.manifest.candidateId === "candidate-0001") {
           throw sensitiveError;
         }
@@ -1315,6 +1372,13 @@ describe("stagedCardPipeline", () => {
           candidateId: decision.context.candidateId
         });
       }
+    };
+    input.retryModelFallback = {
+      createSession: () => ({
+        maxSwitchesPerRetrySequence: 0,
+        switchModel: () => false
+      }),
+      sensitiveRecoveryManifest: () => activeSensitiveManifest
     };
 
     const result = await runStagedCardPipeline(input);
@@ -2038,7 +2102,6 @@ describe("stagedCardPipeline", () => {
         });
       }
     };
-
     const result = await runStagedCardPipeline(input);
 
     expect(requests.map((request) => request.stage)).toEqual([

@@ -1,5 +1,7 @@
 import type {
   BookUploadResultDto,
+  ClearCompletedDetailedLogsDto,
+  ClearCompletedDetailedLogsResultDto,
   CreateJobDto,
   DeleteBookDto,
   DeleteBookResultDto,
@@ -30,6 +32,12 @@ import type {
   UpdateJobRetryPolicyDto,
   UploadTxtDto
 } from "../shared/ipcTypes";
+import type {
+  CharacterGraphDto,
+  GetCharacterGraphDto,
+  GetGraphSourceDto,
+  GraphSourcePreviewDto
+} from "../shared/graphTypes";
 
 export type InvokeDesktopIpc = <TChannel extends DesktopIpcChannel>(
   channel: TChannel,
@@ -55,6 +63,8 @@ export interface NovelExtractorDesktopApi {
   deleteBook(input: DeleteBookDto): Promise<DeleteBookResultDto>;
   deleteBookReports(input: DeleteBookReportsDto): Promise<DeleteBookReportsResultDto>;
   previewReport(input: { reportId: string }): Promise<SafeMarkdownPreviewDto>;
+  getCharacterGraph(input: GetCharacterGraphDto): Promise<CharacterGraphDto>;
+  getGraphSource(input: GetGraphSourceDto): Promise<GraphSourcePreviewDto>;
   getProjectRuntime(input: { projectId: string }): Promise<ProjectRuntimeDto>;
   listTemplates(input: { projectId: string }): Promise<TemplateListDto>;
   saveTemplate(input: SaveTemplateDto): Promise<TemplateDto>;
@@ -71,6 +81,7 @@ export interface NovelExtractorDesktopApi {
   readJobLog(input: { jobId: string }): Promise<JobLogDto>;
   openJobLog(input: { jobId: string }): Promise<void>;
   openJobOutputDirectory(input: { jobId: string }): Promise<void>;
+  clearCompletedDetailedLogs(input: ClearCompletedDetailedLogsDto): Promise<ClearCompletedDetailedLogsResultDto>;
   minimizeWindow(): Promise<void>;
   toggleMaximizeWindow(): Promise<void>;
   closeWindow(): Promise<void>;
@@ -103,6 +114,8 @@ export function createNovelExtractorDesktopApi(
     deleteBook: (input) => invokeTyped(invoke, "books:delete", input),
     deleteBookReports: (input) => invokeTyped(invoke, "books:deleteReports", input),
     previewReport: (input) => invokeTyped(invoke, "reports:preview", input),
+    getCharacterGraph: (input) => invokeTyped(invoke, "graph:get", input),
+    getGraphSource: (input) => invokeTyped(invoke, "graph:source", input),
     getProjectRuntime: (input) => invokeTyped(invoke, "projectRuntime:get", input),
     listTemplates: (input) => invokeTyped(invoke, "templates:list", input),
     saveTemplate: (input) => invokeTyped(invoke, "templates:save", input),
@@ -119,6 +132,7 @@ export function createNovelExtractorDesktopApi(
     readJobLog: (input) => invokeTyped(invoke, "jobs:readLog", input),
     openJobLog: (input) => invokeTyped(invoke, "jobs:openLog", input),
     openJobOutputDirectory: (input) => invokeTyped(invoke, "jobs:openOutputDirectory", input),
+    clearCompletedDetailedLogs: (input) => invokeTyped(invoke, "logs:clearCompletedDetailed", input),
     minimizeWindow: () => invokeTyped(invoke, "window:minimize", undefined),
     toggleMaximizeWindow: () => invokeTyped(invoke, "window:toggleMaximize", undefined),
     closeWindow: () => invokeTyped(invoke, "window:close", undefined),

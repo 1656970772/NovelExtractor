@@ -16,7 +16,11 @@ export default defineConfig(({ command }) => ({
   main: {
     define: createBuildMetadataDefine({
       command,
-      env: process.env,
+      env: {
+        NOVEL_EXTRACTOR_BUILD_COMMIT: process.env.NOVEL_EXTRACTOR_BUILD_COMMIT,
+        NOVEL_EXTRACTOR_BUILD_TIME: process.env.NOVEL_EXTRACTOR_BUILD_TIME,
+        NOVEL_EXTRACTOR_STRICT_BUILD_INFO: process.env.NOVEL_EXTRACTOR_STRICT_BUILD_INFO
+      },
       readGitCommit
     }),
     plugins: [

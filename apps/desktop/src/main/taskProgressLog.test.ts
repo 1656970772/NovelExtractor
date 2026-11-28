@@ -87,6 +87,40 @@ describe("task progress log summarizer", () => {
 
     expect(
       summarizeTaskLogEntry({
+        tags: ["大模型返回"],
+        timestamp: "2026-07-02T04:36:51.000Z",
+        value: {
+          阶段: "match",
+          请求耗时毫秒: 187234,
+          交互总耗时毫秒: 247234,
+          请求日志写入耗时毫秒: 12,
+          请求日志写入累计耗时毫秒: 28,
+          工具调用: [{ name: "read_file" }],
+          正文: ""
+        }
+      })
+    ).toBe(
+      "04:36:51 模型返回：准备读取窗口文本和检查已有报告（阶段 match，本次请求 3分7秒，含重试总计 4分7秒，请求日志写入 12毫秒，请求日志累计 28毫秒）"
+    );
+
+    expect(
+      summarizeTaskLogEntry({
+        tags: ["性能", "覆盖索引持久化"],
+        timestamp: "2026-07-02T04:36:52.000Z",
+        value: {
+          全局索引耗时毫秒: 2350,
+          批次索引耗时毫秒: 48,
+          总耗时毫秒: 2398,
+          进程RSS字节: 512 * 1024 * 1024,
+          堆已用字节: 192.5 * 1024 * 1024
+        }
+      })
+    ).toBe(
+      "04:36:52 性能诊断：覆盖索引保存 2.4秒（全局 2.35秒，批次 48毫秒，内存 RSS 512 MB / 堆 192.5 MB）"
+    );
+
+    expect(
+      summarizeTaskLogEntry({
         tags: ["上下文", "重试"],
         timestamp: "2026-07-02T04:37:32.000Z",
         value: "上一轮尚未为本批次所有选中模板提供处理结果，缺少 outputFileName：材料分析.md。"

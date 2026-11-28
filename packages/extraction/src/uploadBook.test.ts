@@ -103,6 +103,28 @@ describe("uploadBook", () => {
     });
   });
 
+  it("uploads readable UTF-8 novel text containing sparse pre-existing replacement characters", async () => {
+    const sourceText = [
+      "第一章 起始",
+      `${"正文内容。".repeat(40)}\uFFFD${"后续内容。".repeat(40)}`,
+      "第二章 继续",
+      "第二章正文"
+    ].join("\n");
+    const { project, sourcePath } = await createProjectWithSource("sparse-missing.txt", sourceText);
+    const repository = createFakeUploadedBookRepository();
+
+    const result = await uploadBook({
+      project,
+      sourcePath,
+      repository,
+      idGenerator: createSequentialIdGenerator(["book-sparse-missing", "source-sparse-missing"])
+    });
+
+    expect(result.encoding).toBe("utf-8");
+    expect(result.book.chapterCount).toBe(2);
+    expect(repository.savedUploads).toHaveLength(1);
+  });
+
   it("does not create book metadata or assets when decoding fails", async () => {
     const { project, sourcePath } = await createProjectWithSource(
       "broken.txt",

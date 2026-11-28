@@ -56,6 +56,8 @@ describe("preload desktop API", () => {
     await api.deleteBook({ bookId: "book-1", confirm: true });
     await api.deleteBookReports({ bookId: "book-1", confirm: true });
     await api.previewReport({ reportId: "report-1" });
+    await api.getCharacterGraph({ projectId: "project-1", bookId: "book-1" });
+    await api.getGraphSource({ projectId: "project-1", bookId: "book-1", reportId: "report-1", cardId: "card-1", cardHash: "hash" });
     await api.getProjectRuntime({ projectId: "project-1" });
     await api.listTemplates({ projectId: "project-1" });
     await api.saveTemplate({
@@ -88,6 +90,7 @@ describe("preload desktop API", () => {
     await api.readJobLog({ jobId: "job-1" });
     await api.openJobLog({ jobId: "job-1" });
     await api.openJobOutputDirectory({ jobId: "job-1" });
+    await api.clearCompletedDetailedLogs({ projectId: "project-1", confirm: true });
     await api.minimizeWindow();
     await api.toggleMaximizeWindow();
     await api.closeWindow();
@@ -106,6 +109,8 @@ describe("preload desktop API", () => {
       "books:delete",
       "books:deleteReports",
       "reports:preview",
+      "graph:get",
+      "graph:source",
       "projectRuntime:get",
       "templates:list",
       "templates:save",
@@ -122,11 +127,12 @@ describe("preload desktop API", () => {
       "jobs:readLog",
       "jobs:openLog",
       "jobs:openOutputDirectory",
+      "logs:clearCompletedDetailed",
       "window:minimize",
       "window:toggleMaximize",
       "window:close"
     ]);
-    expect(invoke).toHaveBeenCalledTimes(32);
+    expect(invoke).toHaveBeenCalledTimes(35);
   });
 
   it("updates a job retry policy through typed IPC", async () => {
@@ -200,6 +206,8 @@ describe("preload desktop API", () => {
       "deleteBook",
       "deleteBookReports",
       "previewReport",
+      "getCharacterGraph",
+      "getGraphSource",
       "getProjectRuntime",
       "listTemplates",
       "saveTemplate",
@@ -216,6 +224,7 @@ describe("preload desktop API", () => {
       "readJobLog",
       "openJobLog",
       "openJobOutputDirectory",
+      "clearCompletedDetailedLogs",
       "minimizeWindow",
       "toggleMaximizeWindow",
       "closeWindow",

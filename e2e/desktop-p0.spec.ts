@@ -16,7 +16,7 @@ interface ViewportSpec {
   height: number;
 }
 
-type WorkbenchContentPage = "小说提取" | "关系图谱";
+type WorkbenchContentPage = "小说提取" | "人物关系图谱";
 
 const viewports: ViewportSpec[] = [
   { name: "wide", width: 1440, height: 900 },
@@ -26,7 +26,7 @@ const viewports: ViewportSpec[] = [
 
 const workbenchRailLabels: Record<WorkbenchContentPage, "提取" | "关系图"> = {
   小说提取: "提取",
-  关系图谱: "关系图"
+  人物关系图谱: "关系图"
 };
 
 function resolveElectronPath(): string {
@@ -74,13 +74,6 @@ async function openAssets(page: Page): Promise<void> {
   await getWorkbenchRail(page).getByRole("button", { name: "资源" }).click();
 }
 
-function getModelSelect(page: Page) {
-  return page
-    .getByRole("region", { name: "提取参数" })
-    .locator("label", { has: page.getByText("模型", { exact: true }) })
-    .locator("select");
-}
-
 function getJobsPanel(page: Page) {
   return page.getByRole("region", { name: "提取任务" });
 }
@@ -102,7 +95,7 @@ async function configureMockProvider(page: Page, baseUrl: string): Promise<void>
   await page.getByLabel("配置名称").fill("Mock Provider");
   await page.getByLabel("Base URL").fill(baseUrl);
   await page.getByLabel("API key").fill("sk-e2e-mock");
-  await page.getByLabel("模型名").fill("mock-model");
+  await page.getByRole("textbox", { name: "模型型号 1" }).fill("mock-model");
   await page.getByRole("button", { name: "保存配置" }).click();
   await expect(page.getByText("API key 已保存")).toBeVisible();
   await page.getByRole("button", { name: "取消" }).click();
@@ -111,18 +104,20 @@ async function configureMockProvider(page: Page, baseUrl: string): Promise<void>
 async function runExtractionLoop(page: Page): Promise<void> {
   await openWorkbenchPage(page, "小说提取");
   await expect(page.getByRole("heading", { name: "小说提取" })).toBeVisible();
-  await expect(getModelSelect(page)).toHaveValue("provider-1:mock-model");
+  await page.getByLabel("模型服务").selectOption({ label: "Mock Provider" });
+  await expect(page.getByLabel("子模型")).toHaveValue("mock-model");
 
   await page.getByLabel("选择小说文件").setInputFiles(utf8FixturePath);
-  const uploadPanel = page.getByRole("region", { name: "上传小说" });
-  await expect(uploadPanel.getByText("utf8-novel.txt").first()).toBeVisible();
-  await expect(uploadPanel.getByText("章节数 3")).toBeVisible();
+  const library = page.getByRole("region", { name: "小说", exact: true });
+  await library.getByRole("button", { name: /提取 utf8-novel/ }).click();
 
   await page.getByRole("button", { name: "创建任务" }).click();
   const jobCard = getLatestJobCard(page);
-  await expect(jobCard.locator(".job-card__status")).toHaveText("待开始");
+  const status = jobCard.locator(".job-card__status");
+  await expect(status).toHaveText("待开始");
   await jobCard.getByRole("button", { name: "开始" }).click();
-  await expect(jobCard.locator(".job-card__status")).toHaveText("已完成", { timeout: 60_000 });
+  await expect(status).toHaveText(/^(已完成|失败)$/, { timeout: 60_000 });
+  expect(await status.innerText(), await jobCard.innerText()).toBe("已完成");
 }
 
 async function previewReport(page: Page): Promise<void> {
@@ -132,8 +127,7 @@ async function previewReport(page: Page): Promise<void> {
   await expect(page.getByRole("button", { name: /丹药分析/ })).toBeVisible();
   await page.getByRole("button", { name: /丹药分析/ }).click();
   const preview = page.getByRole("article", { name: "安全 Markdown 预览" });
-  await expect(preview.getByRole("heading", { name: "丹药分析" })).toBeVisible();
-  await expect(preview).toContainText("凝气丹");
+  await expect(preview.getByRole("heading", { name: "凝气丹" })).toBeVisible();
   const html = await preview.evaluate((node) => node.innerHTML);
   expect(html).not.toContain("<script");
   expect(html).not.toContain("javascript:");
@@ -254,18 +248,22 @@ test("P0 desktop extraction loop", async () => {
     await createProject(page);
     await configureMockProvider(page, mockServer.baseUrl);
     await runExtractionLoop(page);
-    expect(mockServer.requests).toHaveLength(2);
+    expect(mockServer.requests).toHaveLength(3);
     expect(mockServer.requests[0]).toMatchObject({
       authorization: "Bearer sk-e2e-mock",
       method: "POST",
       url: "/v1/chat/completions"
     });
     expect(mockServer.requests[0].body).toMatchObject({ model: "mock-model" });
-    expect(JSON.stringify(mockServer.requests[0].body)).toContain("write_file");
+    expect(mockServer.requests[0].body).not.toHaveProperty("tools");
+    expect(mockServer.requests[1].body).not.toHaveProperty("tools");
+    expect(mockServer.requests[2].body).toMatchObject({
+      tools: [{ function: { name: "submit_match_result" } }]
+    });
     await previewReport(page);
-    await openWorkbenchPage(page, "关系图谱");
-    await expect(page.getByRole("heading", { name: "关系图谱" })).toBeVisible();
-    await expect(page.getByText("当前书籍暂无图谱资产")).toBeVisible();
+    await openWorkbenchPage(page, "人物关系图谱");
+    await expect(page.getByRole("heading", { name: "人物关系图谱" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "当前书籍暂无人物图谱" })).toBeVisible();
   } finally {
     if (desktop) {
       await closeDesktop(desktop.app, desktop.userDataRoot);
@@ -321,7 +319,7 @@ test("P0 visual screenshots", async () => {
       }
     }
 
-    expect(mockServer.requests).toHaveLength(viewports.length * 2);
+    expect(mockServer.requests).toHaveLength(viewports.length * 3);
   } finally {
     await mockServer.close();
   }

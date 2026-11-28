@@ -15,7 +15,6 @@ import {
   buildTemplatePromptProfile,
   renderTemplatePromptProfileCard
 } from "@novel-extractor/extraction/templatePromptProfile";
-import { parseChapters } from "@novel-extractor/extraction/chapterParser";
 import {
   createEventBus,
   type FeeAmount,
@@ -87,6 +86,7 @@ import {
 } from "./templateBatchArtifacts";
 import {
   createTaskTextLogger,
+  serializeErrorForTaskLog,
   serializeStagedModelRequestForTaskLog,
   type TaskTextLogger
 } from "./taskTextLogger";
@@ -202,6 +202,8 @@ export interface WindowRunServiceOptions {
   runStagedCardPipeline?: StagedCardPipelineRunner;
   /** Includes staged messages/provider bodies in task logs; compact manifests remain the default. */
   includeDetailedStagedRequestBody?: boolean;
+  /** Writes high-volume request, response, and tool details in addition to errors. */
+  detailedRuntimeLogsEnabled?: boolean;
   taskLogger?: TaskTextLogger;
   templateBatchFailureRetryIntervalMs?: number;
   tokenPlanWaitGate?: MiniMaxTokenPlanWaitGate;
@@ -403,7 +405,7 @@ function createTemplateContentHash(template: TemplateDto): string {
   return createHash("sha256").update(template.body).digest("hex");
 }
 
-function toFormalReportFileName(templateFileName: string): string {
+export function toFormalReportFileName(templateFileName: string): string {
   const parsed = path.parse(templateFileName);
   const extension = parsed.ext || ".md";
   const baseName = parsed.name.startsWith(FORMAL_REPORT_FILE_NAME_PREFIX)
@@ -750,22 +752,45 @@ function parseSubmittedWindowChapters(input: {
   manifestWindow: RuntimeWindowManifestWindow;
   windowText: string;
 }): SensitiveWindowChapter[] {
-  const chapters = parseChapters(input.windowText);
-  const expectedTitles = input.manifestWindow.contextChapterTitles;
-  const titlesMatch =
-    chapters.length === expectedTitles.length &&
-    chapters.every((chapter, index) => chapter.title === expectedTitles[index]);
-  if (!titlesMatch) {
+  const actualWindowHash = createHash("sha256").update(input.windowText).digest("hex");
+  if (actualWindowHash !== input.manifestWindow.windowHash) {
     throw new Error(
-      `窗口 ${input.manifestWindow.windowId} 二分处理前解析结果与窗口清单不一致，无法安全隔离敏感章节。`
+      `窗口 ${input.manifestWindow.windowId} 二分处理前内容哈希与窗口清单不一致，无法安全隔离敏感章节。`
     );
   }
 
-  const parsedChapters = chapters.map((chapter) => ({
-    identifier: toSensitiveChapterIdentifier(chapter.title),
-    text: renderSensitiveBisectionChapterText(chapter.title, chapter.content),
-    title: chapter.title
-  }));
+  const lines = input.windowText.split(/\r?\n/u);
+  const contextChapterTitles = input.manifestWindow.contextChapterTitles;
+  const headingLineIndexes: number[] = [];
+  let nextSearchLineIndex = 0;
+  for (const title of contextChapterTitles) {
+    const expectedHeadings = new Set([`# ${title}`, title]);
+    let matchedLineIndex = -1;
+    for (let lineIndex = nextSearchLineIndex; lineIndex < lines.length; lineIndex += 1) {
+      if (expectedHeadings.has(lines[lineIndex]!)) {
+        matchedLineIndex = lineIndex;
+        break;
+      }
+    }
+    if (matchedLineIndex < 0 || (headingLineIndexes.length === 0 && matchedLineIndex !== 0)) {
+      throw new Error(
+        `窗口 ${input.manifestWindow.windowId} 找不到清单章节“${title}”的标题行，无法进行敏感二分处理。`
+      );
+    }
+    headingLineIndexes.push(matchedLineIndex);
+    nextSearchLineIndex = matchedLineIndex + 1;
+  }
+
+  const parsedChapters = contextChapterTitles.map((title, index) => {
+    const headingLineIndex = headingLineIndexes[index]!;
+    const nextHeadingLineIndex = headingLineIndexes[index + 1] ?? lines.length;
+    const content = lines.slice(headingLineIndex + 1, nextHeadingLineIndex).join("\n").trim();
+    return {
+      identifier: toSensitiveChapterIdentifier(title),
+      text: renderSensitiveBisectionChapterText(title, content),
+      title
+    };
+  });
   const submittedChapters: SensitiveWindowChapter[] = [];
   let searchStartIndex = 0;
   for (const submittedTitle of input.manifestWindow.submittedChapterTitles) {
@@ -1114,7 +1139,7 @@ function createLlmFailureDiagnosticLogValue(error: unknown): Record<string, unkn
   const defaults = DEFAULT_CONFIG.llmFailurePolicyDefaults;
   const classification = classifyLlmFailure(error, defaults);
   const diagnostic: Record<string, unknown> = {
-    错误名称: error instanceof Error ? error.name : typeof error,
+    ...serializeErrorForTaskLog(error),
     错误: error instanceof OpenAiCompatibleRequestError
       ? `OpenAI-compatible ${error.kind} request failed`
       : compactDiagnosticText(toSafeErrorMessage(error)),
@@ -1454,6 +1479,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
     return {
       model: {
         async complete(request): Promise<StagedCardPipelineModelResponse> {
+          const interactionStartedAt = monotonicNow();
           const toolDefinitions = getStagedToolDefinitions(request);
           const toolSchemaChars = toolDefinitions.length === 0
             ? 0
@@ -1462,6 +1488,9 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
           const secrets = await getReportRedactionSecrets(requestCandidate.providerConfigId);
           input.batchLogger.setSecrets(secrets);
           let completion: ChatCompletionResult;
+          let providerAttemptStartedAt: number | undefined;
+          let requestLogElapsedMs = 0;
+          let requestLogTotalElapsedMs = 0;
           while (true) {
             try {
               completion = await input.chatClient.chatCompletion({
@@ -1498,6 +1527,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
                   await appendTokenPlanWaitLog(nextRetryDelayMs, request);
                 },
                 onRequestPrepared: async (snapshot) => {
+                  const requestLogStartedAt = monotonicNow();
                   const preparedCandidate = input.chatClient.currentCandidate();
                   const preparedBudget = resolveStagedContextBudget(input.chatClient.contextWindowTokens());
                   await input.batchLogger.append(
@@ -1521,6 +1551,13 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
                       includeDetailedBody: options.includeDetailedStagedRequestBody === true
                     })
                   );
+                  const requestLogFinishedAt = monotonicNow();
+                  requestLogElapsedMs = Math.max(
+                    0,
+                    Math.round(requestLogFinishedAt - requestLogStartedAt)
+                  );
+                  requestLogTotalElapsedMs += requestLogElapsedMs;
+                  providerAttemptStartedAt = requestLogFinishedAt;
                 },
                 waitForTokenPlan: (delayMs) =>
                   waitForTokenPlanReset(input.job.id, delayMs, input.waitForRequestRetry)
@@ -1632,10 +1669,18 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
               await input.chatClient.restoreInitialCandidate("retryable_request_failure");
             }
           }
+          const completionFinishedAt = monotonicNow();
           const usageDelta = mapUsage(completion.normalizedUsage);
           await input.onUsageDelta?.(usageDelta);
           await input.batchLogger.append(["大模型返回"], {
             阶段: request.stage,
+            请求耗时毫秒:
+              providerAttemptStartedAt === undefined
+                ? undefined
+                : Math.max(0, Math.round(completionFinishedAt - providerAttemptStartedAt)),
+            交互总耗时毫秒: Math.max(0, Math.round(completionFinishedAt - interactionStartedAt)),
+            请求日志写入耗时毫秒: requestLogElapsedMs,
+            请求日志写入累计耗时毫秒: requestLogTotalElapsedMs,
             正文: redactSecrets(completion.content, secrets),
             工具调用: redactJsonValue(completion.toolCalls, secrets),
             Token使用: usageDelta
@@ -1838,6 +1883,16 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
 
     function currentTokenPlanWaitContext(): MiniMaxTokenPlanWaitContext {
       return tokenPlanWaitContext(currentCandidate);
+    }
+
+    function requestOptionsForCandidate(
+      candidate: ModelFallbackCandidate
+    ): Record<string, unknown> | undefined {
+      const { provider, modelId } = registry.resolveModelRef(
+        `${candidate.providerConfigId}/${candidate.modelId}`
+      );
+      const requestOptions = provider.models.find((model) => model.id === modelId)?.requestOptions;
+      return requestOptions ? { ...requestOptions } : undefined;
     }
 
     function createClientForCandidate(candidate: ModelFallbackCandidate): OpenAiCompatibleClient {
@@ -2140,6 +2195,7 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
             const result = await client.chatCompletion({
               providerId: currentCandidate.providerConfigId,
               modelId: currentCandidate.modelId,
+              providerOptions: requestOptionsForCandidate(currentCandidate),
               messages: chatInput.messages,
               tools: chatInput.tools,
               toolChoice: chatInput.toolChoice,
@@ -3401,8 +3457,31 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
     }
 
     if (coverageRecordCount > 0) {
+      const coverageSaveStartedAt = monotonicNow();
+      const globalCoverageSaveStartedAt = coverageSaveStartedAt;
       await input.batchContext.globalCoverageIndex.save();
+      const globalCoverageSaveFinishedAt = monotonicNow();
       await input.batchContext.batchCoverageIndex.save();
+      const coverageSaveFinishedAt = monotonicNow();
+      const memoryUsage = process.memoryUsage();
+      await input.batchLogger.append(["性能", "覆盖索引持久化"], {
+        批次ID: input.batch.batchId,
+        模板: createTemplateBriefLabel(input.batch.templates),
+        窗口: `${input.manifestWindow.index + 1}/${input.totalWindowCount}`,
+        窗口文件: input.manifestWindow.fileName,
+        章节范围: input.manifestWindow.submittedChapterRange,
+        全局索引耗时毫秒: Math.max(
+          0,
+          Math.round(globalCoverageSaveFinishedAt - globalCoverageSaveStartedAt)
+        ),
+        批次索引耗时毫秒: Math.max(
+          0,
+          Math.round(coverageSaveFinishedAt - globalCoverageSaveFinishedAt)
+        ),
+        总耗时毫秒: Math.max(0, Math.round(coverageSaveFinishedAt - coverageSaveStartedAt)),
+        进程RSS字节: memoryUsage.rss,
+        堆已用字节: memoryUsage.heapUsed
+      });
       await input.batchLogger.append(["上下文", "覆盖索引更新"], {
         批次ID: input.batch.batchId,
         全局索引路径: COVERAGE_INDEX_DEFAULTS.relativePath,
@@ -3507,7 +3586,8 @@ export function createWindowRunService(options: WindowRunServiceOptions): Window
           projectRoot: reportArtifacts.project.rootPath,
           taskInfo: toTemplateBatchTaskInfo(job.id, batch.batchId),
           logDirectorySegments: toTemplateBatchLogSegments(job.id, batch.batchId),
-          baseFileNamePrefix: batch.batchId
+          baseFileNamePrefix: batch.batchId,
+          detailedRuntimeLogsEnabled: options.detailedRuntimeLogsEnabled ?? true
         }));
         const batchCoverageRelativePath = toTemplateBatchCoverageRelativePath(job.id, batch.batchId);
         const batchContext = await createBatchWindowRunJobContext({

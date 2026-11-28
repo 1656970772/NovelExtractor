@@ -2,7 +2,10 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createFileDesktopSettingsStore } from "./desktopSettings";
+import {
+  createDesktopSettingsIpcHandlers,
+  createFileDesktopSettingsStore
+} from "./desktopSettings";
 
 describe("desktop settings store", () => {
   let tempRoot: string;
@@ -28,6 +31,8 @@ describe("desktop settings store", () => {
       defaultProjectStorageDirectory,
       effectiveProjectStorageDirectory: defaultProjectStorageDirectory,
       projectStorageDirectory: undefined,
+      detailedRuntimeLogsEnabled: false,
+      maxConcurrentJobs: 1,
       retryModels: [],
       retryModelsConfigured: false,
       stagedBatching: { candidateScreeningBatchSize: 4, mergeBatchSize: 3 }
@@ -39,6 +44,8 @@ describe("desktop settings store", () => {
       defaultProjectStorageDirectory,
       effectiveProjectStorageDirectory: customProjectStorageDirectory,
       projectStorageDirectory: customProjectStorageDirectory,
+      detailedRuntimeLogsEnabled: false,
+      maxConcurrentJobs: 1,
       retryModels: [],
       retryModelsConfigured: false,
       stagedBatching: { candidateScreeningBatchSize: 4, mergeBatchSize: 3 }
@@ -51,11 +58,70 @@ describe("desktop settings store", () => {
       defaultProjectStorageDirectory,
       effectiveProjectStorageDirectory: defaultProjectStorageDirectory,
       projectStorageDirectory: undefined,
+      detailedRuntimeLogsEnabled: false,
+      maxConcurrentJobs: 1,
       retryModels: [],
       retryModelsConfigured: false,
       stagedBatching: { candidateScreeningBatchSize: 4, mergeBatchSize: 3 }
     });
     await expect(fs.readFile(filePath, "utf8")).resolves.not.toContain("stagedBatching");
+    await expect(fs.readFile(filePath, "utf8")).resolves.not.toContain("maxConcurrentJobs");
+  });
+
+  it("defaults detailed runtime logs off and persists an explicit switch value", async () => {
+    const defaultProjectStorageDirectory = path.join(tempRoot, "default-projects");
+    const filePath = path.join(tempRoot, "settings.json");
+    const store = createFileDesktopSettingsStore({ filePath, defaultProjectStorageDirectory });
+
+    await expect(store.getSettings()).resolves.toMatchObject({ detailedRuntimeLogsEnabled: false });
+    await expect(store.saveSettings({ detailedRuntimeLogsEnabled: true })).resolves.toMatchObject({
+      detailedRuntimeLogsEnabled: true
+    });
+
+    const reloaded = createFileDesktopSettingsStore({ filePath, defaultProjectStorageDirectory });
+    await expect(reloaded.saveSettings({})).resolves.toMatchObject({
+      detailedRuntimeLogsEnabled: true
+    });
+  });
+
+  it("persists a valid novel job concurrency and preserves it when later saves omit the field", async () => {
+    const defaultProjectStorageDirectory = path.join(tempRoot, "default-projects");
+    const filePath = path.join(tempRoot, "settings.json");
+    const store = createFileDesktopSettingsStore({ filePath, defaultProjectStorageDirectory });
+
+    await expect(store.saveSettings({ maxConcurrentJobs: 4 })).resolves.toMatchObject({
+      maxConcurrentJobs: 4
+    });
+
+    const reloaded = createFileDesktopSettingsStore({ filePath, defaultProjectStorageDirectory });
+    await expect(reloaded.saveSettings({})).resolves.toMatchObject({
+      maxConcurrentJobs: 4
+    });
+  });
+
+  it.each([0, 11, 1.5, "2"])(
+    "rejects invalid novel job concurrency %# with a localized error",
+    async (maxConcurrentJobs) => {
+      const store = createFileDesktopSettingsStore({
+        filePath: path.join(tempRoot, "settings.json"),
+        defaultProjectStorageDirectory: path.join(tempRoot, "default-projects")
+      });
+
+      await expect(
+        store.saveSettings({ maxConcurrentJobs: maxConcurrentJobs as number })
+      ).rejects.toThrow("同时运行的小说任务数必须是 1 到 10 之间的整数");
+    }
+  );
+
+  it("falls back to the configured default when persisted novel job concurrency is corrupt", async () => {
+    const filePath = path.join(tempRoot, "settings.json");
+    await fs.writeFile(filePath, JSON.stringify({ maxConcurrentJobs: 999 }), "utf8");
+    const store = createFileDesktopSettingsStore({
+      filePath,
+      defaultProjectStorageDirectory: path.join(tempRoot, "default-projects")
+    });
+
+    await expect(store.getSettings()).resolves.toMatchObject({ maxConcurrentJobs: 1 });
   });
 
   it("persists an explicit ordered retry list and preserves it when a later save omits the field", async () => {
@@ -152,5 +218,24 @@ describe("desktop settings store", () => {
     await expect(store.getSettings()).resolves.toMatchObject({
       stagedBatching: { candidateScreeningBatchSize: 4, mergeBatchSize: 3 }
     });
+  });
+
+  it("publishes the saved novel job concurrency through the existing settings callback", async () => {
+    const store = createFileDesktopSettingsStore({
+      filePath: path.join(tempRoot, "settings.json"),
+      defaultProjectStorageDirectory: path.join(tempRoot, "default-projects")
+    });
+    let savedMaxConcurrentJobs: number | undefined;
+    const handlers = createDesktopSettingsIpcHandlers({
+      settingsStore: store,
+      onSettingsSaved: (savedSettings) => {
+        savedMaxConcurrentJobs = savedSettings.maxConcurrentJobs;
+      }
+    });
+
+    const savedSettings = await handlers["settings:save"]({ maxConcurrentJobs: 6 });
+
+    expect(savedSettings.maxConcurrentJobs).toBe(6);
+    expect(savedMaxConcurrentJobs).toBe(6);
   });
 });

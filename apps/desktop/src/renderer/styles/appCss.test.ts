@@ -91,6 +91,83 @@ describe("app css template modal layout", () => {
     expect(jobListRule).toContain("align-content: start");
   });
 
+  it("keeps asset page chrome fixed while each column body scrolls independently", () => {
+    const assetsMainRule = getRuleBody(".workbench-main--assets");
+    const assetsPageRule = getRuleBody(".assets-page");
+    const assetLayoutRule = getRuleBody(".asset-layout");
+    const assetPanelRule = getRuleBody(
+      ".asset-layout > .tool-panel,\n.asset-layout > .paper-preview"
+    );
+    const assetScrollRule = getRuleBody(".asset-scroll-region");
+    const assetListScrollRule = getRuleBody(".entity-list.asset-scroll-region");
+    const previewScrollRule = getRuleBody(".markdown-preview.asset-scroll-region");
+
+    expect(assetsMainRule).toContain("overflow: hidden");
+    expect(assetsPageRule).toContain("height: 100%");
+    expect(assetsPageRule).toContain("min-height: 0");
+    expect(assetsPageRule).toContain("grid-template-rows: auto minmax(0, 1fr)");
+    expect(assetLayoutRule).toContain("grid-template-rows: minmax(0, 1fr)");
+    expect(assetLayoutRule).toContain("align-items: stretch");
+    expect(assetLayoutRule).toContain("min-height: 0");
+    expect(assetLayoutRule).toContain("overflow: hidden");
+    expect(assetPanelRule).toContain("grid-template-rows: auto minmax(0, 1fr)");
+    expect(assetPanelRule).toContain("min-height: 0");
+    expect(assetPanelRule).toContain("overflow: hidden");
+    expect(assetScrollRule).toContain("min-height: 0");
+    expect(assetScrollRule).toContain("overflow-y: auto");
+    expect(assetScrollRule).toContain("overflow-x: hidden");
+    expect(assetListScrollRule).toContain("grid-auto-rows: max-content");
+    expect(previewScrollRule).toContain("overflow-x: auto");
+  });
+
+  it("keeps the report card map fixed beside the local preview scroller", () => {
+    const previewBodyRule = getRuleBody(".report-preview__body");
+    const previewArticleRule = getRuleBody(".report-preview__body > .markdown-preview");
+    const mapRule = getRuleBody(".report-card-map");
+    const mapControlRule = getRuleBody(".report-card-map__control");
+    const nodeRule = getRuleBody(".report-card-map__node");
+    const distanceThreeNodeRule = getRuleBody(
+      '.report-card-map__node--indicator[data-distance="3"]'
+    );
+    const distanceTwoNodeRule = getRuleBody(
+      '.report-card-map__node--indicator[data-distance="2"]'
+    );
+    const distanceOneNodeRule = getRuleBody(
+      '.report-card-map__node--indicator[data-distance="1"]'
+    );
+    const centerNodeRule = getRuleBody(
+      '.report-card-map__node--indicator[data-distance="0"]'
+    );
+    const tooltipRule = getRuleBody(".report-card-map__tooltip");
+    const markdownPreviewRule = getRuleBody(".markdown-preview");
+
+    expect(previewBodyRule).toContain("grid-template-columns: 32px minmax(0, 1fr)");
+    expect(previewBodyRule).toContain("min-height: 0");
+    expect(previewBodyRule).toContain("overflow: hidden");
+    expect(previewArticleRule).toContain("min-width: 0");
+    expect(previewArticleRule).toContain("border-left: 1px solid var(--app-color-border)");
+    expect(mapRule).toContain("min-height: 0");
+    expect(mapControlRule).toContain("height: 100%");
+    expect(nodeRule).toContain("position: absolute");
+    expect(nodeRule).toContain("pointer-events: none");
+    expect(nodeRule).toContain("top var(--app-motion-duration) var(--app-motion-ease)");
+    expect(distanceThreeNodeRule).toContain("width: 11px");
+    expect(distanceTwoNodeRule).toContain("width: 14px");
+    expect(distanceOneNodeRule).toContain("width: 17px");
+    expect(centerNodeRule).toContain("width: 21px");
+    expect(centerNodeRule).toContain("background: var(--app-color-ink)");
+    expect(centerNodeRule).toContain(
+      "animation: report-card-node-center-in var(--app-motion-duration) var(--app-motion-ease) both"
+    );
+    expect(tooltipRule).toContain("left: 38px");
+    expect(tooltipRule).toContain("max-width: calc(100% - 52px)");
+    expect(tooltipRule).toContain("-webkit-line-clamp: 2");
+    expect(tooltipRule).toContain(
+      "animation: report-card-tooltip-in var(--app-motion-duration) var(--app-motion-ease) both"
+    );
+    expect(markdownPreviewRule).toContain("position: relative");
+  });
+
   it("uses transient thin scrollbar styling for local scroll regions", () => {
     const transientRule = getRuleBody(".transient-scrollbar");
     const transientActiveRule = getRuleBody(".transient-scrollbar--active");
@@ -307,7 +384,7 @@ describe("app css template modal layout", () => {
     const pathPickerRule = getRuleBody(".settings-modal__path-picker");
 
     expect(templateModalRule).toContain("width: min(920px, 100%)");
-    expect(settingsWorkspaceRule).toContain("grid-template-columns: minmax(180px, 0.55fr) minmax(420px, 1.45fr)");
+    expect(settingsWorkspaceRule).toContain("grid-template-columns: 168px minmax(0, 1fr)");
     expect(activeCategoryRule).toContain("background: var(--app-color-selected)");
     expect(activeCategoryRule).toContain("color: var(--app-color-accent)");
     expect(railNavRule).toContain("min-height: 0");

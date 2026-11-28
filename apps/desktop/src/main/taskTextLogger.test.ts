@@ -4,10 +4,12 @@ import path from "node:path";
 import type { ChatCompletionMessage } from "@novel-extractor/llm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  clearDetailedTaskLogs,
   createTaskTextLogger,
   replaceWindowTextReferencesForTaskLog,
   serializeStagedModelRequestForTaskLog,
-  serializeModelRequestForTaskLog
+  serializeModelRequestForTaskLog,
+  serializeErrorForTaskLog
 } from "./taskTextLogger";
 
 function createSequenceClock(values: string[]) {
@@ -226,6 +228,74 @@ describe("task text logger", () => {
     expect(simpleContent).not.toContain("筑基丹");
     expect(simpleContent).not.toContain("sk-task-log-secret");
     expect(simpleContent).not.toContain("raw-field-secret");
+  });
+
+  it("keeps GUI progress and bounded error diagnostics when detailed runtime logging is disabled", async () => {
+    const logger = await createTaskTextLogger({
+      clock: createSequenceClock([
+        "2026-06-30T15:30:12.000Z",
+        "2026-06-30T15:30:13.000Z",
+        "2026-06-30T15:30:14.000Z"
+      ]),
+      detailedRuntimeLogsEnabled: false,
+      jobId: "job-compact",
+      projectRoot: tempRoot,
+      secrets: ["sk-error-secret"],
+      taskInfo: "任务 job-compact，书籍 book-compact，模型 mock-model，模板 1 个"
+    });
+    const cause = Object.assign(new Error("底层连接失败 sk-error-secret"), { code: "ECONNRESET" });
+    cause.stack = "Error: 底层连接失败 sk-error-secret\n    at provider.ts:10:2";
+    const error = Object.assign(new Error("请求失败", { cause }), { code: "MODEL_REQUEST_FAILED" });
+    error.stack = "Error: 请求失败\n    at pipeline.ts:20:4";
+
+    await logger.append(["大模型返回"], "这是不应写入详细日志的大段模型正文");
+    await logger.append(["错误", "任务"], serializeErrorForTaskLog(error));
+
+    const fullLog = await fs.readFile(logger.absolutePath, "utf8");
+    const simpleLog = await fs.readFile(logger.simpleAbsolutePath, "utf8");
+    expect(fullLog).not.toContain("大段模型正文");
+    expect(fullLog).toContain("[诊断信息][构建]");
+    expect(fullLog).toContain("[诊断信息][任务]");
+    expect(fullLog).toContain("错误码: MODEL_REQUEST_FAILED");
+    expect(fullLog).toContain("错误堆栈:");
+    expect(fullLog).toContain("pipeline.ts:20:4");
+    expect(fullLog).toContain("错误码: ECONNRESET");
+    expect(fullLog).not.toContain("sk-error-secret");
+    expect(simpleLog).toContain("模型返回");
+    expect(simpleLog).toContain("任务失败：原因 请求失败");
+    expect(simpleLog).not.toContain("pipeline.ts:20:4");
+  });
+
+  it("clears completed-task detail files recursively while preserving GUI logs", async () => {
+    const completedLogRoot = path.join(tempRoot, "runs", "job-completed", "logs");
+    const runningLogRoot = path.join(tempRoot, "runs", "job-running", "logs");
+    await fs.mkdir(path.join(completedLogRoot, "batches", "batch-0001"), { recursive: true });
+    await fs.mkdir(runningLogRoot, { recursive: true });
+    const detailedPath = path.join(completedLogRoot, "run.txt");
+    const simplePath = path.join(completedLogRoot, "run.simple.txt");
+    const batchDetailedPath = path.join(completedLogRoot, "batches", "batch-0001", "batch.txt");
+    const runningDetailedPath = path.join(runningLogRoot, "run.txt");
+    await fs.writeFile(detailedPath, "detail", "utf8");
+    await fs.writeFile(simplePath, "GUI progress", "utf8");
+    await fs.writeFile(batchDetailedPath, "batch detail", "utf8");
+    await fs.writeFile(runningDetailedPath, "running detail", "utf8");
+
+    await expect(
+      clearDetailedTaskLogs({ projectRoot: tempRoot, jobIds: ["job-completed"] })
+    ).resolves.toEqual({
+      clearedFileCount: 2,
+      freedBytes: Buffer.byteLength("detail") + Buffer.byteLength("batch detail")
+    });
+    await expect(fs.readFile(detailedPath, "utf8")).resolves.toBe("");
+    await expect(fs.readFile(batchDetailedPath, "utf8")).resolves.toBe("");
+    await expect(fs.readFile(simplePath, "utf8")).resolves.toBe("GUI progress");
+    await expect(fs.readFile(runningDetailedPath, "utf8")).resolves.toBe("running detail");
+    await expect(
+      clearDetailedTaskLogs({ projectRoot: tempRoot, jobIds: [".."] })
+    ).rejects.toThrow("Invalid task log path");
+    await expect(
+      clearDetailedTaskLogs({ projectRoot: tempRoot, jobIds: ["nested/job"] })
+    ).rejects.toThrow("Invalid task log path");
   });
 
   it("allocates a unique timestamp file when the same task starts twice in one second", async () => {

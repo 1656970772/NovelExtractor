@@ -41,7 +41,7 @@ export function ReportList({
   }
 
   return (
-    <ul className="entity-list">
+    <ul className="entity-list asset-scroll-region">
       {reports.map((report) => (
         <li key={report.id}>
           <button

@@ -205,7 +205,8 @@ describe("extractionViewModel", () => {
       extractionChapterCount: 12,
       overlapChapterCount: 0,
       templateBatchSize: 1,
-      skipAlreadyExtracted: false
+      skipAlreadyExtracted: false,
+      autoRetryOnFailure: true
     });
   });
 
@@ -236,7 +237,8 @@ describe("extractionViewModel", () => {
       extractionChapterCount: 12,
       overlapChapterCount: 0,
       templateBatchSize: 1,
-      skipAlreadyExtracted: false
+      skipAlreadyExtracted: false,
+      autoRetryOnFailure: true
     });
   });
 

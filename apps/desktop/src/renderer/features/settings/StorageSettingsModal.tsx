@@ -1,6 +1,7 @@
 import { getDefaultConfig } from "@novel-extractor/config";
 import { FormEvent, useEffect, useMemo, useState } from "react";
 import type {
+  ClearCompletedDetailedLogsResultDto,
   DesktopSettingsDto,
   ProviderViewDto,
   RetryModelRefDto,
@@ -9,9 +10,10 @@ import type {
 
 export type SettingsSaveState = "idle" | "saving" | "error";
 export type SettingsLoadState = "idle" | "loading" | "error";
-type SettingsCategory = "storage" | "extraction";
+type SettingsCategory = "storage" | "extraction" | "logs";
 
 const STAGED_BATCHING_DEFAULTS = getDefaultConfig().stagedCardFlowDefaults.batching;
+const JOB_SCHEDULER_DEFAULTS = getDefaultConfig().jobSchedulerDefaults;
 
 export interface StorageSettingsModalProps {
   open: boolean;
@@ -22,6 +24,7 @@ export interface StorageSettingsModalProps {
   errorMessage?: string;
   onClose: () => void;
   onChooseProjectDirectory?: () => Promise<string | undefined>;
+  onClearCompletedDetailedLogs?: () => Promise<ClearCompletedDetailedLogsResultDto>;
   onSaveSettings: (input: SaveDesktopSettingsDto) => Promise<DesktopSettingsDto | void>;
 }
 
@@ -34,11 +37,18 @@ export function StorageSettingsModal({
   errorMessage,
   onClose,
   onChooseProjectDirectory,
+  onClearCompletedDetailedLogs,
   onSaveSettings
 }: StorageSettingsModalProps) {
   const [projectDirectory, setProjectDirectory] = useState("");
   const [retryModels, setRetryModels] = useState<RetryModelRefDto[]>([]);
   const [retryModelsConfigured, setRetryModelsConfigured] = useState(false);
+  const [detailedRuntimeLogsEnabled, setDetailedRuntimeLogsEnabled] = useState(false);
+  const [detailedRuntimeLogsDirty, setDetailedRuntimeLogsDirty] = useState(false);
+  const [maxConcurrentJobsInput, setMaxConcurrentJobsInput] = useState(
+    String(JOB_SCHEDULER_DEFAULTS.maxConcurrentJobs)
+  );
+  const [maxConcurrentJobsDirty, setMaxConcurrentJobsDirty] = useState(false);
   const [candidateScreeningBatchSizeInput, setCandidateScreeningBatchSizeInput] = useState(
     String(STAGED_BATCHING_DEFAULTS.candidateScreening.defaultSize)
   );
@@ -50,9 +60,13 @@ export function StorageSettingsModal({
   const [activeCategory, setActiveCategory] = useState<SettingsCategory>("storage");
   const [savedMessage, setSavedMessage] = useState<string | undefined>();
   const [isChoosingDirectory, setChoosingDirectory] = useState(false);
+  const [isClearingLogs, setClearingLogs] = useState(false);
+  const [clearConfirmationPending, setClearConfirmationPending] = useState(false);
+  const [clearMessage, setClearMessage] = useState<string | undefined>();
+  const [clearError, setClearError] = useState<string | undefined>();
   const isSaving = saveState === "saving";
   const isLoading = loadState === "loading";
-  const isBusy = isLoading || isSaving || isChoosingDirectory;
+  const isBusy = isLoading || isSaving || isChoosingDirectory || isClearingLogs;
   const fieldValue = projectDirectory;
   const availableModels = useMemo(
     () =>
@@ -91,6 +105,10 @@ export function StorageSettingsModal({
     setProjectDirectory(settings.projectStorageDirectory ?? settings.effectiveProjectStorageDirectory);
     setRetryModels(settings.retryModels ?? []);
     setRetryModelsConfigured(settings.retryModelsConfigured ?? false);
+    setDetailedRuntimeLogsEnabled(settings.detailedRuntimeLogsEnabled ?? false);
+    setDetailedRuntimeLogsDirty(false);
+    setMaxConcurrentJobsInput(String(settings.maxConcurrentJobs));
+    setMaxConcurrentJobsDirty(false);
     setCandidateScreeningBatchSizeInput(
       String(settings.stagedBatching.candidateScreeningBatchSize)
     );
@@ -99,6 +117,9 @@ export function StorageSettingsModal({
     setSelectedRetryModelKey("");
     setActiveCategory("storage");
     setSavedMessage(undefined);
+    setClearConfirmationPending(false);
+    setClearMessage(undefined);
+    setClearError(undefined);
   }, [open, settings]);
 
   if (!open) {
@@ -117,6 +138,10 @@ export function StorageSettingsModal({
         : undefined;
     const candidateScreeningBatchSize = Number(candidateScreeningBatchSizeInput);
     const mergeBatchSize = Number(mergeBatchSizeInput);
+    const maxConcurrentJobs = Number(maxConcurrentJobsInput);
+    if (maxConcurrentJobsDirty && !Number.isInteger(maxConcurrentJobs)) {
+      return;
+    }
     if (
       stagedBatchingDirty &&
       (!Number.isInteger(candidateScreeningBatchSize) || !Number.isInteger(mergeBatchSize))
@@ -126,6 +151,8 @@ export function StorageSettingsModal({
     try {
       const savedSettings = await onSaveSettings({
         projectStorageDirectory,
+        ...(detailedRuntimeLogsDirty ? { detailedRuntimeLogsEnabled } : {}),
+        ...(maxConcurrentJobsDirty ? { maxConcurrentJobs } : {}),
         ...(retryModelsConfigured ? { retryModels } : {}),
         ...(stagedBatchingDirty
           ? {
@@ -143,11 +170,15 @@ export function StorageSettingsModal({
         );
         setRetryModels(savedSettings.retryModels ?? []);
         setRetryModelsConfigured(savedSettings.retryModelsConfigured ?? false);
+        setDetailedRuntimeLogsEnabled(savedSettings.detailedRuntimeLogsEnabled ?? false);
+        setMaxConcurrentJobsInput(String(savedSettings.maxConcurrentJobs));
         setCandidateScreeningBatchSizeInput(
           String(savedSettings.stagedBatching.candidateScreeningBatchSize)
         );
         setMergeBatchSizeInput(String(savedSettings.stagedBatching.mergeBatchSize));
       }
+      setMaxConcurrentJobsDirty(false);
+      setDetailedRuntimeLogsDirty(false);
       setStagedBatchingDirty(false);
       setSavedMessage("已保存");
     } catch {
@@ -218,6 +249,34 @@ export function StorageSettingsModal({
     }
   }
 
+  async function handleClearCompletedDetailedLogs(): Promise<void> {
+    if (!onClearCompletedDetailedLogs) {
+      return;
+    }
+    setClearMessage(undefined);
+    setClearError(undefined);
+    if (!clearConfirmationPending) {
+      setClearConfirmationPending(true);
+      setClearMessage("此操作只保留 GUI 流程日志；请再次点击确认清除。");
+      return;
+    }
+
+    setClearingLogs(true);
+    try {
+      const result = await onClearCompletedDetailedLogs();
+      setClearConfirmationPending(false);
+      setClearMessage(
+        result.clearedFileCount === 0
+          ? "当前项目没有可清理的已完成任务详细日志。"
+          : `已清理 ${result.completedJobCount} 个已完成任务的 ${result.clearedFileCount} 个详细日志，释放 ${formatByteSize(result.freedBytes)}。`
+      );
+    } catch (error) {
+      setClearError(error instanceof Error ? error.message : "清理详细日志失败");
+    } finally {
+      setClearingLogs(false);
+    }
+  }
+
   return (
     <div className="provider-modal__backdrop">
       <section
@@ -261,6 +320,14 @@ export function StorageSettingsModal({
             >
               提取
             </button>
+            <button
+              aria-pressed={activeCategory === "logs"}
+              className="user-menu__item settings-modal__category-button"
+              onClick={() => setActiveCategory("logs")}
+              type="button"
+            >
+              日志
+            </button>
           </aside>
 
           <section
@@ -270,7 +337,7 @@ export function StorageSettingsModal({
             <div className="template-modal__editor-header">
               <div className="template-modal__editor-title">
                 <strong id={`${activeCategory}-settings-title`}>
-                  {activeCategory === "storage" ? "存储" : "提取"}
+                  {activeCategory === "storage" ? "存储" : activeCategory === "extraction" ? "提取" : "日志"}
                 </strong>
               </div>
             </div>
@@ -302,7 +369,7 @@ export function StorageSettingsModal({
                       {isChoosingDirectory ? "选择中" : "浏览"}
                     </button>
                   </div>
-                ) : (
+                ) : activeCategory === "extraction" ? (
                   <div className="settings-modal__extraction-settings">
                   <div className="settings-modal__toggle">
                     <span>
@@ -310,6 +377,41 @@ export function StorageSettingsModal({
                       <small>提取流程需要切换模型时，会按下面的重试候选顺序选择。</small>
                     </span>
                   </div>
+
+                  <section
+                    aria-labelledby="novel-concurrency-settings-title"
+                    className="settings-modal__concurrency"
+                  >
+                    <span className="settings-modal__section-heading">
+                      <strong id="novel-concurrency-settings-title">小说任务并行</strong>
+                      <small>
+                        控制同时提取多少本小说。默认逐本排队；这不会改变单本小说内部的模板批次大小。
+                      </small>
+                    </span>
+                    <label className="provider-form__field" htmlFor="max-concurrent-jobs">
+                      <span>同时运行的小说任务数</span>
+                      <input
+                        aria-describedby="max-concurrent-jobs-hint"
+                        aria-label="同时运行的小说任务数"
+                        disabled={isBusy}
+                        id="max-concurrent-jobs"
+                        max={JOB_SCHEDULER_DEFAULTS.maxAllowedConcurrentJobs}
+                        min={1}
+                        onChange={(event) => {
+                          setMaxConcurrentJobsInput(event.currentTarget.value);
+                          setMaxConcurrentJobsDirty(true);
+                        }}
+                        required
+                        step={1}
+                        type="number"
+                        value={maxConcurrentJobsInput}
+                      />
+                      <small id="max-concurrent-jobs-hint">
+                        范围 1-{JOB_SCHEDULER_DEFAULTS.maxAllowedConcurrentJobs}，默认 {JOB_SCHEDULER_DEFAULTS.maxConcurrentJobs}；
+                        设为 1 时一本完成后再运行下一本。
+                      </small>
+                    </label>
+                  </section>
 
                   <section aria-labelledby="batching-settings-title" className="settings-modal__batching">
                     <span className="settings-modal__section-heading">
@@ -472,6 +574,58 @@ export function StorageSettingsModal({
                     )}
                   </section>
                   </div>
+                ) : (
+                  <div className="settings-modal__log-settings">
+                    <label className="settings-modal__toggle" htmlFor="detailed-runtime-logs-enabled">
+                      <input
+                        aria-label="记录详细运行日志"
+                        checked={detailedRuntimeLogsEnabled}
+                        disabled={isBusy}
+                        id="detailed-runtime-logs-enabled"
+                        onChange={(event) => {
+                          setDetailedRuntimeLogsEnabled(event.currentTarget.checked);
+                          setDetailedRuntimeLogsDirty(true);
+                          setSavedMessage(undefined);
+                        }}
+                        type="checkbox"
+                      />
+                      <span>
+                        <strong>记录详细运行日志</strong>
+                        <small>
+                          默认关闭。关闭后仍保留任务卡片中的 GUI 流程日志和诊断错误；开启会记录模型请求、响应及工具调用明细，占用更多磁盘空间。
+                        </small>
+                      </span>
+                    </label>
+
+                    <section aria-labelledby="completed-log-cleanup-title" className="settings-modal__log-cleanup">
+                      <span className="settings-modal__section-heading">
+                        <strong id="completed-log-cleanup-title">已完成任务日志缓存</strong>
+                        <small>
+                          清空当前项目所有已完成任务的详细日志内容，包括批次明细；GUI 流程日志、任务状态以及失败或进行中任务的诊断日志不会被清除。
+                        </small>
+                      </span>
+                      <button
+                        className="button button--secondary button--compact"
+                        disabled={isBusy || !onClearCompletedDetailedLogs}
+                        onClick={() => {
+                          void handleClearCompletedDetailedLogs();
+                        }}
+                        type="button"
+                      >
+                        {isClearingLogs
+                          ? "清理中"
+                          : clearConfirmationPending
+                            ? "再次确认清除"
+                            : "清除已完成任务详细日志"}
+                      </button>
+                      {clearMessage ? <p className="settings-modal__cleanup-message">{clearMessage}</p> : null}
+                      {clearError ? (
+                        <p className="form-error" role="alert">
+                          {clearError}
+                        </p>
+                      ) : null}
+                    </section>
+                  </div>
                 )}
               </div>
 
@@ -504,4 +658,14 @@ export function StorageSettingsModal({
 
 function toRetryModelKey(model: RetryModelRefDto): string {
   return JSON.stringify([model.providerConfigId, model.modelId]);
+}
+
+function formatByteSize(bytes: number): string {
+  if (bytes < 1024) {
+    return `${bytes} B`;
+  }
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }

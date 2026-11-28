@@ -12,7 +12,7 @@ import {
 import { createElectronFetch } from "./electronFetch";
 import { createNotImplementedIpcHandlers, registerIpcHandlers } from "./ipc";
 import { createMainBrowserWindowOptions } from "./mainWindowOptions";
-import { createP0IpcHandlers } from "./p0Handlers";
+import { createP0IpcRuntime } from "./p0Handlers";
 import { createProviderIpcHandlers } from "./providerHandlers";
 import { createCatalogAwareProviderStore, createFileProviderStore } from "./providerStore";
 import { createWindowIpcHandlers } from "./windowHandlers";
@@ -114,6 +114,7 @@ void app.whenReady().then(async () => {
     ? initialSettings.retryModels
     : undefined;
   let stagedBatching = initialSettings.stagedBatching;
+  let detailedRuntimeLogsEnabled = initialSettings.detailedRuntimeLogsEnabled;
   const credentialStore = createFileCredentialStore({
     filePath: join(appPaths.credentialsRoot, "api-keys.json"),
     ...createSafeStorageCredentialCodec()
@@ -125,20 +126,25 @@ void app.whenReady().then(async () => {
     presets: getProviderPresets()
   });
   const desktopFetch = createElectronFetch(net as { fetch: typeof fetch });
+  const p0Runtime = createP0IpcRuntime({
+    credentialStore,
+    fetch: desktopFetch,
+    providerStore,
+    workspaceRoot: appPaths.userDataDir,
+    projectsRoot: () => projectStorageDirectory,
+    getAppVersion: () => app.getVersion(),
+    getRetryModels: () => retryModels,
+    getStagedBatching: () => stagedBatching,
+    getDetailedRuntimeLogsEnabled: () => detailedRuntimeLogsEnabled,
+    jobSchedulerDefaults: {
+      maxConcurrentJobs: initialSettings.maxConcurrentJobs
+    },
+    shell,
+    onJobUpdated: notifyRendererJobUpdated
+  });
   registerIpcHandlers(ipcMain, {
     ...createNotImplementedIpcHandlers(),
-    ...createP0IpcHandlers({
-      credentialStore,
-      fetch: desktopFetch,
-      providerStore,
-      workspaceRoot: appPaths.userDataDir,
-      projectsRoot: () => projectStorageDirectory,
-      getAppVersion: () => app.getVersion(),
-      getRetryModels: () => retryModels,
-      getStagedBatching: () => stagedBatching,
-      shell,
-      onJobUpdated: notifyRendererJobUpdated
-    }),
+    ...p0Runtime.handlers,
     ...createProviderIpcHandlers({
       credentialStore,
       modelFetch: { fetch: desktopFetch },
@@ -152,6 +158,8 @@ void app.whenReady().then(async () => {
         projectStorageDirectory = settings.effectiveProjectStorageDirectory;
         retryModels = settings.retryModelsConfigured ? settings.retryModels : undefined;
         stagedBatching = settings.stagedBatching;
+        detailedRuntimeLogsEnabled = settings.detailedRuntimeLogsEnabled;
+        p0Runtime.setMaxConcurrentJobs(settings.maxConcurrentJobs);
       }
     })
   });

@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import type { TaskAction } from "@novel-extractor/config";
+import type { GetCharacterGraphDto, GetGraphSourceDto } from "../shared/graphTypes";
 import type {
+  ClearCompletedDetailedLogsResultDto,
   CreateJobDto,
   DesktopSettingsDto,
   FetchedProviderModelDto,
@@ -27,7 +29,7 @@ import {
   type ExtractionBook,
   type ExtractionJob
 } from "./features/extraction/extractionViewModel";
-import { GraphPlaceholderPage } from "./features/graph/GraphPlaceholderPage";
+import { GraphPage } from "./features/graph/GraphPage";
 import { WorkbenchNav, type WorkbenchPage } from "./features/navigation/WorkbenchNav";
 import { WorkbenchStatusBar } from "./features/navigation/WorkbenchStatusBar";
 import { WindowTitleBar } from "./features/navigation/WindowTitleBar";
@@ -74,6 +76,18 @@ function mapProjectDtoToSummary(project: ProjectDto): ProjectSummary {
 
 function getErrorMessage(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback;
+}
+
+async function loadCharacterGraph(input: GetCharacterGraphDto) {
+  const api = window.novelExtractor;
+  if (!api?.getCharacterGraph) throw new Error("图谱读取入口尚未就绪，请重新启动最新版本。");
+  return api.getCharacterGraph(input);
+}
+
+async function loadGraphSource(input: GetGraphSourceDto) {
+  const api = window.novelExtractor;
+  if (!api?.getGraphSource) throw new Error("来源读取入口尚未就绪，请重新启动最新版本。");
+  return api.getGraphSource(input);
 }
 
 export function App({ initialState = DEFAULT_STATE }: AppProps) {
@@ -266,7 +280,12 @@ export function App({ initialState = DEFAULT_STATE }: AppProps) {
 
     try {
       const runtime = await api.getProjectRuntime({ projectId });
-      setBooks(runtime.books.map(mapUploadResultToBook));
+      setBooks(
+        runtime.books.map((book) => ({
+          ...mapUploadResultToBook(book),
+          extractedTemplateCount: runtime.extractedTemplateCountByBookId?.[book.bookId] ?? 0
+        }))
+      );
       setJobs(
         runtime.jobs
           .map(mapJobDtoToExtractionJob)
@@ -308,12 +327,15 @@ export function App({ initialState = DEFAULT_STATE }: AppProps) {
           ? currentJobs.map((job) => (job.id === updatedJob.id ? updatedJob : job))
           : currentJobs
       );
+      if (jobDto.status === "completed" && project?.id) {
+        void refreshProjectRuntime(project.id);
+      }
     });
 
     return () => {
       unsubscribe?.();
     };
-  }, []);
+  }, [project?.id]);
 
   async function createProject(displayName: string): Promise<ProjectSummary> {
     const api = window.novelExtractor;
@@ -451,7 +473,10 @@ export function App({ initialState = DEFAULT_STATE }: AppProps) {
         filePath,
         displayName: file.name
       });
-      const nextBook = mapUploadResultToBook(result);
+      const nextBook = {
+        ...mapUploadResultToBook(result),
+        extractedTemplateCount: 0
+      };
       setBooks((currentBooks) => [
         nextBook,
         ...currentBooks.filter((book) => book.id !== nextBook.id)
@@ -612,7 +637,80 @@ export function App({ initialState = DEFAULT_STATE }: AppProps) {
         );
       }
       setExtractionError(getErrorMessage(error, "任务操作失败"));
+      throw error;
     }
+  }
+
+  async function clearCompletedDetailedLogs(): Promise<ClearCompletedDetailedLogsResultDto> {
+    const api = window.novelExtractor;
+    if (!api?.clearCompletedDetailedLogs) {
+      throw new Error("详细日志清理入口尚未就绪，请重新启动最新版本。");
+    }
+    if (!project?.id) {
+      throw new Error("请先选择项目再清理详细日志。");
+    }
+
+    setSettingsError(undefined);
+    try {
+      return await api.clearCompletedDetailedLogs({ projectId: project.id, confirm: true });
+    } catch (error) {
+      setSettingsError(getErrorMessage(error, "清理详细日志失败"));
+      throw error;
+    }
+  }
+
+  async function createJobsAndStart(inputs: CreateJobDto[]): Promise<void> {
+    const api = window.novelExtractor;
+    if (!api?.createJob || !api.startJob) {
+      const message = "批量提取入口尚未就绪";
+      setCreateError(message);
+      setCreateState("error");
+      throw new Error(message);
+    }
+
+    setCreateState("creating");
+    setCreateError(undefined);
+
+    for (const [index, input] of inputs.entries()) {
+      const bookDisplayName = books.find((book) => book.id === input.bookId)?.displayName.trim();
+      const bookLabel = bookDisplayName ? `“${bookDisplayName}”` : `第 ${index + 1} 本小说`;
+      let createdJob: ExtractionJob;
+      try {
+        const mappedJob = mapJobDtoToExtractionJob(await api.createJob(input));
+        if (!mappedJob) {
+          throw new Error("创建任务返回了无法识别的状态");
+        }
+        createdJob = mappedJob;
+        setJobs((currentJobs) => [
+          createdJob,
+          ...currentJobs.filter((job) => job.id !== createdJob.id)
+        ]);
+      } catch (error) {
+        const message = `批量提取${bookLabel}创建任务失败：${getErrorMessage(error, "未知错误")}`;
+        setCreateError(message);
+        setCreateState("error");
+        throw new Error(message, { cause: error });
+      }
+
+      try {
+        const startedJobDto = await api.startJob({ jobId: createdJob.id });
+        const startedJob = startedJobDto
+          ? mapJobDtoToExtractionJob(startedJobDto)
+          : null;
+        if (startedJob) {
+          setJobs((currentJobs) =>
+            currentJobs.map((job) => (job.id === startedJob.id ? startedJob : job))
+          );
+        }
+      } catch (error) {
+        const message = `批量提取${bookLabel}启动任务失败：${getErrorMessage(error, "未知错误")}`;
+        setCreateError(message);
+        setCreateState("error");
+        throw new Error(message, { cause: error });
+      }
+    }
+
+    setCreateState("idle");
   }
 
   async function deleteAssetBookReports(bookId: string): Promise<void> {
@@ -631,6 +729,11 @@ export function App({ initialState = DEFAULT_STATE }: AppProps) {
     try {
       await api.deleteBookReports({ bookId, confirm: true });
       setAssetReports([]);
+      setBooks((currentBooks) =>
+        currentBooks.map((book) =>
+          book.id === bookId ? { ...book, extractedTemplateCount: 0 } : book
+        )
+      );
       setReportState("ready");
     } catch (error) {
       const message = getErrorMessage(error, "删除全部报告失败");
@@ -810,6 +913,7 @@ export function App({ initialState = DEFAULT_STATE }: AppProps) {
             onOpenProviderConfig={() => setProviderModalOpen(true)}
             onOpenTemplateManager={openTemplateManager}
             onCreateJob={createJob}
+            onCreateJobsAndStart={createJobsAndStart}
             onDeleteJob={deleteJob}
             onJobAction={runJobAction}
             onOpenJobLog={openJobLog}
@@ -827,7 +931,16 @@ export function App({ initialState = DEFAULT_STATE }: AppProps) {
             uploadState={uploadState}
           />
         ) : null}
-        {activePage === "graph" ? <GraphPlaceholderPage state="ready" /> : null}
+        {activePage === "graph" ? (
+          <GraphPage
+            key={project.id}
+            projectId={project.id}
+            books={books}
+            initialBookId={selectedAssetBookId}
+            loadGraph={loadCharacterGraph}
+            loadSource={loadGraphSource}
+          />
+        ) : null}
       </main>
       <WorkbenchStatusBar />
       <ProviderConfigModal
@@ -850,6 +963,7 @@ export function App({ initialState = DEFAULT_STATE }: AppProps) {
         settings={desktopSettings}
         onClose={() => setSettingsModalOpen(false)}
         onChooseProjectDirectory={chooseProjectDirectory}
+        onClearCompletedDetailedLogs={clearCompletedDetailedLogs}
         onSaveSettings={saveDesktopSettings}
       />
       <TemplateManagementModal

@@ -308,8 +308,8 @@ describe("default config", () => {
 
   it("provides job scheduler defaults for multi-book concurrency", () => {
     expect(getDefaultConfig().jobSchedulerDefaults).toEqual({
-      maxConcurrentJobs: 2,
-      maxAllowedConcurrentJobs: 3,
+      maxConcurrentJobs: 1,
+      maxAllowedConcurrentJobs: 10,
       maxConcurrentJobsPerBook: 1,
       queuedByGlobalLimitText: "等待可用运行槽",
       queuedByBookLimitText: "等待同书任务完成"
@@ -325,6 +325,7 @@ describe("default config", () => {
 
   it("provides retry policy defaults for failed jobs and LLM fallback switching", () => {
     expect(getDefaultConfig().jobFailureRetryDefaults).toEqual({
+      autoRetryOnFailure: true,
       failureRetryIntervalMs: 300000,
       nonAutoRetryableFailureCodes: ["STAGED_MATCH_REJECTION_LIMIT_EXCEEDED"]
     });
@@ -338,7 +339,7 @@ describe("default config", () => {
       toolChoiceUnsupportedMessageFragments: expect.arrayContaining([
         "does not support this tool_choice"
       ]),
-      sensitiveInputHttpStatuses: [400, 403],
+      sensitiveInputHttpStatuses: [400, 403, 422],
       sensitiveInputErrorCodes: expect.arrayContaining(["image_content_policy_violation"]),
       sensitiveInputMessageFragments: expect.arrayContaining(["input new_sensitive"]),
       switchableHttpStatuses: [408, 409, 425, 429, 500, 502, 503, 504, 529],

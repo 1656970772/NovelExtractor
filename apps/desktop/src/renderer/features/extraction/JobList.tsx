@@ -3,12 +3,15 @@ import type { TaskAction } from "@novel-extractor/config";
 import { getTaskActionConfig, getTaskStatusConfig } from "@novel-extractor/config";
 import { ProgressBar } from "../../components/ProgressBar";
 import { JobLogPanel } from "./JobLogPanel";
-import { sortExtractionJobsByCreatedAtDesc, type ExtractionJob } from "./extractionViewModel";
+import type { ExtractionJob } from "./extractionViewModel";
 import {
   filterJobs,
+  getBulkRunnableJobs,
+  getBulkPausableJobs,
   getJobCardViewModel,
   getFilterCount,
   isRuntimeActiveJobStatus,
+  sortJobQueue,
   JOB_QUEUE_FILTERS,
   type JobQueueFilter
 } from "./jobQueueViewModel";
@@ -28,6 +31,13 @@ export interface JobListProps {
 const STATUS_CONFIG = getTaskStatusConfig();
 const TASK_ACTION_CONFIG = getTaskActionConfig();
 
+function canOpenOutputDirectory(job: ExtractionJob): boolean {
+  return (
+    (job.status === "running" || job.status === "completed") &&
+    Boolean(job.output?.canOpenOutputDirectory)
+  );
+}
+
 export function JobList({
   activeJobId,
   jobs,
@@ -40,9 +50,14 @@ export function JobList({
 }: JobListProps) {
   const [deleteCandidate, setDeleteCandidate] = useState<ExtractionJob | null>(null);
   const [activeFilter, setActiveFilter] = useState<JobQueueFilter>("all");
+  const [isStartingAll, setIsStartingAll] = useState(false);
+  const [isPausingAll, setIsPausingAll] = useState(false);
+  const [startAllError, setStartAllError] = useState<string | undefined>();
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const sortedJobs = sortExtractionJobsByCreatedAtDesc(jobs);
+  const sortedJobs = sortJobQueue(jobs);
   const visibleJobs = filterJobs(sortedJobs, activeFilter);
+  const bulkRunnableJobs = getBulkRunnableJobs(jobs);
+  const bulkPausableJobs = getBulkPausableJobs(jobs);
   const hasRunningTimedJob = jobs.some(
     (job) =>
       isRuntimeActiveJobStatus(job.status) &&
@@ -92,7 +107,7 @@ export function JobList({
   }
 
   function openOutputDirectory(job: ExtractionJob): void {
-    if (job.status !== "completed" || !job.output?.canOpenOutputDirectory) {
+    if (!canOpenOutputDirectory(job)) {
       return;
     }
 
@@ -103,11 +118,74 @@ export function JobList({
     void onRetryPolicyChange?.(job.id, checked).catch(() => undefined);
   }
 
+  async function startAllRunnableJobs(): Promise<void> {
+    if (!onJobAction || isStartingAll || isPausingAll || bulkRunnableJobs.length === 0) {
+      return;
+    }
+
+    setIsStartingAll(true);
+    setStartAllError(undefined);
+    let failedCount = 0;
+
+    for (const job of bulkRunnableJobs) {
+      try {
+        await onJobAction(job.id, job.status === "pending" ? "start" : "resume");
+      } catch {
+        failedCount += 1;
+      }
+    }
+
+    if (failedCount > 0) {
+      setStartAllError(`${failedCount} 个任务未能加入运行队列`);
+    }
+    setIsStartingAll(false);
+  }
+
+  async function pauseAllJobs(): Promise<void> {
+    if (!onJobAction || isStartingAll || isPausingAll || bulkPausableJobs.length === 0) {
+      return;
+    }
+    setIsPausingAll(true);
+    setStartAllError(undefined);
+    let failedCount = 0;
+    for (const job of bulkPausableJobs) {
+      try {
+        await onJobAction(job.id, "pause");
+      } catch {
+        failedCount += 1;
+      }
+    }
+    if (failedCount > 0) {
+      setStartAllError(`${failedCount} 个任务未能暂停`);
+    }
+    setIsPausingAll(false);
+  }
+
   return (
     <section className="tool-panel tool-panel--wide jobs-panel" aria-labelledby="jobs-title">
       <div className="panel-heading">
         <h2 id="jobs-title">提取任务</h2>
-        <span>{visibleJobs.length} 项</span>
+        <div className="panel-heading__actions">
+          <span>{visibleJobs.length} 项</span>
+          <button
+            className="button button--secondary button--compact jobs-panel__start-all"
+            disabled={isStartingAll || isPausingAll || bulkRunnableJobs.length === 0 || !onJobAction}
+            onClick={() => {
+              void startAllRunnableJobs();
+            }}
+            type="button"
+          >
+            {isStartingAll ? "正在启动…" : "开始全部任务"}
+          </button>
+          <button
+            className="button button--secondary button--compact jobs-panel__start-all"
+            disabled={isStartingAll || isPausingAll || bulkPausableJobs.length === 0 || !onJobAction}
+            onClick={() => { void pauseAllJobs(); }}
+            type="button"
+          >
+            {isPausingAll ? "正在暂停…" : "暂停全部任务"}
+          </button>
+        </div>
       </div>
       <div className="job-filter-tabs" role="group" aria-label="任务状态筛选">
         {JOB_QUEUE_FILTERS.map((filter) => (
@@ -124,6 +202,11 @@ export function JobList({
           </button>
         ))}
       </div>
+      {startAllError ? (
+        <p className="form-error jobs-panel__start-all-error" role="alert">
+          {startAllError}
+        </p>
+      ) : null}
       {visibleJobs.length === 0 ? (
         <p className="empty-text">{jobs.length === 0 ? "暂无提取任务" : "当前筛选暂无任务"}</p>
       ) : (
@@ -139,11 +222,12 @@ export function JobList({
         >
           {visibleJobs.map((job) => {
             const statusConfig = STATUS_CONFIG[job.status];
+            const visualStatus = job.isQueued ? "pending" : job.status;
             const card = getJobCardViewModel(job, { nowMs });
             const jobRowClassName = [
               "job-row",
               "job-card",
-              `job-card--${job.status}`,
+              `job-card--${visualStatus}`,
               job.id === activeJobId ? "job-card--active" : undefined
             ]
               .filter(Boolean)
@@ -151,7 +235,7 @@ export function JobList({
             const shouldShowProgress =
               card.hasStructuredProgress || card.progressText !== card.title;
             const outputDirectoryAction =
-              job.status === "completed" && job.output?.canOpenOutputDirectory ? (
+              canOpenOutputDirectory(job) ? (
                 <button
                   className="button button--secondary button--compact"
                   onClick={() => openOutputDirectory(job)}
@@ -167,8 +251,8 @@ export function JobList({
                   <div className="job-card__identity">
                     <div className="job-card__title-line">
                       <h3 className="job-card__title">{card.title}</h3>
-                      <span className={`job-card__status job-card__status--${job.status}`}>
-                        {statusConfig.label}
+                      <span className={`job-card__status job-card__status--${visualStatus}`}>
+                        {job.isQueued ? "排队中" : statusConfig.label}
                       </span>
                     </div>
                     <div className="job-card__meta">
@@ -185,7 +269,7 @@ export function JobList({
                         暂停中
                       </button>
                     ) : null}
-                    {statusConfig.allowedActions.map((action) => (
+                    {(job.isQueued ? ["pause"] as const : statusConfig.allowedActions).map((action) => (
                       <button
                         className="button button--secondary button--compact"
                         key={action}
@@ -211,7 +295,7 @@ export function JobList({
                     </div>
                     {card.hasStructuredProgress ? (
                       <ProgressBar
-                        indicatorClassName={`job-card__progress-bar--${job.status}`}
+                        indicatorClassName={`job-card__progress-bar--${visualStatus}`}
                         label={`任务进度 ${card.progressPercentText ?? "--"}`}
                         value={card.progressWidthPercent}
                       />
@@ -219,13 +303,14 @@ export function JobList({
                   </div>
                 ) : null}
                 <div className="job-card__details">
+                  {job.isQueued ? <span>{card.progressText}</span> : null}
                   {job.status === "completed" ? (
                     <>
                       <span>耗时：{card.elapsedText}</span>
                       <span>完成时间：{card.completedAtText}</span>
                     </>
                   ) : null}
-                  {job.status === "failed" ? (
+                  {job.status === "failed" && !job.isQueued ? (
                     <div className="job-card__failure-meta">
                       <span>失败时间：{card.failedAtText}</span>
                       {job.autoRetryOnFailure && card.hasStructuredProgress ? (
@@ -240,7 +325,7 @@ export function JobList({
                     </>
                   ) : null}
                   {job.tokenText ? <span className="job-row__token">{job.tokenText}</span> : null}
-                  {job.failureReason ? (
+                  {job.failureReason && !job.isQueued ? (
                     <p className="danger-text job-row__failure">{job.failureReason}</p>
                   ) : null}
                 </div>

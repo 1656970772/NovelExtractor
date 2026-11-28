@@ -450,6 +450,12 @@ function assertProviderPresets(config: NovelExtractorConfig): void {
           `model fallback priority for provider ${provider.id} model ${model.id}`
         );
       }
+      if (model.requestOptions !== undefined) {
+        assertConfigObject(
+          model.requestOptions,
+          `model request options for provider ${provider.id} model ${model.id}`
+        );
+      }
     }
     assertUnique(
       provider.models.map((model) => model.id),
@@ -1116,6 +1122,9 @@ function assertJobFailureRetryDefaults(config: NovelExtractorConfig): void {
   const defaults = config.jobFailureRetryDefaults;
   assertConfigObject(defaults, "job failure retry defaults");
 
+  if (typeof defaults.autoRetryOnFailure !== "boolean") {
+    throw new ConfigInvariantError("automatic failed job retry default must be a boolean.");
+  }
   if (typeof defaults.failureRetryIntervalMs !== "number") {
     throw new ConfigInvariantError("failure retry interval must be a positive integer.");
   }

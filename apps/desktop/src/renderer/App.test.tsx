@@ -3,11 +3,14 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { JobDto, ProjectDto, TemplateDto } from "../shared/ipcTypes";
+import type { CreateJobDto, JobDto, ProjectDto, TemplateDto } from "../shared/ipcTypes";
 import { App } from "./App";
 import { AUTO_PROVIDER_OPTION_ID } from "./features/providers/providerViewModel";
 import { getDefaultTemplateViews } from "./features/templates/templateViewModel";
 import { applyThemeTokens } from "./theme";
+
+// The shell test checks project/book IPC routing; Canvas pointer and layout behavior has dedicated tests.
+vi.mock("./features/graph/GraphCanvas", () => ({ GraphCanvas: () => <div aria-label="人物网络测试画布" /> }));
 
 afterEach(() => {
   cleanup();
@@ -31,6 +34,8 @@ function installDesktopApiMock() {
       defaultProjectStorageDirectory: "C:\\Users\\Administrator\\AppData\\Roaming\\@novel-extractor\\desktop\\projects",
       effectiveProjectStorageDirectory: "C:\\Users\\Administrator\\AppData\\Roaming\\@novel-extractor\\desktop\\projects",
       projectStorageDirectory: undefined,
+      detailedRuntimeLogsEnabled: false,
+      maxConcurrentJobs: 1,
       retryModels: [],
       retryModelsConfigured: false,
       stagedBatching: {
@@ -42,6 +47,8 @@ function installDesktopApiMock() {
       defaultProjectStorageDirectory: "C:\\Users\\Administrator\\AppData\\Roaming\\@novel-extractor\\desktop\\projects",
       effectiveProjectStorageDirectory: "D:\\NovelExtractorProjects",
       projectStorageDirectory: "D:\\NovelExtractorProjects",
+      detailedRuntimeLogsEnabled: false,
+      maxConcurrentJobs: 1,
       retryModels: [],
       retryModelsConfigured: false,
       stagedBatching: {
@@ -50,6 +57,11 @@ function installDesktopApiMock() {
       }
     }),
     chooseProjectDirectory: vi.fn().mockResolvedValue("D:\\NovelExtractorProjects"),
+    clearCompletedDetailedLogs: vi.fn().mockResolvedValue({
+      completedJobCount: 0,
+      clearedFileCount: 0,
+      freedBytes: 0
+    }),
     saveProvider: vi.fn().mockResolvedValue(undefined),
     listProviders: vi.fn().mockResolvedValue([]),
     fetchProviderModels: vi.fn().mockResolvedValue([]),
@@ -58,12 +70,18 @@ function installDesktopApiMock() {
     deleteBook: vi.fn(),
     deleteBookReports: vi.fn(),
     previewReport: vi.fn(),
+    getCharacterGraph: vi.fn(),
+    getGraphSource: vi.fn(),
     listTemplates: vi.fn().mockResolvedValue({ templates: defaultTemplates }),
     saveTemplate: vi.fn(),
     deleteTemplate: vi.fn(),
     getTemplateSelection: vi.fn().mockResolvedValue({ projectId: "project-a", templateIds: ["pill-analysis"] }),
     saveTemplateSelection: vi.fn(),
-    getProjectRuntime: vi.fn().mockResolvedValue({ books: [], jobs: [] }),
+    getProjectRuntime: vi.fn().mockResolvedValue({
+      books: [],
+      jobs: [],
+      extractedTemplateCountByBookId: {}
+    }),
     createJob: vi.fn(),
     startJob: vi.fn(),
     pauseJob: vi.fn(),
@@ -189,6 +207,24 @@ describe("desktop workbench shell", () => {
     expect(await screen.findByText("已保存")).toBeInTheDocument();
   });
 
+  it("clears completed detailed logs for the active project from settings", async () => {
+    const user = userEvent.setup();
+    const api = installDesktopApiMock();
+    render(<App initialState={{ project: { id: "project-a", displayName: "仙途资料" } }} />);
+
+    await user.click(screen.getByRole("button", { name: "设置" }));
+    const settingsDialog = await screen.findByRole("dialog", { name: "设置" });
+    await user.click(within(settingsDialog).getByRole("button", { name: "日志" }));
+    await user.click(within(settingsDialog).getByRole("button", { name: "清除已完成任务详细日志" }));
+    await user.click(within(settingsDialog).getByRole("button", { name: "再次确认清除" }));
+
+    expect(api.clearCompletedDetailedLogs).toHaveBeenCalledWith({
+      projectId: "project-a",
+      confirm: true
+    });
+    expect(await within(settingsDialog).findByText("当前项目没有可清理的已完成任务详细日志。")).toBeInTheDocument();
+  });
+
   it("shows ordered retry model settings for extraction", async () => {
     const user = userEvent.setup();
     installDesktopApiMock();
@@ -255,7 +291,34 @@ describe("desktop workbench shell", () => {
     expect(screen.getByRole("heading", { name: "小说提取" })).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "关系图" }));
-    expect(screen.getByRole("heading", { name: "关系图谱" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "人物关系图谱" })).toBeInTheDocument();
+  });
+
+  it("opens the graph with the active project and book through the desktop API", async () => {
+    const user = userEvent.setup();
+    const api = installDesktopApiMock();
+    api.getProjectRuntime.mockResolvedValue({
+      books: [{ bookId: "book-graph", displayName: "图谱小说", sourceAssetId: "asset-graph", sourceTextPath: "assets/books/book-graph/source/original.txt", fileName: "图谱小说.txt", byteSize: 100, encoding: "utf-8", chapterCount: 1 }],
+      jobs: [], extractedTemplateCountByBookId: {}
+    });
+    api.listReports.mockResolvedValue({ reports: [] });
+    api.getCharacterGraph.mockResolvedValue({
+      bookId: "book-graph", generatedAt: "2026-09-08T00:00:00.000Z", sourceSignature: "sample",
+      people: [{ id: "person-lin", name: "林澈", aliases: [], summary: "已提取人物", sources: [] }],
+      relations: [], relationStyles: [], sourceCardCount: 1, unresolvedRelationCount: 0, notices: []
+    });
+    render(<App initialState={{ project: { id: "project-a", displayName: "仙途资料" } }} />);
+    await waitFor(() => expect(api.getProjectRuntime).toHaveBeenCalled());
+    await user.click(screen.getByRole("button", { name: "关系图" }));
+    expect(await screen.findByText("已选中：林澈")).toBeInTheDocument();
+    expect(api.getCharacterGraph).toHaveBeenCalledTimes(1);
+    expect(api.getCharacterGraph).toHaveBeenCalledWith({ projectId: "project-a", bookId: "book-graph" });
+    await user.type(screen.getByRole("textbox", { name: "搜索人物姓名或别名" }), "林");
+    expect(api.getCharacterGraph).toHaveBeenCalledTimes(1);
+    await user.click(screen.getByRole("button", { name: "更新图谱" }));
+    await waitFor(() => expect(api.getCharacterGraph).toHaveBeenCalledTimes(2));
+    expect(api.createJob).not.toHaveBeenCalled();
+    expect(api.startJob).not.toHaveBeenCalled();
   });
 
   it("routes custom title bar buttons through desktop window controls", async () => {
@@ -342,6 +405,7 @@ describe("desktop workbench shell", () => {
       id: "job-1",
       bookId: "book-1",
       status: "created",
+      autoRetryOnFailure: true,
       progressText: "进度：0/3",
       tokenText: "Token 0 / 缓存命中率 0.00%",
       allowedActions: ["start", "delete"],
@@ -352,6 +416,7 @@ describe("desktop workbench shell", () => {
       id: "job-1",
       bookId: "book-1",
       status: "completed",
+      autoRetryOnFailure: true,
       progressText: "进度：1/1",
       tokenText: "Token 37 / 缓存命中率 0.00%",
       logFilePath: "runs/job-1/logs/20260630-153012.txt",
@@ -376,6 +441,11 @@ describe("desktop workbench shell", () => {
     await user.upload(screen.getByLabelText("选择小说文件"), file);
 
     expect(await screen.findByRole("button", { name: "提取 凡人修仙传" })).toBeInTheDocument();
+    expect(
+      screen.getByRole("region", { name: "小说" }).querySelector(
+        ".novel-book-list__template-progress"
+      )
+    ).toHaveTextContent(/^已提取 0\/\d+$/);
     expect(api.uploadTxt).toHaveBeenCalledWith(
       expect.objectContaining({
         projectId: "project-a",
@@ -406,10 +476,12 @@ describe("desktop workbench shell", () => {
         extractionChapterCount: 12,
         overlapChapterCount: 0,
         templateBatchSize: 2,
-        skipAlreadyExtracted: false
+        skipAlreadyExtracted: false,
+        autoRetryOnFailure: true
       });
     });
     expect(await screen.findByText("待开始")).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "失败后自动续跑" })).toBeChecked();
 
     await user.click(screen.getByRole("button", { name: "开始" }));
 
@@ -417,6 +489,177 @@ describe("desktop workbench shell", () => {
     await user.click(await screen.findByRole("button", { name: "展开流程" }));
     expect(api.readJobLog).toHaveBeenCalledWith({ jobId: "job-1" });
     expect(await screen.findByText(/开始任务：凡人修仙传/)).toBeInTheDocument();
+  });
+
+  it("creates and starts bulk novel jobs one by one in input order", async () => {
+    const user = userEvent.setup();
+    const api = installDesktopApiMock();
+    api.listProviders.mockResolvedValue([
+      {
+        id: "provider-1",
+        presetId: "deepseek",
+        displayName: "DeepSeek",
+        kind: "openai-compatible",
+        baseUrl: "https://api.deepseek.com",
+        models: [{ id: "model-a", displayName: "模型 A", enabled: true, isDefault: true }],
+        hasApiKey: true,
+        enabled: true
+      }
+    ]);
+    api.getProjectRuntime.mockResolvedValue({
+      extractedTemplateCountByBookId: { "book-1": 0, "book-2": 0 },
+      books: [
+        {
+          bookId: "book-1",
+          displayName: "第一本",
+          sourceAssetId: "asset-1",
+          sourceTextPath: "assets/books/book-1/source/original.txt",
+          fileName: "第一本.txt",
+          byteSize: 1024,
+          encoding: "utf-8",
+          chapterCount: 3
+        },
+        {
+          bookId: "book-2",
+          displayName: "第二本",
+          sourceAssetId: "asset-2",
+          sourceTextPath: "assets/books/book-2/source/original.txt",
+          fileName: "第二本.txt",
+          byteSize: 2048,
+          encoding: "utf-8",
+          chapterCount: 6
+        }
+      ],
+      jobs: []
+    });
+    api.createJob.mockImplementation(async (input: CreateJobDto) => ({
+      id: `job-${input.bookId.slice(-1)}`,
+      bookId: input.bookId,
+      status: "created" as const,
+      progressText: "等待开始",
+      inputSummary: {
+        bookDisplayName: input.bookId === "book-1" ? "第一本" : "第二本",
+        templateNames: ["丹药分析模板"],
+        modelId: "model-a"
+      },
+      allowedActions: ["start" as const, "delete" as const],
+      createdAt: "2026-09-04T00:00:00.000Z",
+      updatedAt: "2026-09-04T00:00:00.000Z"
+    }));
+    api.startJob.mockImplementation(async ({ jobId }: { jobId: string }) => ({
+      id: jobId,
+      bookId: `book-${jobId.slice(-1)}`,
+      status: jobId === "job-1" ? "running" as const : "created" as const,
+      progressText: jobId === "job-1" ? "正在运行" : "等待可用运行槽",
+      inputSummary: {
+        bookDisplayName: jobId === "job-1" ? "第一本" : "第二本",
+        templateNames: ["丹药分析模板"],
+        modelId: "model-a"
+      },
+      allowedActions: jobId === "job-1"
+        ? ["pause" as const]
+        : ["start" as const, "delete" as const],
+      createdAt: "2026-09-04T00:00:00.000Z",
+      updatedAt: "2026-09-04T00:00:01.000Z"
+    }));
+
+    render(<App initialState={{ project: { id: "project-a", displayName: "仙途资料" } }} />);
+    await user.click(screen.getByRole("button", { name: "提取" }));
+    await user.click(await screen.findByRole("button", { name: "提取未处理小说（2）" }));
+
+    await waitFor(() => expect(api.startJob).toHaveBeenCalledTimes(2));
+    expect(api.createJob.mock.calls.map(([input]) => input.bookId)).toEqual(["book-1", "book-2"]);
+    expect(api.startJob.mock.calls.map(([input]) => input.jobId)).toEqual(["job-1", "job-2"]);
+    expect(api.createJob.mock.invocationCallOrder[0]).toBeLessThan(
+      api.startJob.mock.invocationCallOrder[0]!
+    );
+    expect(api.startJob.mock.invocationCallOrder[0]).toBeLessThan(
+      api.createJob.mock.invocationCallOrder[1]!
+    );
+    expect(api.createJob.mock.invocationCallOrder[1]).toBeLessThan(
+      api.startJob.mock.invocationCallOrder[1]!
+    );
+    const jobsPanel = screen.getByRole("region", { name: "提取任务" });
+    expect(within(jobsPanel).getByText("正在运行")).toBeInTheDocument();
+    expect(within(jobsPanel).getByText("等待可用运行槽")).toBeInTheDocument();
+  });
+
+  it("stops bulk creation after a start failure and retains already created jobs", async () => {
+    const user = userEvent.setup();
+    const api = installDesktopApiMock();
+    api.listProviders.mockResolvedValue([
+      {
+        id: "provider-1",
+        presetId: "deepseek",
+        displayName: "DeepSeek",
+        kind: "openai-compatible",
+        baseUrl: "https://api.deepseek.com",
+        models: [{ id: "model-a", displayName: "模型 A", enabled: true, isDefault: true }],
+        hasApiKey: true,
+        enabled: true
+      }
+    ]);
+    api.getProjectRuntime.mockResolvedValue({
+      extractedTemplateCountByBookId: {},
+      books: ["第一本", "第二本", "第三本"].map((displayName, index) => ({
+        bookId: `book-${index + 1}`,
+        displayName,
+        sourceAssetId: `asset-${index + 1}`,
+        sourceTextPath: `assets/books/book-${index + 1}/source/original.txt`,
+        fileName: `${displayName}.txt`,
+        byteSize: 1024,
+        encoding: "utf-8" as const,
+        chapterCount: 3
+      })),
+      jobs: []
+    });
+    api.createJob.mockImplementation(async (input: CreateJobDto) => ({
+      id: `job-${input.bookId.slice(-1)}`,
+      bookId: input.bookId,
+      status: "created" as const,
+      progressText: "等待开始",
+      inputSummary: {
+        bookDisplayName: ["第一本", "第二本", "第三本"][Number(input.bookId.slice(-1)) - 1]!,
+        templateNames: ["丹药分析模板"],
+        modelId: "model-a"
+      },
+      allowedActions: ["start" as const, "delete" as const],
+      createdAt: "2026-09-04T00:00:00.000Z",
+      updatedAt: "2026-09-04T00:00:00.000Z"
+    }));
+    api.startJob.mockImplementation(async ({ jobId }: { jobId: string }) => {
+      if (jobId === "job-2") {
+        throw new Error("服务暂不可用");
+      }
+      return {
+        id: jobId,
+        bookId: "book-1",
+        status: "running" as const,
+        progressText: "正在运行",
+        inputSummary: {
+          bookDisplayName: "第一本",
+          templateNames: ["丹药分析模板"],
+          modelId: "model-a"
+        },
+        allowedActions: ["pause" as const],
+        createdAt: "2026-09-04T00:00:00.000Z",
+        updatedAt: "2026-09-04T00:00:01.000Z"
+      };
+    });
+
+    render(<App initialState={{ project: { id: "project-a", displayName: "仙途资料" } }} />);
+    await user.click(screen.getByRole("button", { name: "提取" }));
+    await user.click(await screen.findByRole("button", { name: "提取未处理小说（3）" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "批量提取“第二本”启动任务失败：服务暂不可用"
+    );
+    expect(api.createJob.mock.calls.map(([input]) => input.bookId)).toEqual(["book-1", "book-2"]);
+    expect(api.startJob.mock.calls.map(([input]) => input.jobId)).toEqual(["job-1", "job-2"]);
+    const jobsPanel = screen.getByRole("region", { name: "提取任务" });
+    expect(within(jobsPanel).getByText("第一本")).toBeInTheDocument();
+    expect(within(jobsPanel).getByText("第二本")).toBeInTheDocument();
+    expect(within(jobsPanel).queryByText("第三本")).not.toBeInTheDocument();
   });
 
   it("shows running immediately after starting a long-running job", async () => {
@@ -490,6 +733,7 @@ describe("desktop workbench shell", () => {
       }
     ]);
     api.getProjectRuntime.mockResolvedValue({
+      extractedTemplateCountByBookId: { "book-1": 1 },
       books: [
         {
           bookId: "book-1",
@@ -544,6 +788,11 @@ describe("desktop workbench shell", () => {
     await user.click(screen.getByRole("button", { name: "提取" }));
 
     expect(await screen.findByRole("button", { name: "提取 凡人修仙传" })).toBeInTheDocument();
+    expect(
+      screen.getByRole("region", { name: "小说" }).querySelector(
+        ".novel-book-list__template-progress"
+      )
+    ).toHaveTextContent(/^已提取 1\/\d+$/);
     expect(screen.getByText("已暂停")).toBeInTheDocument();
     expect(screen.getByText("进度：1/3")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "继续" })).toBeInTheDocument();
@@ -554,6 +803,7 @@ describe("desktop workbench shell", () => {
 
     api.resumeJob.mockClear();
     api.getProjectRuntime.mockResolvedValueOnce({
+      extractedTemplateCountByBookId: { "book-1": 1 },
       books: [
         {
           bookId: "book-1",
@@ -676,12 +926,68 @@ describe("desktop workbench shell", () => {
     await user.click(screen.getByRole("button", { name: "展开流程" }));
     expect(api.readJobLog).toHaveBeenCalledWith({ jobId: "job-1" });
     expect(await screen.findByText(/窗口 1\/3/)).toBeInTheDocument();
+
+    const runtimeCallsBeforeCompletion = api.getProjectRuntime.mock.calls.length;
+    api.getProjectRuntime.mockResolvedValue({
+      extractedTemplateCountByBookId: { "book-1": 1 },
+      books: [
+        {
+          bookId: "book-1",
+          displayName: "凡人修仙传",
+          sourceAssetId: "asset-1",
+          sourceTextPath: "assets/books/book-1/source/original.txt",
+          fileName: "凡人修仙传.txt",
+          byteSize: 2048,
+          encoding: "utf-8",
+          chapterCount: 3
+        }
+      ],
+      jobs: [
+        {
+          id: "job-1",
+          bookId: "book-1",
+          status: "completed",
+          progressText: "进度：3/3",
+          tokenText: "Token 299 / 缓存命中率 50.00%",
+          allowedActions: ["delete"],
+          createdAt: "2026-06-27T00:00:00.000Z",
+          updatedAt: "2026-06-27T00:03:00.000Z"
+        }
+      ]
+    });
+
+    act(() => {
+      pushedJobHandler?.({
+        id: "job-1",
+        bookId: "book-1",
+        status: "completed",
+        progressText: "进度：3/3",
+        tokenText: "Token 299 / 缓存命中率 50.00%",
+        allowedActions: ["delete"],
+        createdAt: "2026-06-27T00:00:00.000Z",
+        updatedAt: "2026-06-27T00:03:00.000Z"
+      });
+    });
+
+    await waitFor(() => {
+      expect(api.getProjectRuntime.mock.calls.length).toBeGreaterThan(
+        runtimeCallsBeforeCompletion
+      );
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByRole("region", { name: "小说" }).querySelector(
+          ".novel-book-list__template-progress"
+        )
+      ).toHaveTextContent(/^已提取 1\/\d+$/);
+    });
   });
 
   it("shows a live simplified progress log and opens the full log on demand", async () => {
     const user = userEvent.setup();
     const api = installDesktopApiMock();
     api.getProjectRuntime.mockResolvedValue({
+      extractedTemplateCountByBookId: {},
       books: [],
       jobs: [
         {
@@ -725,18 +1031,19 @@ describe("desktop workbench shell", () => {
     expect(api.openJobLog).toHaveBeenCalledWith({ jobId: "job-1" });
   });
 
-  it("opens a completed job output directory through the desktop api", async () => {
+  it("opens a running job output directory through the desktop api", async () => {
     const user = userEvent.setup();
     const api = installDesktopApiMock();
     api.getProjectRuntime.mockResolvedValue({
+      extractedTemplateCountByBookId: {},
       books: [],
       jobs: [
         {
-          id: "job-completed",
+          id: "job-running-output",
           bookId: "book-1",
-          status: "completed",
-          progressText: "进度：4/4",
-          progress: { completedWindowCount: 4, totalWindowCount: 4, percent: 100 },
+          status: "running",
+          progressText: "进度：1/4",
+          progress: { completedWindowCount: 1, totalWindowCount: 4, percent: 25 },
           output: { outputDirectoryLabel: "凡人修仙传", canOpenOutputDirectory: true },
           inputSummary: {
             bookDisplayName: "凡人修仙传",
@@ -744,13 +1051,13 @@ describe("desktop workbench shell", () => {
             modelId: "deepseek-chat"
           },
           timing: {
-            completedAt: "2026-07-02T10:12:48.000Z",
-            elapsedMs: 768_000,
-            estimateState: "unknown"
+            startedAt: "2026-07-02T10:00:00.000Z",
+            elapsedMs: 120_000,
+            estimateState: "calculating"
           },
-          allowedActions: ["delete"],
+          allowedActions: ["pause"],
           createdAt: "2026-07-02T10:00:00.000Z",
-          updatedAt: "2026-07-02T10:12:48.000Z"
+          updatedAt: "2026-07-02T10:02:00.000Z"
         }
       ]
     });
@@ -760,13 +1067,14 @@ describe("desktop workbench shell", () => {
     await user.click(screen.getByRole("button", { name: "提取" }));
     await user.click(await screen.findByRole("button", { name: "打开输出目录" }));
 
-    expect(api.openJobOutputDirectory).toHaveBeenCalledWith({ jobId: "job-completed" });
+    expect(api.openJobOutputDirectory).toHaveBeenCalledWith({ jobId: "job-running-output" });
   });
 
   it("updates failed-job retry policy through the desktop api", async () => {
     const user = userEvent.setup();
     const api = installDesktopApiMock();
     api.getProjectRuntime.mockResolvedValue({
+      extractedTemplateCountByBookId: {},
       books: [],
       jobs: [
         {
@@ -818,6 +1126,7 @@ describe("desktop workbench shell", () => {
     const user = userEvent.setup();
     const api = installDesktopApiMock();
     api.getProjectRuntime.mockResolvedValue({
+      extractedTemplateCountByBookId: {},
       books: [],
       jobs: [
         {
@@ -1020,15 +1329,21 @@ describe("desktop workbench shell", () => {
   it("deletes all reports for the selected book and clears the asset view", async () => {
     const user = userEvent.setup();
     const api = installDesktopApiMock();
-    api.uploadTxt.mockResolvedValue({
-      bookId: "book-1",
-      displayName: "凡人修仙传",
-      sourceAssetId: "asset-1",
-      sourceTextPath: "assets/books/book-1/source/original.txt",
-      fileName: "凡人修仙传.txt",
-      byteSize: 2048,
-      encoding: "utf-8",
-      chapterCount: 3
+    api.getProjectRuntime.mockResolvedValue({
+      extractedTemplateCountByBookId: { "book-1": 2 },
+      books: [
+        {
+          bookId: "book-1",
+          displayName: "凡人修仙传",
+          sourceAssetId: "asset-1",
+          sourceTextPath: "assets/books/book-1/source/original.txt",
+          fileName: "凡人修仙传.txt",
+          byteSize: 2048,
+          encoding: "utf-8",
+          chapterCount: 3
+        }
+      ],
+      jobs: []
     });
     api.listReports.mockResolvedValue([
       {
@@ -1044,15 +1359,7 @@ describe("desktop workbench shell", () => {
     api.deleteBookReports.mockResolvedValue({ deletedReportCount: 1, deletedFileCount: 1 });
     render(<App initialState={{ project: { id: "project-a", displayName: "仙途资料" } }} />);
 
-    await user.click(screen.getByRole("button", { name: "提取" }));
-    await user.upload(
-      screen.getByLabelText("选择小说文件"),
-      new File(["第一章 初入仙途"], "凡人修仙传.txt", { type: "text/plain" })
-    );
-    await screen.findByRole("button", { name: "提取 凡人修仙传" });
-
-    await user.click(screen.getByRole("button", { name: "资源" }));
-    await user.click(screen.getByRole("button", { name: /凡人修仙传/ }));
+    await user.click(await screen.findByRole("button", { name: /凡人修仙传/ }));
     await screen.findByRole("button", { name: /丹药分析/ });
     await user.click(screen.getByRole("button", { name: "删除全部报告" }));
     await user.click(screen.getByRole("button", { name: "确认删除" }));
@@ -1062,6 +1369,14 @@ describe("desktop workbench shell", () => {
     });
     expect(await screen.findByText("该书暂无 Markdown 报告")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /丹药分析/ })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "提取" }));
+    await waitFor(() => {
+      expect(
+        screen.getByRole("region", { name: "小说" }).querySelector(
+          ".novel-book-list__template-progress"
+        )
+      ).toHaveTextContent(/^已提取 0\/\d+$/);
+    });
   });
 
   it("deletes a book from assets and allows the same novel to be uploaded again", async () => {

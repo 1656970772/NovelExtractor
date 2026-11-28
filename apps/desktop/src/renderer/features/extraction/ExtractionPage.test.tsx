@@ -9,6 +9,7 @@ import {
   type ExtractionProviderOption
 } from "../providers/providerViewModel";
 import { ExtractionPage } from "./ExtractionPage";
+import type { ExtractionJob } from "./extractionViewModel";
 
 afterEach(() => {
   cleanup();
@@ -267,6 +268,212 @@ describe("ExtractionPage", () => {
     expect(screen.queryByText("章节数 3")).not.toBeInTheDocument();
   });
 
+  it("shows extracted template counts and queues only novels without extracted templates or unfinished jobs", async () => {
+    const user = userEvent.setup();
+    const onCreateJobsAndStart = vi.fn().mockResolvedValue(undefined);
+    const books = [
+      { ...uploadedBookForTest, extractedTemplateCount: 0 },
+      {
+        ...uploadedBookForTest,
+        id: "book-pending",
+        displayName: "已有待开始任务",
+        extractedTemplateCount: 0
+      },
+      {
+        ...uploadedBookForTest,
+        id: "book-extracted",
+        displayName: "已经提取",
+        extractedTemplateCount: 2
+      },
+      {
+        ...uploadedBookForTest,
+        id: "book-failed",
+        displayName: "只有失败任务",
+        chapterCount: 18,
+        extractedTemplateCount: 0
+      }
+    ];
+
+    render(
+      <ExtractionPage
+        providerOptions={providerOptionsForTest}
+        books={books}
+        jobs={[
+          { id: "job-pending", bookId: "book-pending", status: "pending" },
+          { id: "job-failed", bookId: "book-failed", status: "failed" }
+        ]}
+        state="ready"
+        templates={[globalTemplateForTest, projectTemplateForTest]}
+        onCreateJobsAndStart={onCreateJobsAndStart}
+      />
+    );
+
+    expect(screen.getAllByText("已提取 0/2")).toHaveLength(3);
+    expect(screen.getByText("已提取 2/2")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "提取未处理小说（2）" }));
+
+    expect(onCreateJobsAndStart).toHaveBeenCalledTimes(1);
+    expect(onCreateJobsAndStart).toHaveBeenCalledWith([
+      expect.objectContaining({
+        bookId: "book-1",
+        templateIds: ["global-world", "project-foreshadow"],
+        extractionChapterCount: 10
+      }),
+      expect.objectContaining({
+        bookId: "book-failed",
+        templateIds: ["global-world", "project-foreshadow"],
+        extractionChapterCount: 18
+      })
+    ]);
+  });
+
+  it("prevents repeated bulk extraction while novels are being added to the queue", () => {
+    const onCreateJobsAndStart = vi.fn(() => new Promise<void>(() => undefined));
+
+    render(
+      <ExtractionPage
+        providerOptions={providerOptionsForTest}
+        books={[uploadedBookForTest]}
+        jobs={[]}
+        state="ready"
+        onCreateJobsAndStart={onCreateJobsAndStart}
+      />
+    );
+
+    const bulkButton = screen.getByRole("button", { name: "提取未处理小说（1）" });
+    fireEvent.click(bulkButton);
+    fireEvent.click(bulkButton);
+
+    expect(onCreateJobsAndStart).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "正在加入队列…" })).toBeDisabled();
+  });
+
+  it("disables bulk extraction when no templates are available", () => {
+    render(
+      <ExtractionPage
+        providerOptions={providerOptionsForTest}
+        books={[uploadedBookForTest]}
+        jobs={[]}
+        state="ready"
+        templates={[]}
+        onCreateJobsAndStart={vi.fn().mockResolvedValue(undefined)}
+      />
+    );
+
+    expect(screen.getByRole("button", { name: "提取未处理小说（1）" })).toBeDisabled();
+    expect(screen.getByText("已提取 0/0")).toBeInTheDocument();
+  });
+
+  it("reports bulk queue failures and restores the bulk controls", async () => {
+    const user = userEvent.setup();
+    const onCreateJobsAndStart = vi.fn().mockRejectedValue(new Error("第二本小说加入队列失败"));
+
+    render(
+      <ExtractionPage
+        providerOptions={providerOptionsForTest}
+        books={[uploadedBookForTest]}
+        jobs={[]}
+        state="ready"
+        onCreateJobsAndStart={onCreateJobsAndStart}
+      />
+    );
+
+    await user.click(screen.getByRole("button", { name: "提取未处理小说（1）" }));
+
+    expect(screen.getByRole("alert")).toHaveTextContent("第二本小说加入队列失败");
+    expect(screen.getByRole("button", { name: "提取未处理小说（1）" })).toBeEnabled();
+  });
+
+  it("starts pending, paused and failed jobs without restarting completed jobs", async () => {
+    const user = userEvent.setup();
+    const onJobAction = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <ExtractionPage
+        providerOptions={providerOptionsForTest}
+        books={[]}
+        jobs={[
+          {
+            id: "paused-new",
+            status: "paused",
+            createdAt: "2026-07-03T10:00:00.000Z"
+          },
+          {
+            id: "completed-old",
+            status: "completed",
+            createdAt: "2026-06-30T10:00:00.000Z"
+          },
+          {
+            id: "pending-old",
+            status: "pending",
+            createdAt: "2026-07-02T10:00:00.000Z"
+          },
+          { id: "failed", status: "failed" },
+          { id: "running", status: "running" }
+        ]}
+        state="ready"
+        onJobAction={onJobAction}
+      />
+    );
+
+    await user.click(screen.getByRole("button", { name: "开始全部任务" }));
+
+    expect(onJobAction.mock.calls).toEqual([
+      ["pending-old", "start"],
+      ["paused-new", "resume"],
+      ["failed", "resume"]
+    ]);
+  });
+
+  it("continues bulk starting after one runnable task fails and reports the failure count", async () => {
+    const user = userEvent.setup();
+    const onJobAction = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("队列已关闭"))
+      .mockResolvedValueOnce(undefined);
+
+    render(
+      <ExtractionPage
+        providerOptions={providerOptionsForTest}
+        books={[]}
+        jobs={[
+          { id: "pending-1", status: "pending", createdAt: "2026-07-01T10:00:00.000Z" },
+          { id: "paused-2", status: "paused", createdAt: "2026-07-02T10:00:00.000Z" }
+        ]}
+        state="ready"
+        onJobAction={onJobAction}
+      />
+    );
+
+    await user.click(screen.getByRole("button", { name: "开始全部任务" }));
+
+    expect(onJobAction).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("alert")).toHaveTextContent("1 个任务未能加入运行队列");
+    expect(screen.getByRole("button", { name: "开始全部任务" })).toBeEnabled();
+  });
+
+  it("pauses queued tasks before runners, continues after a failure and ignores inactive tasks", async () => {
+    const user = userEvent.setup();
+    const onJobAction = vi.fn().mockRejectedValueOnce(new Error("pause failed")).mockResolvedValue(undefined);
+    render(<ExtractionPage providerOptions={providerOptionsForTest} books={[]} state="ready"
+      jobs={[
+        { id: "running", status: "running" },
+        { id: "queued", status: "pending", isQueued: true },
+        { id: "pending", status: "pending" },
+        { id: "paused", status: "paused" },
+        { id: "completed", status: "completed" },
+        { id: "retry-waiting", status: "failed", autoRetryOnFailure: true },
+        { id: "failed", status: "failed" }
+      ]} onJobAction={onJobAction} />);
+    await user.click(screen.getByRole("button", { name: "进行中 2" }));
+    expect(screen.getByText("排队中")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "暂停全部任务" }));
+    expect(onJobAction.mock.calls).toEqual([["queued", "pause"], ["running", "pause"], ["retry-waiting", "pause"]]);
+    expect(screen.getByRole("alert")).toHaveTextContent("1 个任务未能暂停");
+    expect(screen.getByRole("button", { name: "暂停全部任务" })).toBeEnabled();
+  });
+
   it("rejects unsupported source files before sending upload request", async () => {
     const onUploadTxt = vi.fn().mockResolvedValue(undefined);
     render(
@@ -353,7 +560,8 @@ describe("ExtractionPage", () => {
       extractionChapterCount: 12,
       overlapChapterCount: 0,
       templateBatchSize: 2,
-      skipAlreadyExtracted: false
+      skipAlreadyExtracted: false,
+      autoRetryOnFailure: true
     });
   });
 
@@ -786,7 +994,8 @@ describe("ExtractionPage", () => {
     expect(screen.getByText("预计总耗时：00:53:10")).toBeInTheDocument();
   });
 
-  it("only renders output directory action for completed jobs", () => {
+  it("renders and opens the output directory action for running jobs", () => {
+    const onOpenOutputDirectory = vi.fn().mockResolvedValue(undefined);
     render(
       <ExtractionPage
         providerOptions={providerOptionsForTest}
@@ -801,11 +1010,13 @@ describe("ExtractionPage", () => {
           }
         ]}
         state="ready"
-        onOpenOutputDirectory={vi.fn().mockResolvedValue(undefined)}
+        onOpenOutputDirectory={onOpenOutputDirectory}
       />
     );
 
-    expect(screen.queryByRole("button", { name: "打开输出目录" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "打开输出目录" }));
+
+    expect(onOpenOutputDirectory).toHaveBeenCalledWith("job-running-output");
   });
 
   it("renders paused remaining time and failed reason with failure timestamp", () => {
@@ -1109,6 +1320,37 @@ describe("ExtractionPage", () => {
     expect(rows[1]).toHaveTextContent("中间任务");
     expect(rows[2]).toHaveTextContent("旧任务");
     expect(within(jobPanel).queryByText("运行任务")).not.toBeInTheDocument();
+  });
+
+  it("keeps runners above queued jobs and displays queued retries without stale failure styling", () => {
+    const jobs: ExtractionJob[] = [
+      { id: "queued", status: "failed", isQueued: true, autoRetryOnFailure: true,
+        progressText: "等待可用运行槽", failureReason: "上次失败原因",
+        createdAt: "2026-07-03T09:00:00.000Z" },
+      { id: "running", status: "running", progressText: "正在执行的任务",
+        createdAt: "2026-06-27T09:00:00.000Z" },
+      { id: "completed", status: "completed", progressText: "已完成的任务",
+        createdAt: "2026-07-04T09:00:00.000Z" }
+    ];
+    const { rerender } = render(<ExtractionPage providerOptions={providerOptionsForTest}
+      books={[]} jobs={jobs} state="ready" />);
+    const panel = screen.getByRole("region", { name: "提取任务" });
+    const rows = within(panel).getAllByRole("listitem");
+    expect(rows[0]).toHaveTextContent("正在执行的任务");
+    expect(rows[1]).toHaveTextContent("排队中");
+    expect(rows[1]).toHaveClass("job-card--pending");
+    expect(rows[1]).not.toHaveTextContent("上次失败原因");
+    expect(rows[1]).not.toHaveTextContent("失败时间");
+    expect(rows[2]).toHaveTextContent("已完成的任务");
+    fireEvent.click(within(panel).getByRole("button", { name: "进行中 2" }));
+    expect(within(panel).getAllByRole("listitem")).toHaveLength(2);
+    rerender(<ExtractionPage providerOptions={providerOptionsForTest} books={[]}
+      jobs={[
+        { ...jobs[0]!, status: "running", isQueued: false, progressText: "续跑任务开始运行" },
+        { ...jobs[1]!, status: "completed" }, jobs[2]!
+      ]} state="ready" />);
+    expect(within(panel).getAllByRole("listitem")).toHaveLength(1);
+    expect(within(panel).getAllByRole("listitem")[0]).toHaveTextContent("续跑任务开始运行");
   });
 
   it("shows start when a task is pending", () => {

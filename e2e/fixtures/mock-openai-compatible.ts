@@ -22,13 +22,12 @@ export interface MockOpenAiCompatibleServerOptions {
 }
 
 export const MOCK_OPENAI_COMPATIBLE_RESPONSE_CONTENT = [
-  "| 丹药 | 品阶 | 功效 | 材料 | 证据 |",
-  "| --- | --- | --- | --- | --- |",
-  "| 凝气丹 | 炼气初期 | 补气、护脉 | 青灵草、白玉砂、寒潭水 | mock server 第一章 |",
+  "### 凝气丹",
   "",
-  "安全预览边界：<script>window.e2eUnsafe = true</script>",
-  "",
-  "[危险链接](javascript:alert(1))"
+  "- **品阶**：炼气初期",
+  "- **功效**：补气、护脉",
+  "- **材料**：青灵草、白玉砂、寒潭水",
+  "- **备注**：<script>window.e2eUnsafe = true</script> [危险链接](javascript:alert(1))"
 ].join("\n");
 
 function createToolCall(id: string, name: string, args: Record<string, unknown>): Record<string, unknown> {
@@ -102,21 +101,50 @@ export async function startMockOpenAiCompatibleServer(
       return;
     }
 
-    const requestIndex = requests.length - 1;
-    const message =
-      requestIndex % 2 === 0
-        ? {
-            content: "",
-            tool_calls: [
-              createToolCall("call-e2e-write-pill-report", "write_file", {
-                path: "丹药分析.md",
-                content: `# 丹药分析\n\n${responseContent}\n`
-              })
-            ]
-          }
-        : {
-            content: "窗口完成。"
-          };
+    const userContent = body.messages?.find((message: { role: string }) => message.role === "user")?.content;
+    const instruction = JSON.parse(userContent ?? "{}").instruction;
+    let message: { content: string; tool_calls?: Record<string, unknown>[] };
+    switch (instruction?.stage) {
+      case "extract":
+        message = {
+          content: JSON.stringify({
+            result: "candidates_found",
+            cards: [{
+              cardName: "凝气丹",
+              summary: "适合炼气初期使用的丹药，可以补气、护脉。",
+              cardMarkdown: responseContent,
+              evidence: [{ chapterTitle: "第一章 初入坊市", excerpt: "此丹药适合炼气初期修士稳住灵力。" }]
+            }]
+          })
+        };
+        break;
+      case "scope_review":
+        message = {
+          content: JSON.stringify({
+            candidateId: instruction.requiredCandidateIds[0],
+            decision: "accept",
+            reason: "候选丹药符合当前模板。"
+          })
+        };
+        break;
+      case "match":
+        message = {
+          content: "",
+          tool_calls: [
+            createToolCall("call-e2e-match-pill-card", "submit_match_result", {
+              result: "new",
+              matchedCardIds: [],
+              createCandidateCard: true,
+              reason: "正式报告尚无凝气丹卡片。"
+            })
+          ]
+        };
+        break;
+      default:
+        response.writeHead(400);
+        response.end(JSON.stringify({ error: `unexpected stage ${String(instruction?.stage)}` }));
+        return;
+    }
 
     response.writeHead(200);
     response.end(

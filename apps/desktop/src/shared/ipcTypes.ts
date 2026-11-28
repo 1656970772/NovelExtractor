@@ -4,6 +4,12 @@ import type {
   TaskAction as ConfigTaskAction
 } from "@novel-extractor/config";
 import type { JobStatus as DomainJobStatus } from "@novel-extractor/domain";
+import type {
+  CharacterGraphDto,
+  GetCharacterGraphDto,
+  GetGraphSourceDto,
+  GraphSourcePreviewDto
+} from "./graphTypes";
 
 export type ProviderKind = ConfigProviderKind;
 export type ProviderPresetId = ConfigProviderPresetId;
@@ -38,10 +44,13 @@ export const DESKTOP_IPC_CHANNELS = [
   "jobs:readLog",
   "jobs:openLog",
   "jobs:openOutputDirectory",
+  "logs:clearCompletedDetailed",
   "window:minimize",
   "window:toggleMaximize",
   "window:close",
-  "reports:preview"
+  "reports:preview",
+  "graph:get",
+  "graph:source"
 ] as const;
 
 export type DesktopIpcChannel = (typeof DESKTOP_IPC_CHANNELS)[number];
@@ -61,6 +70,8 @@ export interface DesktopSettingsDto {
   defaultProjectStorageDirectory: string;
   effectiveProjectStorageDirectory: string;
   projectStorageDirectory?: string;
+  detailedRuntimeLogsEnabled: boolean;
+  maxConcurrentJobs: number;
   retryModels: RetryModelRefDto[];
   retryModelsConfigured: boolean;
   stagedBatching: StagedBatchingSettingsDto;
@@ -68,6 +79,8 @@ export interface DesktopSettingsDto {
 
 export interface SaveDesktopSettingsDto {
   projectStorageDirectory?: string;
+  detailedRuntimeLogsEnabled?: boolean;
+  maxConcurrentJobs?: number;
   retryModels?: RetryModelRefDto[];
   stagedBatching?: StagedBatchingSettingsDto;
 }
@@ -260,6 +273,7 @@ export interface JobDto {
   id: string;
   bookId: string;
   status: JobStatus;
+  isQueued?: boolean;
   modelSelectionMode?: JobModelSelectionMode;
   autoRetryOnFailure?: boolean;
   progressText: string;
@@ -279,6 +293,7 @@ export interface JobDto {
 export interface ProjectRuntimeDto {
   books: BookUploadResultDto[];
   jobs: JobDto[];
+  extractedTemplateCountByBookId?: Record<string, number>;
 }
 
 export interface JobLogDto {
@@ -293,6 +308,17 @@ export interface OpenJobLogDto {
 
 export interface OpenJobOutputDirectoryDto {
   jobId: string;
+}
+
+export interface ClearCompletedDetailedLogsDto {
+  projectId: string;
+  confirm: true;
+}
+
+export interface ClearCompletedDetailedLogsResultDto {
+  completedJobCount: number;
+  clearedFileCount: number;
+  freedBytes: number;
 }
 
 export interface DeleteJobDto {
@@ -354,10 +380,13 @@ export interface DesktopIpcRequestMap {
   "jobs:readLog": { jobId: string };
   "jobs:openLog": OpenJobLogDto;
   "jobs:openOutputDirectory": OpenJobOutputDirectoryDto;
+  "logs:clearCompletedDetailed": ClearCompletedDetailedLogsDto;
   "window:minimize": undefined;
   "window:toggleMaximize": undefined;
   "window:close": undefined;
   "reports:preview": { reportId: string };
+  "graph:get": GetCharacterGraphDto;
+  "graph:source": GetGraphSourceDto;
 }
 
 export interface DesktopIpcResponseMap {
@@ -389,10 +418,13 @@ export interface DesktopIpcResponseMap {
   "jobs:readLog": JobLogDto;
   "jobs:openLog": void;
   "jobs:openOutputDirectory": void;
+  "logs:clearCompletedDetailed": ClearCompletedDetailedLogsResultDto;
   "window:minimize": void;
   "window:toggleMaximize": void;
   "window:close": void;
   "reports:preview": SafeMarkdownPreviewDto;
+  "graph:get": CharacterGraphDto;
+  "graph:source": GraphSourcePreviewDto;
 }
 
 export interface DesktopIpcEventMap {

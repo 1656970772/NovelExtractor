@@ -5,9 +5,12 @@ import {
   filterJobs,
   formatDuration,
   formatTimestamp,
+  getBulkRunnableJobs,
+  getBulkPausableJobs,
   getJobCardViewModel,
   getFilterCount,
   getEstimatedTotalTimeLabel,
+  sortJobQueue,
   JOB_QUEUE_FILTERS
 } from "./jobQueueViewModel";
 
@@ -21,6 +24,19 @@ const jobs: ExtractionJob[] = [
 ];
 
 describe("jobQueueViewModel", () => {
+  it("prioritizes active runners and then queued jobs while preserving recency within each group", () => {
+    const input: ExtractionJob[] = [
+      { id: "done", status: "completed", createdAt: "2026-07-04T00:00:00Z" },
+      { id: "queued-new", status: "failed", isQueued: true, createdAt: "2026-07-03T00:00:00Z" },
+      { id: "running", status: "running", createdAt: "2026-07-01T00:00:00Z" },
+      { id: "pausing", status: "pause_requested", createdAt: "2026-07-02T00:00:00Z" },
+      { id: "queued-old", status: "pending", isQueued: true, createdAt: "2026-07-01T00:00:00Z" }
+    ];
+    expect(sortJobQueue(input).map((job) => job.id)).toEqual([
+      "pausing", "running", "queued-new", "queued-old", "done"
+    ]);
+    expect(input[0]!.id).toBe("done");
+  });
   it("keeps the configured filter order and counts active pause requests as running", () => {
     expect(JOB_QUEUE_FILTERS.map((filter) => `${filter.label}:${getFilterCount(jobs, filter.key)}`)).toEqual([
       "全部:6",
@@ -118,6 +134,33 @@ describe("jobQueueViewModel", () => {
 
     expect(card.elapsedText).toBe("00:00:12");
     expect(card.estimatedTotalText).toBe("00:04:00");
+  });
+
+  it("selects pending, paused and failed jobs in FIFO order while excluding queued jobs", () => {
+    expect(
+      getBulkRunnableJobs([
+        { id: "paused-new", status: "paused", createdAt: "2026-07-03T10:00:00.000Z" },
+        { id: "failed-old", status: "failed", createdAt: "2026-07-01T10:00:00.000Z" },
+        { id: "pending-old", status: "pending", createdAt: "2026-07-02T10:00:00.000Z" },
+        { id: "running", status: "running", createdAt: "2026-06-30T10:00:00.000Z" },
+        { id: "queued", status: "failed", isQueued: true }
+      ]).map((job) => job.id)
+    ).toEqual(["failed-old", "pending-old", "paused-new"]);
+  });
+
+  it("counts queued jobs as running regardless of their saved status and pauses them first", () => {
+    const queuedJobs: ExtractionJob[] = [
+      ...jobs,
+      { id: "queued-pending", status: "pending", isQueued: true },
+      { id: "queued-paused", status: "paused", isQueued: true },
+      { id: "queued-failed", status: "failed", isQueued: true }
+    ];
+    expect(getFilterCount(queuedJobs, "running")).toBe(5);
+    expect(getFilterCount(queuedJobs, "paused")).toBe(1);
+    expect(getFilterCount(queuedJobs, "failed")).toBe(1);
+    expect(getBulkPausableJobs(queuedJobs).map((job) => job.id)).toEqual([
+      "queued-pending", "queued-paused", "queued-failed", "running-1"
+    ]);
   });
 
   it("freezes elapsed time while the job is waiting for Token Plan reset", () => {

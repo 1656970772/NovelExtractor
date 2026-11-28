@@ -14,6 +14,32 @@ function job(id: string, bookId: string): ScheduledJob {
 }
 
 describe("desktop job scheduler", () => {
+  it("runs one book at a time in FIFO order when the concurrency limit is one", async () => {
+    const holds = [createDeferred(), createDeferred(), createDeferred()];
+    const started: string[] = [];
+    const scheduler = createJobScheduler({
+      maxConcurrentJobs: 1,
+      maxConcurrentJobsPerBook: 1,
+      async run(scheduledJob) {
+        started.push(scheduledJob.id);
+        await holds[Number(scheduledJob.id.at(-1)) - 1]?.promise;
+      }
+    });
+
+    await scheduler.enqueue(job("job-1", "book-1"));
+    await scheduler.enqueue(job("job-2", "book-2"));
+    await scheduler.enqueue(job("job-3", "book-3"));
+
+    expect(started).toEqual(["job-1"]);
+    expect(scheduler.getQueuedJobIds()).toEqual(["job-2", "job-3"]);
+
+    holds[0].resolve();
+    await vi.waitFor(() => expect(started).toEqual(["job-1", "job-2"]));
+    holds[1].resolve();
+    await vi.waitFor(() => expect(started).toEqual(["job-1", "job-2", "job-3"]));
+    holds[2].resolve();
+  });
+
   it("runs at most two different-book jobs concurrently and queues the third", async () => {
     const first = createDeferred();
     const second = createDeferred();
@@ -94,6 +120,89 @@ describe("desktop job scheduler", () => {
 
     expect(run).toHaveBeenCalledTimes(1);
     hold.resolve();
+  });
+
+  it("fills newly available slots immediately when the concurrency limit increases", async () => {
+    const holds = [createDeferred(), createDeferred(), createDeferred()];
+    const started: string[] = [];
+    const scheduler = createJobScheduler({
+      maxConcurrentJobs: 1,
+      maxConcurrentJobsPerBook: 1,
+      async run(scheduledJob) {
+        started.push(scheduledJob.id);
+        await holds[Number(scheduledJob.id.at(-1)) - 1]?.promise;
+      }
+    });
+
+    await scheduler.enqueue(job("job-1", "book-1"));
+    await scheduler.enqueue(job("job-2", "book-2"));
+    await scheduler.enqueue(job("job-3", "book-3"));
+
+    scheduler.setMaxConcurrentJobs(2);
+
+    await vi.waitFor(() => expect(started).toEqual(["job-1", "job-2"]));
+    expect(scheduler.getQueuedJobIds()).toEqual(["job-3"]);
+
+    holds[0].resolve();
+    await vi.waitFor(() => expect(started).toEqual(["job-1", "job-2", "job-3"]));
+    holds[1].resolve();
+    holds[2].resolve();
+  });
+
+  it("does not interrupt running jobs when the concurrency limit decreases", async () => {
+    const holds = [createDeferred(), createDeferred(), createDeferred(), createDeferred()];
+    const started: string[] = [];
+    const scheduler = createJobScheduler({
+      maxConcurrentJobs: 3,
+      maxConcurrentJobsPerBook: 1,
+      async run(scheduledJob) {
+        started.push(scheduledJob.id);
+        await holds[Number(scheduledJob.id.at(-1)) - 1]?.promise;
+      }
+    });
+
+    await scheduler.enqueue(job("job-1", "book-1"));
+    await scheduler.enqueue(job("job-2", "book-2"));
+    await scheduler.enqueue(job("job-3", "book-3"));
+    await scheduler.enqueue(job("job-4", "book-4"));
+    expect(started).toEqual(["job-1", "job-2", "job-3"]);
+
+    scheduler.setMaxConcurrentJobs(1);
+    expect(scheduler.getRunningJobIds()).toEqual(["job-1", "job-2", "job-3"]);
+
+    holds[0].resolve();
+    holds[1].resolve();
+    await vi.waitFor(() => expect(scheduler.getRunningJobIds()).toEqual(["job-3"]));
+    expect(started).toEqual(["job-1", "job-2", "job-3"]);
+
+    holds[2].resolve();
+    await vi.waitFor(() => expect(started).toEqual(["job-1", "job-2", "job-3", "job-4"]));
+    holds[3].resolve();
+  });
+
+  it("fills the next slot after a running job fails", async () => {
+    const firstFailure = createDeferred<void>();
+    const secondHold = createDeferred();
+    const started: string[] = [];
+    const scheduler = createJobScheduler({
+      maxConcurrentJobs: 1,
+      maxConcurrentJobsPerBook: 1,
+      async run(scheduledJob) {
+        started.push(scheduledJob.id);
+        if (scheduledJob.id === "job-1") {
+          await firstFailure.promise;
+          throw new Error("provider failed");
+        }
+        await secondHold.promise;
+      }
+    });
+
+    await scheduler.enqueue(job("job-1", "book-1"));
+    await scheduler.enqueue(job("job-2", "book-2"));
+    firstFailure.resolve();
+
+    await vi.waitFor(() => expect(started).toEqual(["job-1", "job-2"]));
+    secondHold.resolve();
   });
 
   it("waits for the initial started hook when the same running job is enqueued again", async () => {

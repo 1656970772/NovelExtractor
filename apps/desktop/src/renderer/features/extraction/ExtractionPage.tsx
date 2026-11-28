@@ -38,6 +38,7 @@ export interface ExtractionPageProps {
   selectedTemplateIds?: string[];
   onUploadTxt?: (file: File) => Promise<void>;
   onCreateJob?: (input: CreateJobDto) => Promise<void>;
+  onCreateJobsAndStart?: (inputs: CreateJobDto[]) => Promise<void>;
   onJobAction?: (jobId: string, action: TaskAction) => Promise<void>;
   onDeleteJob?: (jobId: string) => Promise<void>;
   onOpenJobLog?: (jobId: string) => Promise<void>;
@@ -69,6 +70,7 @@ export function ExtractionPage({
   selectedTemplateIds,
   onUploadTxt,
   onCreateJob,
+  onCreateJobsAndStart,
   onJobAction,
   onDeleteJob,
   onReadJobLog,
@@ -97,6 +99,26 @@ export function ExtractionPage({
     createExtractionFormState({ books, providerOptions, templates, defaults, selectedTemplateIds })
   );
   const [localCreateError, setLocalCreateError] = useState<string | undefined>();
+  const [isBulkCreating, setIsBulkCreating] = useState(false);
+  const unfinishedBookIds = useMemo(
+    () =>
+      new Set(
+        jobs
+          .filter((job) =>
+            ["pending", "running", "pause_requested", "paused"].includes(job.status)
+          )
+          .map((job) => job.bookId)
+          .filter((bookId): bookId is string => Boolean(bookId))
+      ),
+    [jobs]
+  );
+  const bulkCandidateBooks = useMemo(
+    () =>
+      books.filter(
+        (book) => (book.extractedTemplateCount ?? 0) === 0 && !unfinishedBookIds.has(book.id)
+      ),
+    [books, unfinishedBookIds]
+  );
 
   useEffect(() => {
     setFormState((currentState) =>
@@ -139,6 +161,30 @@ export function ExtractionPage({
 
   function handleBookSelection(bookId: string): void {
     updateFormState(selectExtractionBook(formState, books, bookId));
+  }
+
+  async function handleBulkExtract(): Promise<void> {
+    if (isBulkCreating || bulkCandidateBooks.length === 0) {
+      return;
+    }
+
+    setLocalCreateError(undefined);
+    if (!onCreateJobsAndStart) {
+      setLocalCreateError("批量提取入口尚未就绪");
+      return;
+    }
+
+    setIsBulkCreating(true);
+    try {
+      const inputs = bulkCandidateBooks.map((book) =>
+        buildCreateJobDto(selectExtractionBook(formState, books, book.id), { providerOptions })
+      );
+      await onCreateJobsAndStart(inputs);
+    } catch (error) {
+      setLocalCreateError(toErrorMessage(error, "批量创建任务失败"));
+    } finally {
+      setIsBulkCreating(false);
+    }
   }
 
   return (
@@ -191,8 +237,15 @@ export function ExtractionPage({
           ) : null}
           <NovelBookList
             books={books}
-            disabled={createState === "creating"}
+            bulkCandidateCount={bulkCandidateBooks.length}
+            bulkDisabled={formState.templateIds.length === 0 || modelCount === 0}
+            disabled={createState === "creating" || isBulkCreating}
+            isBulkCreating={isBulkCreating}
             selectedBookId={formState.bookId}
+            templateCount={templates.length}
+            onBulkExtract={() => {
+              void handleBulkExtract();
+            }}
             onSelectBook={handleBookSelection}
           />
         </div>

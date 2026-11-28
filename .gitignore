@@ -13,6 +13,7 @@ release/
 coverage/
 test-results/
 playwright-report/
+/output/
 *.egg-info/
 .DS_Store
 .codex-run/

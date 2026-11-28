@@ -81,7 +81,7 @@ describe("AssetsPage", () => {
       generatedAt: "2026-06-27T00:00:00.000Z"
     };
 
-    render(
+    const { container } = render(
       <AssetsPage
         books={[{ id: "book-1", displayName: "凡人修仙传", chapterCount: 12 }]}
         reports={[
@@ -108,6 +108,9 @@ describe("AssetsPage", () => {
     expect(onSelectReport).toHaveBeenCalledWith("report-1");
     expect(screen.getByRole("heading", { name: "丹药分析" })).toBeInTheDocument();
     expect(screen.getByText("只读安全预览")).toBeInTheDocument();
+    expect(container.querySelector(".assets-page")).toBeInTheDocument();
+    expect(container.querySelectorAll(".asset-scroll-region")).toHaveLength(3);
+    expect(screen.getByLabelText("安全 Markdown 预览")).toHaveAttribute("tabindex", "0");
   });
 
   it("shows report preview errors without hiding the report list", () => {

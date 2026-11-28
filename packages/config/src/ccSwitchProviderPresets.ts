@@ -15,6 +15,7 @@ interface CcSwitchCatalogModel {
   supportsParallelToolCalls?: boolean;
   inputModalities?: Array<"text" | "image">;
   baseInstructions?: string;
+  requestOptions?: Record<string, unknown>;
 }
 
 interface CcSwitchPresetSeed {
@@ -51,7 +52,10 @@ function createMiniMaxModelCatalog(): CcSwitchCatalogModel[] {
       contextWindow: 1000000,
       supportsParallelToolCalls: true,
       inputModalities: ["text", "image"],
-      baseInstructions: createMiniMaxBaseInstructions("MiniMax-M3")
+      baseInstructions: createMiniMaxBaseInstructions("MiniMax-M3"),
+      // Structured extraction benefits from M3's low-latency non-thinking mode.
+      // M2.x models do not support disabling thinking, so this remains model-scoped.
+      requestOptions: { thinking: { type: "disabled" } }
     },
     {
       model: "MiniMax-M2.7",
@@ -249,7 +253,10 @@ const CC_SWITCH_CODEX_P1_PRESETS: CcSwitchPresetSeed[] = [
     apiKeyUrl: "https://platform.minimaxi.com/subscribe/coding-plan",
     baseUrl: "https://api.minimaxi.com/v1",
     endpointCandidates: ["https://api.minimaxi.com/v1"],
-    apiFormat: "openai_responses",
+    // MiniMax only supports auto/none tool choice. Its documented M3 tool-use
+    // flow returns native message.tool_calls through Chat Completions; the
+    // Responses endpoint can instead emit the intended call as plain text.
+    apiFormat: "openai_chat",
     toolChoicePolicy: "omit",
     supportsReasoning: false,
     modelCatalog: createMiniMaxModelCatalog(),
@@ -264,7 +271,7 @@ const CC_SWITCH_CODEX_P1_PRESETS: CcSwitchPresetSeed[] = [
     apiKeyUrl: "https://platform.minimax.io/subscribe/coding-plan",
     baseUrl: "https://api.minimax.io/v1",
     endpointCandidates: ["https://api.minimax.io/v1"],
-    apiFormat: "openai_responses",
+    apiFormat: "openai_chat",
     toolChoicePolicy: "omit",
     supportsReasoning: false,
     modelCatalog: createMiniMaxModelCatalog(),
@@ -342,6 +349,7 @@ function toModelOption(seed: CcSwitchPresetSeed, model: CcSwitchCatalogModel): M
     supportsParallelToolCalls: model.supportsParallelToolCalls,
     inputModalities: model.inputModalities ? [...model.inputModalities] : undefined,
     baseInstructions: model.baseInstructions,
+    requestOptions: model.requestOptions ? { ...model.requestOptions } : undefined,
     usageMapping: "openai-compatible"
   };
 }

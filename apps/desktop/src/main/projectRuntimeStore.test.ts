@@ -631,4 +631,57 @@ describe("project runtime store", () => {
       ]
     });
   });
+
+  it("reads snapshots without pausing jobs, reconciling reports, or rewriting the runtime file", async () => {
+    const filePath = path.join(tempRoot, "state", "project-runtime.json");
+    const reportDirectory = path.join(tempRoot, "assets", "books", "book-1", "reports");
+    const runningJob = createRunningJob();
+    const raw = JSON.stringify({
+      schemaVersion: 1,
+      books: [createBookRecord()],
+      jobs: [runningJob],
+      reports: [],
+      reportPathById: {}
+    });
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    await fs.mkdir(reportDirectory, { recursive: true });
+    await fs.writeFile(filePath, raw, "utf8");
+    await fs.writeFile(path.join(reportDirectory, "角色卡.md"), "### 韩立\n", "utf8");
+    const store = createFileProjectRuntimeStore({ projectRoot: tempRoot });
+
+    const snapshot = await store.readSnapshot();
+
+    expect(snapshot.jobs[0].status).toBe("running");
+    expect(snapshot.reports).toEqual([]);
+    expect(await fs.readFile(filePath, "utf8")).toBe(raw);
+    // Reading a snapshot must not suppress the normal recovery on later load.
+    expect((await store.load()).jobs[0].status).toBe("paused");
+    expect((await store.load()).reports).toHaveLength(1);
+  });
+
+  it("waits for queued mutations and returns independent snapshots of cached running jobs", async () => {
+    const store = createFileProjectRuntimeStore({ projectRoot: tempRoot });
+    const pendingSave = store.saveJob(createRunningJob());
+    const snapshot = await store.readSnapshot();
+    await pendingSave;
+
+    expect(snapshot.jobs[0].status).toBe("running");
+    snapshot.jobs[0].status = "failed";
+    snapshot.jobs[0].input.templateIds.push("changed-by-reader");
+    const nextSnapshot = await store.readSnapshot();
+    expect(nextSnapshot.jobs[0].status).toBe("running");
+    expect(nextSnapshot.jobs[0].input.templateIds).toEqual(["pill-analysis"]);
+  });
+
+  it("keeps missing snapshots read-only and rejects invalid JSON instead of hiding corruption", async () => {
+    const store = createFileProjectRuntimeStore({ projectRoot: tempRoot });
+    await expect(store.readSnapshot()).resolves.toMatchObject({ books: [], jobs: [], reports: [] });
+    expect(await fs.readdir(tempRoot)).toEqual([]);
+
+    const filePath = path.join(tempRoot, "state", "project-runtime.json");
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    await fs.writeFile(filePath, "{broken-json", "utf8");
+    await expect(store.readSnapshot()).rejects.toThrow(SyntaxError);
+    expect(await fs.readFile(filePath, "utf8")).toBe("{broken-json");
+  });
 });

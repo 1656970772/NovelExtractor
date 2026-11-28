@@ -21,6 +21,8 @@ export interface FileDesktopSettingsStoreOptions {
 
 interface DesktopSettingsState {
   projectStorageDirectory?: string;
+  detailedRuntimeLogsEnabled?: boolean;
+  maxConcurrentJobs?: number;
   /** Presence distinguishes legacy automatic fallback from an explicit list, including []. */
   retryModels?: RetryModelRefDto[];
   stagedBatching?: StagedBatchingSettingsDto;
@@ -52,7 +54,40 @@ function normalizeRetryModels(value: unknown): RetryModelRefDto[] | undefined {
   });
 }
 
+function normalizePersistedBoolean(value: unknown): boolean | undefined {
+  return typeof value === "boolean" ? value : undefined;
+}
+
+function validateBoolean(value: unknown, fieldName: string): boolean {
+  if (typeof value !== "boolean") {
+    throw new TypeError(`${fieldName} must be a boolean`);
+  }
+  return value;
+}
+
 const STAGED_BATCHING_DEFAULTS = getDefaultConfig().stagedCardFlowDefaults.batching;
+const JOB_SCHEDULER_DEFAULTS = getDefaultConfig().jobSchedulerDefaults;
+
+function normalizePersistedMaxConcurrentJobs(value: unknown): number | undefined {
+  return Number.isSafeInteger(value) &&
+    (value as number) >= 1 &&
+    (value as number) <= JOB_SCHEDULER_DEFAULTS.maxAllowedConcurrentJobs
+    ? value as number
+    : undefined;
+}
+
+function validateMaxConcurrentJobs(value: unknown): number {
+  if (
+    !Number.isSafeInteger(value) ||
+    (value as number) < 1 ||
+    (value as number) > JOB_SCHEDULER_DEFAULTS.maxAllowedConcurrentJobs
+  ) {
+    throw new RangeError(
+      `同时运行的小说任务数必须是 1 到 ${JOB_SCHEDULER_DEFAULTS.maxAllowedConcurrentJobs} 之间的整数`
+    );
+  }
+  return value as number;
+}
 
 function effectiveStagedBatchingDefaults(): StagedBatchingSettingsDto {
   return {
@@ -127,10 +162,14 @@ function normalizeState(value: unknown): DesktopSettingsState {
 
   const state = value as DesktopSettingsState;
   const projectStorageDirectory = normalizeDirectory(state.projectStorageDirectory);
+  const detailedRuntimeLogsEnabled = normalizePersistedBoolean(state.detailedRuntimeLogsEnabled);
+  const maxConcurrentJobs = normalizePersistedMaxConcurrentJobs(state.maxConcurrentJobs);
   const retryModels = normalizeRetryModels(state.retryModels);
   const stagedBatching = normalizePersistedStagedBatching(state.stagedBatching);
   return {
     ...(projectStorageDirectory ? { projectStorageDirectory } : {}),
+    ...(detailedRuntimeLogsEnabled === undefined ? {} : { detailedRuntimeLogsEnabled }),
+    ...(maxConcurrentJobs === undefined ? {} : { maxConcurrentJobs }),
     ...(retryModels === undefined ? {} : { retryModels }),
     ...(stagedBatching === undefined ? {} : { stagedBatching })
   };
@@ -168,6 +207,8 @@ export function createFileDesktopSettingsStore(
       defaultProjectStorageDirectory,
       effectiveProjectStorageDirectory: projectStorageDirectory ?? defaultProjectStorageDirectory,
       projectStorageDirectory,
+      detailedRuntimeLogsEnabled: state.detailedRuntimeLogsEnabled ?? false,
+      maxConcurrentJobs: state.maxConcurrentJobs ?? JOB_SCHEDULER_DEFAULTS.maxConcurrentJobs,
       retryModels: state.retryModels ?? [],
       retryModelsConfigured: state.retryModels !== undefined,
       stagedBatching: state.stagedBatching ?? effectiveStagedBatchingDefaults()
@@ -188,6 +229,12 @@ export function createFileDesktopSettingsStore(
     async saveSettings(input) {
       const currentState = await loadState();
       const projectStorageDirectory = normalizeDirectory(input.projectStorageDirectory);
+      const detailedRuntimeLogsEnabled = input.detailedRuntimeLogsEnabled === undefined
+        ? currentState.detailedRuntimeLogsEnabled
+        : validateBoolean(input.detailedRuntimeLogsEnabled, "detailedRuntimeLogsEnabled");
+      const maxConcurrentJobs = input.maxConcurrentJobs === undefined
+        ? currentState.maxConcurrentJobs
+        : validateMaxConcurrentJobs(input.maxConcurrentJobs);
       const retryModels = input.retryModels === undefined
         ? currentState.retryModels
         : normalizeRetryModels(input.retryModels) ?? [];
@@ -196,6 +243,8 @@ export function createFileDesktopSettingsStore(
         : validateStagedBatching(input.stagedBatching);
       const nextState: DesktopSettingsState = {
         ...(projectStorageDirectory ? { projectStorageDirectory } : {}),
+        ...(detailedRuntimeLogsEnabled === undefined ? {} : { detailedRuntimeLogsEnabled }),
+        ...(maxConcurrentJobs === undefined ? {} : { maxConcurrentJobs }),
         ...(retryModels === undefined ? {} : { retryModels }),
         ...(stagedBatching === undefined ? {} : { stagedBatching })
       };

@@ -87,6 +87,7 @@ export interface SaveProjectRuntimeReportInput {
 
 export interface ProjectRuntimeStore {
   load(): Promise<ProjectRuntimeState>;
+  readSnapshot(): Promise<ProjectRuntimeState>;
   saveUploadedBook(input: {
     book: Book;
     upload: BookUploadResultDto;
@@ -312,7 +313,10 @@ function migrateLegacyTokenUsage(job: PersistedProjectRuntimeJobRecord): TokenUs
   };
 }
 
-function normalizeInterruptedJob(job: PersistedProjectRuntimeJobRecord): ProjectRuntimeJobRecord {
+function normalizeInterruptedJob(
+  job: PersistedProjectRuntimeJobRecord,
+  recoverInterruptedJobs = true
+): ProjectRuntimeJobRecord {
   const input = normalizeJobInput(job.input);
   const flowVersion = STAGED_CARD_FLOW_VERSION;
   const promptContractVersion =
@@ -326,9 +330,10 @@ function normalizeInterruptedJob(job: PersistedProjectRuntimeJobRecord): Project
   };
 
   if (
-    baseJob.status !== "running" &&
-    baseJob.status !== "pause_requested" &&
-    !(baseJob.status === "paused" && baseJob.timing?.startedAt && !baseJob.timing.completedAt)
+    !recoverInterruptedJobs ||
+    (baseJob.status !== "running" &&
+      baseJob.status !== "pause_requested" &&
+      !(baseJob.status === "paused" && baseJob.timing?.startedAt && !baseJob.timing.completedAt))
   ) {
     return baseJob;
   }
@@ -351,6 +356,8 @@ function normalizeJobInput(input: CreateJobDto): CreateJobDto {
     input.modelSelectionMode === "auto" || input.modelSelectionMode === "explicit"
       ? input.modelSelectionMode
       : "explicit";
+  // Persisted jobs created before this field existed remain opt-out; the configurable
+  // opt-in default applies only at new-job validation time.
   const autoRetryOnFailure =
     typeof input.autoRetryOnFailure === "boolean" ? input.autoRetryOnFailure : false;
   const defaultTemplateBatchSize =
@@ -376,7 +383,10 @@ function normalizeJobInput(input: CreateJobDto): CreateJobDto {
   };
 }
 
-function normalizeState(value: unknown): { changed: boolean; state: ProjectRuntimeState } {
+function normalizeState(
+  value: unknown,
+  recoverInterruptedJobs = true
+): { changed: boolean; state: ProjectRuntimeState } {
   if (!isPlainRecord(value)) {
     return { changed: false, state: createEmptyState() };
   }
@@ -388,7 +398,7 @@ function normalizeState(value: unknown): { changed: boolean; state: ProjectRunti
       )
     : [];
   const sourceJobs = Array.isArray(value.jobs) ? value.jobs.filter(isJob) : [];
-  const jobs = sourceJobs.map(normalizeInterruptedJob);
+  const jobs = sourceJobs.map((job) => normalizeInterruptedJob(job, recoverInterruptedJobs));
   const reports = Array.isArray(value.reports) ? value.reports.filter(isReport) : [];
   const reportPathById = isPlainRecord(value.reportPathById)
     ? Object.fromEntries(
@@ -586,6 +596,27 @@ export function createFileProjectRuntimeStore(
   return {
     async load() {
       return cloneState(await loadState());
+    },
+
+    async readSnapshot() {
+      await mutationTail;
+      if (statePromise) {
+        return cloneState(await statePromise);
+      }
+
+      let raw: string;
+      try {
+        raw = await fs.readFile(filePath, "utf8");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          return createEmptyState();
+        }
+        throw error;
+      }
+
+      // Readers must not recover interrupted jobs or save/reconcile files. Keep
+      // this uncached so a later runtime load still performs its normal recovery.
+      return cloneState(normalizeState(JSON.parse(raw), false).state);
     },
 
     async saveUploadedBook(input) {

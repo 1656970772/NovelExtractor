@@ -50,6 +50,8 @@ export interface ModelOption {
   supportsParallelToolCalls?: boolean;
   inputModalities?: Array<"text" | "image">;
   baseInstructions?: string;
+  /** Provider-specific request fields merged below protocol-owned fields. */
+  requestOptions?: Record<string, unknown>;
   usageMapping: "openai-compatible";
 }
 
@@ -362,6 +364,7 @@ export interface JobTimingDefaults {
 }
 
 export interface JobFailureRetryDefaults {
+  autoRetryOnFailure: boolean;
   failureRetryIntervalMs: number;
   nonAutoRetryableFailureCodes: string[];
 }

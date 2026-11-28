@@ -35,6 +35,7 @@ interface RunningEntry<TJob extends ScheduledJob> {
 
 export interface JobScheduler<TJob extends ScheduledJob> {
   enqueue(job: TJob): Promise<EnqueueResult>;
+  setMaxConcurrentJobs(maxConcurrentJobs: number): void;
   remove(jobId: string): boolean;
   isRunning(jobId: string): boolean;
   isQueued(jobId: string): boolean;
@@ -57,6 +58,7 @@ export function createJobScheduler<TJob extends ScheduledJob>(
   const queued = new Map<string, QueueEntry<TJob>>();
   const running = new Map<string, RunningEntry<TJob>>();
   const runningCountByBookId = new Map<string, number>();
+  let maxConcurrentJobs = options.maxConcurrentJobs;
   let nextSequence = 0;
   let draining = false;
 
@@ -68,7 +70,7 @@ export function createJobScheduler<TJob extends ScheduledJob>(
     if (getRunningBookCount(job.bookId) >= options.maxConcurrentJobsPerBook) {
       return "book_limit";
     }
-    if (running.size >= options.maxConcurrentJobs) {
+    if (running.size >= maxConcurrentJobs) {
       return "global_limit";
     }
     return undefined;
@@ -138,7 +140,7 @@ export function createJobScheduler<TJob extends ScheduledJob>(
     draining = true;
     try {
       let started = true;
-      while (started && running.size < options.maxConcurrentJobs) {
+      while (started && running.size < maxConcurrentJobs) {
         started = false;
         for (const entry of sortedQueuedEntries()) {
           if (entry.queueHookPending) {
@@ -203,6 +205,11 @@ export function createJobScheduler<TJob extends ScheduledJob>(
       }
 
       return { state: "queued", reason: entry.reason };
+    },
+    setMaxConcurrentJobs(nextMaxConcurrentJobs) {
+      assertSchedulerLimit(nextMaxConcurrentJobs, "maxConcurrentJobs");
+      maxConcurrentJobs = nextMaxConcurrentJobs;
+      void drain();
     },
     remove(jobId) {
       return queued.delete(jobId);

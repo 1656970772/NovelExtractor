@@ -21,6 +21,20 @@ describe("decodeNovelText", () => {
     expect(result.text.charCodeAt(0)).not.toBe(0xfeff);
   });
 
+  it("decodes readable UTF-8 novel text containing sparse pre-existing replacement characters", () => {
+    const sourceText = `第一章 起始\n${"正文内容。".repeat(40)}\uFFFD${"后续内容。".repeat(40)}`;
+
+    const result = decodeNovelText(Buffer.from(sourceText, "utf8"));
+
+    expect(result).toEqual({ text: sourceText, encoding: "utf-8" });
+  });
+
+  it("rejects UTF-8 text dominated by replacement characters", () => {
+    const sourceText = `第一章\n${"\uFFFD".repeat(80)}`;
+
+    expect(() => decodeNovelText(Buffer.from(sourceText, "utf8"))).toThrow(TextDecodingError);
+  });
+
   it("decodes GBK bytes containing a Chinese chapter heading", () => {
     const result = decodeNovelText(gbkFirstChapterBytes);
 

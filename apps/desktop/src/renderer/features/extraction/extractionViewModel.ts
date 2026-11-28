@@ -27,6 +27,7 @@ export interface ExtractionBook {
   encoding: BookUploadResultDto["encoding"];
   chapterCount: number;
   sourceAssetId?: string;
+  extractedTemplateCount?: number;
 }
 
 export interface ExtractionJobProgress {
@@ -62,6 +63,7 @@ export interface ExtractionJob {
   id: string;
   bookId?: string;
   status: TaskStatus;
+  isQueued?: boolean;
   progressText?: string;
   progress?: ExtractionJobProgress;
   timing?: ExtractionJobTiming;
@@ -321,7 +323,8 @@ export function buildCreateJobDto(
     extractionChapterCount,
     overlapChapterCount,
     templateBatchSize,
-    skipAlreadyExtracted: state.skipAlreadyExtracted
+    skipAlreadyExtracted: state.skipAlreadyExtracted,
+    autoRetryOnFailure: getDefaultConfig().jobFailureRetryDefaults.autoRetryOnFailure
   };
 }
 
@@ -348,6 +351,7 @@ export function mapJobDtoToExtractionJob(job: JobDto): ExtractionJob | null {
     id: job.id,
     bookId: job.bookId,
     status,
+    isQueued: job.isQueued,
     progressText: job.progressText,
     progress: job.progress,
     timing: job.timing,

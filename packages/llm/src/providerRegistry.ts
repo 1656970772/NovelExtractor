@@ -23,6 +23,7 @@ export interface LlmModelDefinition {
   supportsParallelToolCalls?: boolean;
   inputModalities?: Array<"text" | "image">;
   baseInstructions?: string;
+  requestOptions?: Record<string, unknown>;
   usageMapping: "openai-compatible";
 }
 
@@ -79,6 +80,7 @@ function createPresetModelDefinition(
     supportsParallelToolCalls: model.supportsParallelToolCalls,
     inputModalities: model.inputModalities ? [...model.inputModalities] : undefined,
     baseInstructions: model.baseInstructions,
+    requestOptions: model.requestOptions ? { ...model.requestOptions } : undefined,
     usageMapping: model.usageMapping
   };
 }
@@ -136,6 +138,7 @@ function createConfiguredModelDefinition(
     supportsParallelToolCalls: presetModel?.supportsParallelToolCalls,
     inputModalities: presetModel?.inputModalities ? [...presetModel.inputModalities] : undefined,
     baseInstructions: presetModel?.baseInstructions,
+    requestOptions: presetModel?.requestOptions ? { ...presetModel.requestOptions } : undefined,
     usageMapping: presetModel?.usageMapping ?? "openai-compatible"
   };
 }

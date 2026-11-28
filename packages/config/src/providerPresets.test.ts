@@ -101,7 +101,8 @@ describe("provider presets", () => {
       contextWindow: 1000000,
       supportsParallelToolCalls: true,
       inputModalities: ["text", "image"],
-      baseInstructions: expect.stringContaining("MiniMax-M3")
+      baseInstructions: expect.stringContaining("MiniMax-M3"),
+      requestOptions: { thinking: { type: "disabled" } }
     });
     expect(byId.get("minimax")?.models[1]).toMatchObject({
       id: "MiniMax-M2.7",
@@ -134,8 +135,14 @@ describe("provider presets", () => {
       id: "MiniMax-M2.1-highspeed",
       fallbackPriority: 390
     });
-    expect(byId.get("minimax")?.toolChoicePolicy).toBe("omit");
-    expect(byId.get("minimax-en")?.toolChoicePolicy).toBe("omit");
+    expect(byId.get("minimax")).toMatchObject({
+      apiFormat: "openai_chat",
+      toolChoicePolicy: "omit"
+    });
+    expect(byId.get("minimax-en")).toMatchObject({
+      apiFormat: "openai_chat",
+      toolChoicePolicy: "omit"
+    });
     expect(byId.get("minimax")?.reasoning).toBeUndefined();
     expect(byId.get("xiaomi-mimo")).toMatchObject({
       displayName: "Xiaomi MiMo"

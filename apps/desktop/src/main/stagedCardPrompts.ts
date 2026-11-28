@@ -841,17 +841,61 @@ export function buildStructuredRepairStageContext(input: {
   };
 }
 
-export function parseStagedJsonResponse(content: string): unknown {
-  const trimmed = content.trim();
-  const unfenced = trimmed
+function stripStagedJsonFence(content: string): string {
+  return content
     .replace(/^```(?:json)?\s*/iu, "")
     .replace(/\s*```$/u, "")
     .trim();
-  try {
-    return JSON.parse(unfenced) as unknown;
-  } catch (error) {
-    throw new Error(`STAGED_RESPONSE_INVALID_JSON: ${error instanceof Error ? error.message : String(error)}`);
+}
+
+function extractStagedReasoningPayloads(content: string): string[] {
+  const startsWithOpeningTag = /^<(?:[a-z][\w.-]*:)?think\b[^>]*>/iu.test(content);
+  const startsWithClosingTag = /^<\/(?:[a-z][\w.-]*:)?think\s*>/iu.test(content);
+  if (!startsWithOpeningTag && !startsWithClosingTag) {
+    return [];
   }
+
+  const payloads = Array.from(
+    content.matchAll(/<\/(?:[a-z][\w.-]*:)?think\s*>/giu),
+    (match) => content.slice((match.index ?? 0) + match[0].length).trim()
+  ).reverse();
+  return startsWithClosingTag
+    ? [content.replace(/^(?:<\/(?:[a-z][\w.-]*:)?think\s*>\s*)+/iu, "").trim(), ...payloads]
+    : payloads;
+}
+
+function extractStagedJsonFences(content: string): string[] {
+  return Array.from(content.matchAll(/```(?:json)?\s*([\s\S]*?)\s*```/giu), (match) =>
+    (match[1] ?? "").trim()
+  ).reverse();
+}
+
+export function parseStagedJsonResponse(content: string): unknown {
+  const trimmed = content.trim();
+  const reasoningPayloads = extractStagedReasoningPayloads(trimmed);
+  const candidates = [
+    trimmed,
+    stripStagedJsonFence(trimmed),
+    ...reasoningPayloads.flatMap((payload) => [
+      payload,
+      stripStagedJsonFence(payload),
+      ...extractStagedJsonFences(payload)
+    ]),
+    ...extractStagedJsonFences(trimmed)
+  ];
+  let lastError: unknown;
+
+  for (const candidate of new Set(candidates)) {
+    try {
+      return JSON.parse(candidate) as unknown;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+
+  throw new Error(
+    `STAGED_RESPONSE_INVALID_JSON: ${lastError instanceof Error ? lastError.message : String(lastError)}`
+  );
 }
 
 export type MergeContextDecision =

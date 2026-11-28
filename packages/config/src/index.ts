@@ -10,3 +10,4 @@ export * from "./themeTokens";
 export * from "./configInvariants";
 export * from "./assetTypes";
 export * from "./stagedPromptContract";
+export * from "./characterGraph";

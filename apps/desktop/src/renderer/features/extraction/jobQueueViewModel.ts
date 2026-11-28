@@ -1,4 +1,4 @@
-import type { ExtractionJob } from "./extractionViewModel";
+import { sortExtractionJobsByCreatedAtDesc, type ExtractionJob } from "./extractionViewModel";
 
 export type JobQueueFilter = "all" | "running" | "paused" | "failed" | "completed";
 
@@ -12,6 +12,12 @@ export const JOB_QUEUE_FILTERS: readonly { key: JobQueueFilter; label: string }[
 
 export function isRuntimeActiveJobStatus(status: ExtractionJob["status"]): boolean {
   return status === "running" || status === "pause_requested";
+}
+
+export function sortJobQueue(jobs: readonly ExtractionJob[]): ExtractionJob[] {
+  const priority = (job: ExtractionJob): number =>
+    job.isQueued ? 1 : isRuntimeActiveJobStatus(job.status) ? 0 : 2;
+  return sortExtractionJobsByCreatedAtDesc(jobs).sort((left, right) => priority(left) - priority(right));
 }
 
 export interface JobCardViewModel {
@@ -50,10 +56,10 @@ export function filterJobs(jobs: readonly ExtractionJob[], filter: JobQueueFilte
 
 function matchesFilter(job: ExtractionJob, filter: JobQueueFilter): boolean {
   if (filter === "running") {
-    return isRuntimeActiveJobStatus(job.status);
+    return Boolean(job.isQueued) || isRuntimeActiveJobStatus(job.status);
   }
 
-  return job.status === filter;
+  return !job.isQueued && job.status === filter;
 }
 
 export function formatDuration(milliseconds?: number): string {
@@ -211,4 +217,26 @@ export function getJobCardViewModel(
     completedAtText: formatTimestamp(job.timing?.completedAt),
     failedAtText: formatTimestamp(job.timing?.completedAt)
   };
+}
+
+export function getBulkRunnableJobs(jobs: readonly ExtractionJob[]): ExtractionJob[] {
+  return jobs
+    .map((job, index) => ({ job, index }))
+    .filter(({ job }) => !job.isQueued && ["pending", "paused", "failed"].includes(job.status))
+    .sort((left, right) => {
+      const leftCreatedAt = left.job.createdAt ? Date.parse(left.job.createdAt) : Number.NaN;
+      const rightCreatedAt = right.job.createdAt ? Date.parse(right.job.createdAt) : Number.NaN;
+      const leftTimestamp = Number.isNaN(leftCreatedAt) ? Number.POSITIVE_INFINITY : leftCreatedAt;
+      const rightTimestamp = Number.isNaN(rightCreatedAt) ? Number.POSITIVE_INFINITY : rightCreatedAt;
+
+      return leftTimestamp - rightTimestamp || left.index - right.index;
+    })
+    .map(({ job }) => job);
+}
+
+export function getBulkPausableJobs(jobs: readonly ExtractionJob[]): ExtractionJob[] {
+  // Remove waiting jobs before pausing runners so freed slots cannot start them.
+  return jobs.filter((job) => job.isQueued || job.status === "running" ||
+    (job.status === "failed" && job.autoRetryOnFailure))
+    .sort((left, right) => Number(Boolean(right.isQueued)) - Number(Boolean(left.isQueued)));
 }

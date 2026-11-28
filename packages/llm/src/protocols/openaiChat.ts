@@ -106,6 +106,7 @@ function buildBody(input: BuildProtocolBodyInput): Record<string, unknown> {
   const hasTools = input.tools.length > 0;
 
   return {
+    ...input.providerOptions,
     model: input.modelId,
     messages: input.messages.map(lowerMessage),
     ...(hasTools ? { tools: input.tools.map(lowerTool) } : {}),

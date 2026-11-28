@@ -13,7 +13,8 @@ import {
   buildToolCallCorrectionStageContext,
   buildWholeCardMergeBatchStageContext,
   buildWholeCardMergeStageContext,
-  decideMergeContextMode
+  decideMergeContextMode,
+  parseStagedJsonResponse
 } from "./stagedCardPrompts";
 
 const RAW_NOVEL_SENTINEL = "十章原文专用标记-RAW-NOVEL";
@@ -473,5 +474,69 @@ describe("staged card prompt contexts", () => {
     expect(body).not.toContain("cardHash");
     expect(body).not.toContain(candidate.cardMarkdown);
     expect(body).not.toContain(RAW_NOVEL_SENTINEL);
+  });
+});
+
+describe("parseStagedJsonResponse", () => {
+  it("parses JSON after a model reasoning block and markdown fence", () => {
+    expect(
+      parseStagedJsonResponse(`
+<think>Analyze the requested summaries before returning them.</think>
+
+\`\`\`json
+{"summaries":[{"cardId":"card-1","summary":"摘要"}]}
+\`\`\`
+`)
+    ).toEqual({ summaries: [{ cardId: "card-1", summary: "摘要" }] });
+  });
+
+  it("ignores fenced examples inside reasoning and parses only the final JSON", () => {
+    expect(
+      parseStagedJsonResponse(`
+<think>
+The invalid output contains this example:
+Remove the literal \`<think>...</think>\` wrapper before parsing.
+\`\`\`json
+{"summaries":[{"cardId":"wrong","summary":"错误示例"}]}
+\`\`\`
+Return the corrected output next.
+</think>
+\`\`\`json
+{"summaries":[{"cardId":"card-1","summary":"最终摘要"}]}
+\`\`\`
+`)
+    ).toEqual({ summaries: [{ cardId: "card-1", summary: "最终摘要" }] });
+  });
+
+  it("uses raw JSON after the actual closing reasoning tag when reasoning mentions a literal closing tag", () => {
+    expect(
+      parseStagedJsonResponse(`
+<think>
+The fix is to remove the literal \`<think>...</think>\` block.
+The validation error also quoted an unmatched \`\`\`json delimiter.
+</think>
+{"summaries":[{"cardId":"card-1","summary":"含\\\"引号\\\"的最终摘要"}]}
+`)
+    ).toEqual({ summaries: [{ cardId: "card-1", summary: '含"引号"的最终摘要' }] });
+  });
+
+  it("accepts raw JSON after an orphan namespaced reasoning closing tag", () => {
+    expect(
+      parseStagedJsonResponse(
+        '</mm:think>\n{"summaries":[{"cardId":"card-1","summary":"最终摘要"}]}'
+      )
+    ).toEqual({ summaries: [{ cardId: "card-1", summary: "最终摘要" }] });
+  });
+
+  it("does not remove think-like text from otherwise valid JSON", () => {
+    expect(parseStagedJsonResponse('{"summary":"保留 <think>原样</think> 文本"}')).toEqual({
+      summary: "保留 <think>原样</think> 文本"
+    });
+  });
+
+  it("still rejects content without a valid JSON payload", () => {
+    expect(() => parseStagedJsonResponse("<think>only reasoning</think>")).toThrow(
+      "STAGED_RESPONSE_INVALID_JSON"
+    );
   });
 });

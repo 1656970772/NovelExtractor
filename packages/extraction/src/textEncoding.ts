@@ -107,7 +107,7 @@ function assertReadableLegacyNovelText(text: string): void {
 }
 
 function isReadableText(text: string): boolean {
-  if (text.trim().length === 0 || text.includes("\uFFFD")) {
+  if (text.trim().length === 0) {
     return false;
   }
 
@@ -119,6 +119,13 @@ function isReadableText(text: string): boolean {
 function isPrintableTextCharacter(character: string): boolean {
   if (character === "\n" || character === "\t") {
     return true;
+  }
+
+  // U+FFFD can already exist in otherwise valid UTF-8 source text when a
+  // previous conversion lost a few characters. Count it as unreadable data
+  // instead of rejecting the entire novel because of a single occurrence.
+  if (character === "\uFFFD") {
+    return false;
   }
 
   const codePoint = character.codePointAt(0) ?? 0;

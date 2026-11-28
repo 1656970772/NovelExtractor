@@ -40,6 +40,8 @@ export DEEPSEEK_MODEL="deepseek-v4-flash"
 
 桌面端是主入口。启动后在任务页选择小说、模板、章节范围和模型，再创建并运行提取任务。
 
+提取生成角色报告后，可在「关系图」页签选择书籍，搜索人物、筛选关系并查看来源卡片。
+
 ### 审计小说原文兼容性
 
 在正式提取前，可递归检查一个目录下的 `.txt` 是否能被真实解码器和章节解析器处理：
@@ -112,8 +114,8 @@ rtk python scripts/normalize-legacy-novel-txt.py --input "D:\Books\book.txt" --o
 ## 测试
 
 ```bash
-# 运行所有测试
-pnpm test
+# 运行工作区 TypeScript 测试
+pnpm test:ts
 
 # 运行桌面端测试
 pnpm --filter @novel-extractor/desktop test
@@ -124,6 +126,7 @@ pnpm --filter @novel-extractor/desktop test -- --coverage
 
 ## 文档
 
+- [人物关系图谱使用与边界](docs/人物关系图谱使用与边界.md)
 - [提取流程大白话梳理](docs/提取流程大白话梳理.md) - 默认 staged-card-v1 的完整业务流程、边界和恢复规则
 - [十章中间卡片、独立索引与逐卡片合并实施计划](docs/superpowers/plans/2026-08-08-十章中间卡片索引与逐卡片合并实施计划.md) - 本次流程升级的实现任务与验收标准
 - [项目实施建议报告](docs/项目实施建议报告.md) - 技术选型、风险评估、成本估算

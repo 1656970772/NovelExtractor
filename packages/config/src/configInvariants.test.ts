@@ -4,6 +4,7 @@ import { ConfigInvariantError, assertValidConfigInvariants } from "./configInvar
 import type { NovelExtractorConfig } from "./schema";
 
 interface JobFailureRetryDefaultsTestShape {
+  autoRetryOnFailure: boolean;
   failureRetryIntervalMs: number;
   nonAutoRetryableFailureCodes: string[];
 }
@@ -767,6 +768,10 @@ describe("config invariants", () => {
       withJobFailureRetryDefaults({ failureRetryIntervalMs: 1.5 }),
       /failure retry interval/i
     );
+    expectInvariantViolation(
+      withJobFailureRetryDefaults({ autoRetryOnFailure: "yes" as unknown as boolean }),
+      /automatic failed job retry default/i
+    );
 
     expect(() =>
       assertValidConfigInvariants(
@@ -914,6 +919,7 @@ function withJobFailureRetryDefaults(
   const config = getDefaultConfig();
   (config as unknown as { jobFailureRetryDefaults: JobFailureRetryDefaultsTestShape })
     .jobFailureRetryDefaults = {
+      autoRetryOnFailure: true,
       failureRetryIntervalMs: 300000,
       nonAutoRetryableFailureCodes: ["STAGED_MATCH_REJECTION_LIMIT_EXCEEDED"],
       ...overrides

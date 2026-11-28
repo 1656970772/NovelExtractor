@@ -348,8 +348,8 @@ const DEFAULT_CONFIG_SOURCE = defineNovelExtractorConfig({
     evidenceScope: "current-window"
   },
   jobSchedulerDefaults: {
-    maxConcurrentJobs: 2,
-    maxAllowedConcurrentJobs: 3,
+    maxConcurrentJobs: 1,
+    maxAllowedConcurrentJobs: 10,
     maxConcurrentJobsPerBook: 1,
     queuedByGlobalLimitText: "等待可用运行槽",
     queuedByBookLimitText: "等待同书任务完成"
@@ -359,6 +359,7 @@ const DEFAULT_CONFIG_SOURCE = defineNovelExtractorConfig({
     initialWindowEstimateMaxMs: 120000
   },
   jobFailureRetryDefaults: {
+    autoRetryOnFailure: true,
     failureRetryIntervalMs: 300000,
     nonAutoRetryableFailureCodes: ["STAGED_MATCH_REJECTION_LIMIT_EXCEEDED"]
   },
@@ -408,7 +409,7 @@ const DEFAULT_CONFIG_SOURCE = defineNovelExtractorConfig({
       "不支持 tool_choice",
       "不支持tool_choice"
     ],
-    sensitiveInputHttpStatuses: [400, 403],
+    sensitiveInputHttpStatuses: [400, 403, 422],
     sensitiveInputErrorCodes: ["image_content_policy_violation"],
     sensitiveInputMessageFragments: ["input new_sensitive"],
     switchableHttpStatuses: [408, 409, 425, 429, 500, 502, 503, 504, 529],

@@ -68,6 +68,8 @@ function createHandlers(): DesktopIpcHandlers {
       defaultProjectStorageDirectory: "C:\\NovelExtractor\\projects",
       effectiveProjectStorageDirectory: "C:\\NovelExtractor\\projects",
       projectStorageDirectory: undefined,
+      detailedRuntimeLogsEnabled: false,
+      maxConcurrentJobs: 1,
       retryModels: [],
       retryModelsConfigured: false,
       stagedBatching: {
@@ -79,6 +81,8 @@ function createHandlers(): DesktopIpcHandlers {
       defaultProjectStorageDirectory: "C:\\NovelExtractor\\projects",
       effectiveProjectStorageDirectory: input.projectStorageDirectory ?? "C:\\NovelExtractor\\projects",
       projectStorageDirectory: input.projectStorageDirectory,
+      detailedRuntimeLogsEnabled: input.detailedRuntimeLogsEnabled ?? false,
+      maxConcurrentJobs: input.maxConcurrentJobs ?? 1,
       retryModels: input.retryModels ?? [],
       retryModelsConfigured: input.retryModels !== undefined,
       stagedBatching: input.stagedBatching ?? {
@@ -103,7 +107,11 @@ function createHandlers(): DesktopIpcHandlers {
     "books:listReports": async () => [],
     "books:delete": async () => ({ deletedJobCount: 0, deletedReportCount: 0 }),
     "books:deleteReports": async () => ({ deletedReportCount: 0, deletedFileCount: 0 }),
-    "projectRuntime:get": async () => ({ books: [], jobs: [] }),
+    "projectRuntime:get": async () => ({
+      books: [],
+      jobs: [],
+      extractedTemplateCountByBookId: {}
+    }),
     "templates:list": async () => ({ templates: [template] }),
     "templates:save": async (input) => ({
       ...template,
@@ -138,6 +146,11 @@ function createHandlers(): DesktopIpcHandlers {
     }),
     "jobs:openLog": async () => undefined,
     "jobs:openOutputDirectory": async () => undefined,
+    "logs:clearCompletedDetailed": async () => ({
+      completedJobCount: 1,
+      clearedFileCount: 2,
+      freedBytes: 1024
+    }),
     "window:minimize": async () => undefined,
     "window:toggleMaximize": async () => undefined,
     "window:close": async () => undefined,
@@ -146,6 +159,22 @@ function createHandlers(): DesktopIpcHandlers {
       html: "<h1>preview</h1>",
       headings: [{ id: "preview", depth: 1, text: "preview" }],
       generatedAt: "2026-06-27T00:00:00.000Z"
+    }),
+    "graph:get": async (input) => ({
+      bookId: input.bookId,
+      generatedAt: "2026-09-08T00:00:00.000Z",
+      sourceSignature: "empty",
+      people: [],
+      relations: [],
+      relationStyles: [],
+      sourceCardCount: 0,
+      unresolvedRelationCount: 0,
+      notices: []
+    }),
+    "graph:source": async (input) => ({
+      cardName: "角色",
+      reportName: "角色卡",
+      preview: { reportId: input.reportId, html: "<p>来源</p>", headings: [], generatedAt: "2026-09-08T00:00:00.000Z" }
     })
   };
 }
@@ -189,10 +218,13 @@ describe("desktop IPC contract", () => {
       "jobs:readLog",
       "jobs:openLog",
       "jobs:openOutputDirectory",
+      "logs:clearCompletedDetailed",
       "window:minimize",
       "window:toggleMaximize",
       "window:close",
-      "reports:preview"
+      "reports:preview",
+      "graph:get",
+      "graph:source"
     ]);
   });
 
@@ -263,6 +295,7 @@ describe("desktop IPC contract", () => {
     }>();
     expectTypeOf<SaveDesktopSettingsDto>().toMatchTypeOf<{
       projectStorageDirectory?: string;
+      maxConcurrentJobs?: number;
     }>();
     expectTypeOf<SaveProviderDto>().toMatchTypeOf<{
       presetId: ProviderPresetId;

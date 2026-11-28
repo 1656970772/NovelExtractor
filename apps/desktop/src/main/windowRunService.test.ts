@@ -172,6 +172,26 @@ describe("window run coverage context", () => {
         敏感跳过数: 0
       })
     );
+    expect(append).toHaveBeenCalledWith(
+      ["大模型返回"],
+      expect.objectContaining({
+        阶段: "extract",
+        请求耗时毫秒: expect.any(Number),
+        交互总耗时毫秒: expect.any(Number),
+        请求日志写入耗时毫秒: expect.any(Number),
+        请求日志写入累计耗时毫秒: expect.any(Number)
+      })
+    );
+    expect(append).toHaveBeenCalledWith(
+      ["性能", "覆盖索引持久化"],
+      expect.objectContaining({
+        全局索引耗时毫秒: expect.any(Number),
+        批次索引耗时毫秒: expect.any(Number),
+        总耗时毫秒: expect.any(Number),
+        进程RSS字节: expect.any(Number),
+        堆已用字节: expect.any(Number)
+      })
+    );
   });
 
   it("switches to the next provider default model after a MiniMax HTTP 529 overload", async () => {
@@ -682,6 +702,7 @@ describe("window run coverage context", () => {
 
   it("retries the same provider and window for a switchable LLM failure in explicit mode", async () => {
     vi.useFakeTimers();
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
     try {
       const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-explicit-no-switch-"));
       scratchDirs.push(projectRoot);
@@ -748,10 +769,11 @@ describe("window run coverage context", () => {
         })
       });
 
-      await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
-      await vi.advanceTimersByTimeAsync(59_999);
+      await vi.waitFor(() => {
+        expect(setTimeoutSpy).toHaveBeenCalledWith(expect.any(Function), 60_000);
+      });
       expect(fetch).toHaveBeenCalledTimes(1);
-      await vi.advanceTimersByTimeAsync(1);
+      await vi.advanceTimersByTimeAsync(60_000);
       await expect(runPromise).resolves.toMatchObject({ ok: true });
       expect(fetch).toHaveBeenCalledTimes(2);
       expect(requestUrls).toEqual([
@@ -762,6 +784,7 @@ describe("window run coverage context", () => {
         messagesOf(requestBodies[0]).find((message) => message.role === "user")?.content
       );
     } finally {
+      setTimeoutSpy.mockRestore();
       vi.useRealTimers();
     }
   }, 20000);
@@ -817,7 +840,7 @@ describe("window run coverage context", () => {
     }
   }, 20000);
 
-  it("bisects after a sensitive primary request even when the fallback ends with an ordinary error", async () => {
+  it("bisects after a MiniMax 422 sensitive request even when fallback ends with an ordinary error", async () => {
     const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "novel-extractor-sensitive-window-"));
     scratchDirs.push(projectRoot);
     const windowText = [
@@ -869,7 +892,7 @@ describe("window run coverage context", () => {
             { headers: { "Content-Type": "application/json" }, status: 400, statusText: "Bad Request" }
           );
         }
-        return createSensitiveInputResponse();
+        return createSensitiveInputResponse(422);
       }
 
       return new Response(
@@ -915,17 +938,16 @@ describe("window run coverage context", () => {
       templateBatchFailureRetryIntervalMs: 1
     });
 
-    await expect(
-      service.runJobWindows({
-        artifacts,
-        job: createWindowRunJob({
-          modelId: "primary-model",
-          modelSelectionMode: "explicit",
-          providerConfigId: "provider-1",
-          templateIds: ["template-1"]
-        })
+    const result = await service.runJobWindows({
+      artifacts,
+      job: createWindowRunJob({
+        modelId: "primary-model",
+        modelSelectionMode: "explicit",
+        providerConfigId: "provider-1",
+        templateIds: ["template-1"]
       })
-    ).resolves.toMatchObject({ ok: true });
+    });
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
 
     expect(requestBodies).toHaveLength(8);
     expect(requestUrls.slice(0, 2)).toEqual([
@@ -1228,15 +1250,14 @@ describe("window run coverage context", () => {
       templateBatchFailureRetryIntervalMs: 1
     });
 
-    await expect(
-      service.runJobWindows({
-        artifacts,
-        job: createWindowRunJob({
-          templateBatchSize: 1,
-          templateIds: templates.map((template) => template.id)
-        })
+    const result = await service.runJobWindows({
+      artifacts,
+      job: createWindowRunJob({
+        templateBatchSize: 1,
+        templateIds: templates.map((template) => template.id)
       })
-    ).resolves.toMatchObject({ ok: true });
+    });
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
 
     expect(requestBodies).toHaveLength(10);
     expect(requestBodies.every((body) => messagesOf(body).length > 1)).toBe(true);
@@ -1639,16 +1660,23 @@ describe("window run parallel template batches", () => {
         apiKey: "sk-window-loop"
       });
       let indexAttemptCount = 0;
+      const minimaxRequestBodies: Record<string, unknown>[] = [];
       const fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
         const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-        const input = body.input as Array<Record<string, unknown>>;
-        const system = String(input.find((item) => item.role === "system")?.content ?? "");
-        const user = String(input.find((item) => item.role === "user")?.content ?? "{}");
+        if (body.model === "MiniMax-M3") {
+          minimaxRequestBodies.push(body);
+        }
+        const messages = messagesOf(body);
+        const system = String(messages.find((item) => item.role === "system")?.content ?? "");
+        const user = String(messages.find((item) => item.role === "user")?.content ?? "{}");
         if (system.includes("独立中间卡片")) {
-          return new Response(JSON.stringify({ output_text: JSON.stringify({ cards: [] }) }), {
-            headers: { "Content-Type": "application/json" },
-            status: 200
-          });
+          return new Response(
+            JSON.stringify(createChatCompletionResponse({ content: "NO_UPDATE" })),
+            {
+              headers: { "Content-Type": "application/json" },
+              status: 200
+            }
+          );
         }
         if (system.includes("同一份正式报告中的旧卡片生成当前内容摘要")) {
           indexAttemptCount += 1;
@@ -1665,14 +1693,16 @@ describe("window run parallel template batches", () => {
           }
           const payload = JSON.parse(user) as { cards?: Array<{ cardId: string }> };
           return new Response(
-            JSON.stringify({
-              output_text: JSON.stringify({
+            JSON.stringify(
+              createChatCompletionResponse({
+                content: JSON.stringify({
                 summaries: (payload.cards ?? []).map((card) => ({
                   cardId: card.cardId,
                   summary: "韩立是修士。"
                 }))
+                })
               })
-            }),
+            ),
             { headers: { "Content-Type": "application/json" }, status: 200 }
           );
         }
@@ -1721,6 +1751,10 @@ describe("window run parallel template batches", () => {
       await expect(runPromise).resolves.toMatchObject({ ok: true });
       expect(fetch).toHaveBeenCalledTimes(3);
       expect(indexAttemptCount).toBe(2);
+      expect(minimaxRequestBodies.length).toBeGreaterThan(0);
+      expect(minimaxRequestBodies.every((body) =>
+        JSON.stringify(body.thinking) === JSON.stringify({ type: "disabled" })
+      )).toBe(true);
       expect(append).toHaveBeenCalledWith(
         ["简要流程", "限流"],
         expect.objectContaining({ 下次重试延迟毫秒: defaults.rateLimitRetryDelayMs })
@@ -4507,18 +4541,21 @@ describe("window run parallel template batches", () => {
         );
       }
       const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-      const requestInput = body.input as Array<Record<string, unknown>>;
-      const user = String(requestInput.find((item) => item.role === "user")?.content ?? "{}");
+      const user = String(
+        messagesOf(body).find((item) => item.role === "user")?.content ?? "{}"
+      );
       const payload = JSON.parse(user) as { cards?: Array<{ cardId: string }> };
       return new Response(
-        JSON.stringify({
-          output_text: JSON.stringify({
-            summaries: (payload.cards ?? []).map((card) => ({
-              cardId: card.cardId,
-              summary: "韩立是谨慎行事的修士。"
-            }))
+        JSON.stringify(
+          createChatCompletionResponse({
+            content: JSON.stringify({
+              summaries: (payload.cards ?? []).map((card) => ({
+                cardId: card.cardId,
+                summary: "韩立是谨慎行事的修士。"
+              }))
+            })
           })
-        }),
+        ),
         { headers: { "Content-Type": "application/json" }, status: 200 }
       );
     });
@@ -5902,15 +5939,26 @@ function createChatCompletionResponse(input: {
   };
 }
 
-function createSensitiveInputResponse(): Response {
+function createSensitiveInputResponse(status: 400 | 422 = 400): Response {
   return new Response(
-    JSON.stringify({
-      error: {
-        code: "image_content_policy_violation",
-        message: "input new_sensitive (1026)"
-      }
-    }),
-    { headers: { "Content-Type": "application/json" }, status: 400 }
+    JSON.stringify(
+      status === 422
+        ? {
+            type: "error",
+            error: {
+              type: "unprocessable_entity_error",
+              message: "input new_sensitive (1026)",
+              http_code: "422"
+            }
+          }
+        : {
+            error: {
+              code: "image_content_policy_violation",
+              message: "input new_sensitive (1026)"
+            }
+          }
+    ),
+    { headers: { "Content-Type": "application/json" }, status }
   );
 }
 
