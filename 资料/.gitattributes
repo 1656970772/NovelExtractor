@@ -1,3 +1,4 @@
 # Keep the original bytes and the SHA-256 values in manifest.json.
 小说原文/*.txt -text
 提取模板/**/*.md -text
+提取成果/*/*.md -text
